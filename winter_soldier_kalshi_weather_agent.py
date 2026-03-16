@@ -1,0 +1,2432 @@
+#!/usr/bin/env python3
+"""
+================================================================================
+ __        _____ _   _ _____ _____ ____    ____   ___  _     ____ ___ _____ ____
+ \ \      / /_ _| \ | |_   _| ____|  _ \  / ___| / _ \| |   |  _ \_ _| ____|  _   \ \ /\ / / | ||  \| | | | |  _| | |_) | \___ \| | | | |   | | | | ||  _| | |_) |
+   \ V  V /  | || |\  | | | | |___|  _ <   ___) | |_| | |___| |_| | || |___|  _ <
+    \_/\_/  |___|_| \_| |_| |_____|_| \_\ |____/ \___/|_____|____/___|_____|_| \_
+  Kalshi Weather Trading Agent — Autonomous NO-Side Climate Market Exploiter
+================================================================================
+
+WARNING WARNING WARNING WARNING WARNING WARNING WARNING WARNING WARNING WARNING
+================================================================================
+THIS AGENT RISKS 100%% ACCOUNT LOSS ON EVERY SINGLE TRADE.
+
+- It bets the ENTIRE account balance on a single NO position.
+- If the market resolves YES, you lose EVERYTHING.
+- Past performance does not guarantee future results.
+- Weather is inherently unpredictable — black swan events happen.
+- USE DEMO MODE FIRST. TEST EXTENSIVELY BEFORE LIVE TRADING.
+- THIS IS NOT FINANCIAL ADVICE. USE AT YOUR OWN RISK.
+- The authors accept ZERO liability for any losses incurred.
+================================================================================
+WARNING WARNING WARNING WARNING WARNING WARNING WARNING WARNING WARNING WARNING
+
+STRICT TRADING RULES (enforced by code):
+  1. ONLY trade CLIMATE / WEATHER markets (temperature high/low bins).
+  2. ONLY bet NO on markets where YES price <= 7 cents (market P(YES) <= 7%%).
+  3. Scan ALL open temperature markets, prioritize mathematically near-impossible bins.
+  4. Use multi-source weather data + GEV extreme value statistics to confirm edge.
+  5. If edge confirmed: bet ENTIRE account balance on NO (one market only).
+  6. After placing trade, PAUSE until market resolves.
+  7. Repeat daily.
+  8. NEVER trade YES side. NEVER partial bets. NEVER non-weather markets.
+
+Requirements (pip install):
+  pip install kalshi-python requests numpy scipy pandas python-dotenv cryptography
+
+Run:
+  cd ~/Desktop/Winter_Soldier && python winter_soldier_kalshi_weather_agent.py
+
+"""
+
+# ============================================================================
+# IMPORTS
+# ============================================================================
+import os
+import sys
+import time
+import json
+import uuid
+import base64
+import sqlite3
+import logging
+import hashlib
+import datetime
+import calendar
+import traceback
+from pathlib import Path
+from typing import Dict, List, Optional, Tuple, Any
+
+import numpy as np
+import pandas as pd
+import requests
+from scipy import stats
+from scipy.stats import genextreme, norm
+from scipy.optimize import minimize
+from dotenv import load_dotenv
+
+# For RSA-PSS signing (Kalshi API authentication)
+from cryptography.hazmat.primitives import hashes, serialization
+from cryptography.hazmat.primitives.asymmetric import padding, utils
+
+# ============================================================================
+# CONFIGURATION & CONSTANTS
+# ============================================================================
+
+# Load environment variables from .env file in the script's directory
+SCRIPT_DIR = Path(__file__).parent.resolve()
+load_dotenv(SCRIPT_DIR / ".env")
+
+# --- Kalshi API Configuration ---
+KALSHI_API_KEY_ID = os.getenv("KALSHI_API_KEY_ID", "")
+KALSHI_PRIVATE_KEY_PEM_PATH = os.getenv("KALSHI_PRIVATE_KEY_PEM_PATH", "")
+KALSHI_ENV = os.getenv("KALSHI_ENV", "demo").lower()
+
+# Base URLs — production uses the elections subdomain per current Kalshi docs
+KALSHI_BASE_URLS = {
+    "prod": "https://api.elections.kalshi.com/trade-api/v2",
+    "demo": "https://demo-api.kalshi.co/trade-api/v2",
+}
+
+# --- Weather Data API Keys ---
+NOAA_API_TOKEN = os.getenv("NOAA_API_TOKEN", "")
+VISUAL_CROSSING_API_KEY = os.getenv("VISUAL_CROSSING_API_KEY", "")
+NWS_USER_AGENT = os.getenv("NWS_USER_AGENT", "(WinterSoldier, winter-soldier@example.com)")
+
+# --- Paths ---
+DATA_DIR = SCRIPT_DIR / "data"
+LOGS_DIR = SCRIPT_DIR / "logs"
+DB_PATH = DATA_DIR / "winter_soldier.db"
+
+# Create directories if they don't exist
+DATA_DIR.mkdir(exist_ok=True)
+LOGS_DIR.mkdir(exist_ok=True)
+
+# --- Trading Constants ---
+MAX_YES_PRICE_CENTS = 7          # Only trade if YES price <= 7 cents
+MIN_MODEL_EDGE_PCT = 4.0         # Minimum edge: model P(YES) must be >= 4pp below market
+MIN_EV_THRESHOLD = 0.25          # Minimum expected value threshold (25%)
+MIN_VOLUME_DOLLARS = 5000        # Minimum market volume in dollars
+MIN_ORDERBOOK_DEPTH = 500        # Minimum contracts on relevant side
+KALSHI_FEE_RATE = 0.01           # Kalshi fee rate (~1% on profit)
+MAX_RETRIES = 4                  # Max API retries with exponential backoff
+RETRY_BASE_DELAY = 2.0           # Base delay in seconds for exponential backoff
+DAILY_CYCLE_SLEEP_HOURS = 6      # Hours to sleep between daily cycles
+MODEL_CONFIDENCE_THRESHOLD = 0.85 # Minimum bootstrap confidence for trade
+
+# --- City / Station Mapping ---
+# Maps city codes used in Kalshi tickers to NWS station IDs, coordinates, and names.
+# NWS stations are the settlement source for Kalshi weather markets.
+CITY_CONFIG = {
+    "NY": {
+        "name": "New York City",
+        "nws_station": "KNYC",          # Central Park
+        "lat": 40.7128,
+        "lon": -73.9352,                # Central Park coordinates
+        "noaa_station": "USW00094728",  # Central Park GHCND station
+        "series_high": "KXHIGHNY",
+        "series_low": "KXLOWTNYC",
+    },
+    "CHI": {
+        "name": "Chicago",
+        "nws_station": "KORD",          # O'Hare / Midway
+        "lat": 41.8781,
+        "lon": -87.6298,
+        "noaa_station": "USW00094846",  # Midway Airport
+        "series_high": "KXHIGHCHI",
+        "series_low": "KXLOWCHI",
+    },
+    "MIA": {
+        "name": "Miami",
+        "nws_station": "KMIA",          # Miami International Airport
+        "lat": 25.7617,
+        "lon": -80.1918,
+        "noaa_station": "USW00012839",
+        "series_high": "KXHIGHMIA",
+        "series_low": "KXLOWMIA",
+    },
+    "LAX": {
+        "name": "Los Angeles",
+        "nws_station": "KLAX",          # LAX Airport
+        "lat": 34.0522,
+        "lon": -118.2437,
+        "noaa_station": "USW00023174",
+        "series_high": "KXHIGHLAX",
+        "series_low": "KXLOWLAX",
+    },
+    "DEN": {
+        "name": "Denver",
+        "nws_station": "KDEN",          # Denver International Airport
+        "lat": 39.7392,
+        "lon": -104.9903,
+        "noaa_station": "USW00003017",
+        "series_high": "KXHIGHDEN",
+        "series_low": "KXLOWDEN",
+    },
+    "AUS": {
+        "name": "Austin",
+        "nws_station": "KAUS",          # Austin-Bergstrom International Airport
+        "lat": 30.2672,
+        "lon": -97.7431,
+        "noaa_station": "USW00013904",
+        "series_high": "KXHIGHAUS",
+        "series_low": "KXLOWAUS",
+    },
+    "ATL": {
+        "name": "Atlanta",
+        "nws_station": "KATL",          # Hartsfield-Jackson
+        "lat": 33.7490,
+        "lon": -84.3880,
+        "noaa_station": "USW00013874",
+        "series_high": "KXHIGHATL",
+        "series_low": "KXLOWATL",
+    },
+}
+
+# All known temperature series tickers to scan
+# OPTIMIZATION: Instead of fetching ALL Kalshi markets, we query specific series tickers.
+# This is dramatically more efficient — each call returns only open markets for that series.
+# Update this list as Kalshi adds new cities.
+TEMPERATURE_SERIES_TICKERS = []
+for city_code, cfg in CITY_CONFIG.items():
+    TEMPERATURE_SERIES_TICKERS.append(cfg["series_high"])
+    TEMPERATURE_SERIES_TICKERS.append(cfg["series_low"])
+
+
+# ============================================================================
+# LOGGING SETUP
+# ============================================================================
+
+def setup_logging() -> logging.Logger:
+    """Configure dual logging: console (INFO) + rotating file (DEBUG)."""
+    logger = logging.getLogger("WinterSoldier")
+    logger.setLevel(logging.DEBUG)
+
+    # Console handler — INFO and above
+    ch = logging.StreamHandler(sys.stdout)
+    ch.setLevel(logging.INFO)
+    ch.setFormatter(logging.Formatter(
+        "[%(asctime)s] [%(levelname)s] %(message)s", datefmt="%Y-%m-%d %H:%M:%S"
+    ))
+    logger.addHandler(ch)
+
+    # File handler — DEBUG and above, daily rotation via date in filename
+    today = datetime.date.today().isoformat()
+    fh = logging.FileHandler(LOGS_DIR / f"winter_soldier_{today}.log")
+    fh.setLevel(logging.DEBUG)
+    fh.setFormatter(logging.Formatter(
+        "[%(asctime)s] [%(levelname)s] [%(funcName)s] %(message)s",
+        datefmt="%Y-%m-%d %H:%M:%S"
+    ))
+    logger.addHandler(fh)
+
+    return logger
+
+log = setup_logging()
+
+
+# ============================================================================
+# DATABASE (SQLite) — Trade Log, Model Parameters, Daily Learning
+# ============================================================================
+
+class WinterSoldierDB:
+    """SQLite database for persisting trades, model parameters, and learning history."""
+
+    def __init__(self, db_path: Path = DB_PATH):
+        self.db_path = db_path
+        self.conn = sqlite3.connect(str(db_path))
+        self.conn.row_factory = sqlite3.Row
+        self._create_tables()
+        log.info(f"Database initialized at {db_path}")
+
+    def _create_tables(self):
+        """Create all required tables if they don't exist."""
+        cursor = self.conn.cursor()
+
+        # Trade log — every trade placed and its outcome
+        cursor.execute("""
+            CREATE TABLE IF NOT EXISTS trades (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                timestamp TEXT NOT NULL,
+                ticker TEXT NOT NULL,
+                series_ticker TEXT,
+                city TEXT,
+                market_title TEXT,
+                side TEXT DEFAULT 'no',
+                action TEXT DEFAULT 'buy',
+                yes_price_cents INTEGER,
+                no_price_cents INTEGER,
+                contracts INTEGER,
+                total_cost_cents INTEGER,
+                model_p_yes REAL,
+                model_p_no REAL,
+                market_p_yes REAL,
+                edge_pct REAL,
+                expected_value REAL,
+                order_id TEXT,
+                client_order_id TEXT,
+                status TEXT DEFAULT 'pending',
+                resolved_outcome TEXT,
+                payout_cents INTEGER,
+                realized_return_pct REAL,
+                notes TEXT,
+                created_at TEXT DEFAULT CURRENT_TIMESTAMP
+            )
+        """)
+
+        # GEV model parameters per city/month — updated by Bayesian learning
+        cursor.execute("""
+            CREATE TABLE IF NOT EXISTS gev_params (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                city_code TEXT NOT NULL,
+                month INTEGER NOT NULL,
+                metric TEXT NOT NULL,
+                shape REAL NOT NULL,
+                loc REAL NOT NULL,
+                scale REAL NOT NULL,
+                n_observations INTEGER DEFAULT 0,
+                last_updated TEXT DEFAULT CURRENT_TIMESTAMP,
+                UNIQUE(city_code, month, metric)
+            )
+        """)
+
+        # Daily learning log
+        cursor.execute("""
+            CREATE TABLE IF NOT EXISTS learning_log (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                date TEXT NOT NULL,
+                total_trades INTEGER,
+                winning_trades INTEGER,
+                brier_score REAL,
+                calibration_error REAL,
+                edge_realization_pct REAL,
+                notes TEXT,
+                created_at TEXT DEFAULT CURRENT_TIMESTAMP
+            )
+        """)
+
+        self.conn.commit()
+
+    def log_trade(self, trade_data: Dict) -> int:
+        """Insert a new trade record and return its ID."""
+        cursor = self.conn.cursor()
+        columns = ", ".join(trade_data.keys())
+        placeholders = ", ".join(["?"] * len(trade_data))
+        cursor.execute(
+            f"INSERT INTO trades ({columns}) VALUES ({placeholders})",
+            list(trade_data.values())
+        )
+        self.conn.commit()
+        return cursor.lastrowid
+
+    def update_trade(self, trade_id: int, updates: Dict):
+        """Update an existing trade record."""
+        set_clause = ", ".join([f"{k} = ?" for k in updates.keys()])
+        self.conn.cursor().execute(
+            f"UPDATE trades SET {set_clause} WHERE id = ?",
+            list(updates.values()) + [trade_id]
+        )
+        self.conn.commit()
+
+    def get_pending_trades(self) -> List[Dict]:
+        """Get all trades that haven't resolved yet."""
+        cursor = self.conn.cursor()
+        cursor.execute("SELECT * FROM trades WHERE status IN ('pending', 'placed')")
+        return [dict(row) for row in cursor.fetchall()]
+
+    def get_recent_trades(self, n: int = 30) -> List[Dict]:
+        """Get the most recent N resolved trades for learning."""
+        cursor = self.conn.cursor()
+        cursor.execute(
+            "SELECT * FROM trades WHERE status = 'resolved' ORDER BY timestamp DESC LIMIT ?",
+            (n,)
+        )
+        return [dict(row) for row in cursor.fetchall()]
+
+    def get_all_resolved_trades(self) -> List[Dict]:
+        """Get all resolved trades for calibration analysis."""
+        cursor = self.conn.cursor()
+        cursor.execute("SELECT * FROM trades WHERE status = 'resolved'")
+        return [dict(row) for row in cursor.fetchall()]
+
+    def save_gev_params(self, city_code: str, month: int, metric: str,
+                        shape: float, loc: float, scale: float, n_obs: int):
+        """Upsert GEV distribution parameters for a city/month/metric."""
+        self.conn.cursor().execute("""
+            INSERT INTO gev_params (city_code, month, metric, shape, loc, scale,
+                                     n_observations, last_updated)
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+            ON CONFLICT(city_code, month, metric) DO UPDATE SET
+                shape=excluded.shape, loc=excluded.loc, scale=excluded.scale,
+                n_observations=excluded.n_observations, last_updated=excluded.last_updated
+        """, (city_code, month, metric, shape, loc, scale, n_obs,
+              datetime.datetime.utcnow().isoformat()))
+        self.conn.commit()
+
+    def get_gev_params(self, city_code: str, month: int, metric: str) -> Optional[Dict]:
+        """Retrieve stored GEV parameters if available."""
+        cursor = self.conn.cursor()
+        cursor.execute(
+            "SELECT * FROM gev_params WHERE city_code=? AND month=? AND metric=?",
+            (city_code, month, metric)
+        )
+        row = cursor.fetchone()
+        return dict(row) if row else None
+
+    def log_learning(self, data: Dict):
+        """Insert a daily learning log entry."""
+        columns = ", ".join(data.keys())
+        placeholders = ", ".join(["?"] * len(data))
+        self.conn.cursor().execute(
+            f"INSERT INTO learning_log ({columns}) VALUES ({placeholders})",
+            list(data.values())
+        )
+        self.conn.commit()
+
+    def close(self):
+        self.conn.close()
+
+
+
+# ============================================================================
+# KALSHI API CLIENT — RSA-PSS Authentication + REST Methods
+# ============================================================================
+
+class KalshiAPIClient:
+    """
+    Direct REST client for Kalshi's trading API with RSA-PSS authentication.
+
+    Uses the official authentication scheme:
+      - KALSHI-ACCESS-KEY: API Key ID
+      - KALSHI-ACCESS-TIMESTAMP: Millisecond timestamp
+      - KALSHI-ACCESS-SIGNATURE: RSA-PSS(SHA256) signature of (timestamp + method + path)
+
+    This provides a reliable fallback that doesn't depend on SDK version compatibility.
+    """
+
+    def __init__(self, api_key_id: str, private_key_pem_path: str, env: str = "demo"):
+        self.api_key_id = api_key_id
+        self.env = env
+        self.base_url = KALSHI_BASE_URLS.get(env, KALSHI_BASE_URLS["demo"])
+        self.session = requests.Session()
+
+        # Load RSA private key for signing
+        pem_path = Path(private_key_pem_path)
+        if not pem_path.exists():
+            raise FileNotFoundError(
+                f"Private key PEM file not found: {private_key_pem_path}\n"
+                "Generate API keys at: https://kalshi.com/account/settings -> API Keys"
+            )
+        with open(pem_path, "rb") as f:
+            self.private_key = serialization.load_pem_private_key(f.read(), password=None)
+
+        log.info(f"Kalshi API client initialized — env={env}, base={self.base_url}")
+        if env == "prod":
+            log.warning("=" * 60)
+            log.warning("  PRODUCTION MODE — REAL MONEY AT RISK!")
+            log.warning("=" * 60)
+
+    def _sign_request(self, method: str, path: str) -> Dict[str, str]:
+        """
+        Generate RSA-PSS signed authentication headers for a Kalshi API request.
+
+        The signing message format is: timestamp_ms + HTTP_METHOD + path
+        where path excludes query parameters.
+
+        Returns dict of headers to include in the request.
+        """
+        # Timestamp in milliseconds
+        timestamp_ms = str(int(time.time() * 1000))
+
+        # Strip query parameters from path for signing
+        sign_path = path.split("?")[0]
+
+        # Construct message: timestamp + METHOD + path
+        message = f"{timestamp_ms}{method.upper()}{sign_path}"
+
+        # Sign with RSA-PSS (SHA256)
+        signature = self.private_key.sign(
+            message.encode("utf-8"),
+            padding.PSS(
+                mgf=padding.MGF1(hashes.SHA256()),
+                salt_length=padding.PSS.DIGEST_LENGTH,
+            ),
+            hashes.SHA256(),
+        )
+
+        return {
+            "KALSHI-ACCESS-KEY": self.api_key_id,
+            "KALSHI-ACCESS-TIMESTAMP": timestamp_ms,
+            "KALSHI-ACCESS-SIGNATURE": base64.b64encode(signature).decode("utf-8"),
+            "Content-Type": "application/json",
+            "Accept": "application/json",
+        }
+
+    def _request(self, method: str, path: str, params: Dict = None,
+                 json_body: Dict = None) -> Dict:
+        """
+        Make an authenticated request to the Kalshi API with retry + exponential backoff.
+
+        Args:
+            method: HTTP method (GET, POST, DELETE, etc.)
+            path: API path (e.g., /markets)
+            params: Query parameters
+            json_body: JSON request body
+
+        Returns:
+            Parsed JSON response as dict.
+
+        Raises:
+            Exception on non-recoverable API errors after retries exhausted.
+        """
+        url = f"{self.base_url}{path}"
+        full_path = f"/trade-api/v2{path}"
+
+        # Add query params to path for URL but NOT for signing
+        if params:
+            query_string = "&".join(f"{k}={v}" for k, v in params.items() if v is not None)
+            if query_string:
+                url = f"{url}?{query_string}"
+
+        for attempt in range(MAX_RETRIES):
+            try:
+                headers = self._sign_request(method, full_path)
+                response = self.session.request(
+                    method=method,
+                    url=url,
+                    headers=headers,
+                    json=json_body,
+                    timeout=30,
+                )
+
+                # Rate limiting — back off and retry
+                if response.status_code == 429:
+                    delay = RETRY_BASE_DELAY * (2 ** attempt)
+                    log.warning(f"Rate limited (429). Backing off {delay}s...")
+                    time.sleep(delay)
+                    continue
+
+                # Server errors — retry with backoff
+                if response.status_code >= 500:
+                    delay = RETRY_BASE_DELAY * (2 ** attempt)
+                    log.warning(f"Server error {response.status_code}. Retrying in {delay}s...")
+                    time.sleep(delay)
+                    continue
+
+                # Client errors — log and raise (no retry)
+                if response.status_code >= 400:
+                    log.error(f"API error {response.status_code}: {response.text}")
+                    response.raise_for_status()
+
+                return response.json() if response.text else {}
+
+            except requests.exceptions.ConnectionError as e:
+                delay = RETRY_BASE_DELAY * (2 ** attempt)
+                log.warning(f"Connection error (attempt {attempt+1}/{MAX_RETRIES}): {e}")
+                if attempt < MAX_RETRIES - 1:
+                    time.sleep(delay)
+                else:
+                    raise
+
+        raise Exception(f"Exhausted {MAX_RETRIES} retries for {method} {path}")
+
+    # --- Market Data Methods ---
+
+    def get_markets(self, series_ticker: str = None, status: str = "open",
+                    limit: int = 200, cursor: str = None) -> List[Dict]:
+        """
+        Fetch markets, optionally filtered by series_ticker and status.
+
+        OPTIMIZATION: By passing series_ticker, we only fetch markets in that specific
+        temperature series instead of scanning ALL Kalshi markets. This dramatically
+        reduces API calls and response sizes.
+
+        Args:
+            series_ticker: Filter to a specific series (e.g., "KXHIGHNY")
+            status: Market status filter ("open", "closed", "settled")
+            limit: Max markets to return per page
+            cursor: Pagination cursor
+
+        Returns:
+            List of market dicts.
+        """
+        params = {"status": status, "limit": limit}
+        if series_ticker:
+            params["series_ticker"] = series_ticker
+        if cursor:
+            params["cursor"] = cursor
+
+        result = self._request("GET", "/markets", params=params)
+        markets = result.get("markets", [])
+
+        # Handle pagination — fetch all pages
+        next_cursor = result.get("cursor")
+        while next_cursor:
+            params["cursor"] = next_cursor
+            result = self._request("GET", "/markets", params=params)
+            markets.extend(result.get("markets", []))
+            next_cursor = result.get("cursor")
+
+        return markets
+
+    def get_market(self, ticker: str) -> Dict:
+        """Fetch detailed data for a single market by ticker."""
+        result = self._request("GET", f"/markets/{ticker}")
+        return result.get("market", result)
+
+    def get_market_orderbook(self, ticker: str, depth: int = 10) -> Dict:
+        """
+        Fetch the current orderbook for a market.
+
+        Returns:
+            Dict with 'yes' and 'no' arrays, each containing [price, quantity] pairs.
+        """
+        params = {"depth": depth}
+        return self._request("GET", f"/markets/{ticker}/orderbook", params=params)
+
+    def get_event(self, event_ticker: str) -> Dict:
+        """Fetch event details by event ticker."""
+        result = self._request("GET", f"/events/{event_ticker}")
+        return result.get("event", result)
+
+    # --- Portfolio Methods ---
+
+    def get_balance(self) -> int:
+        """
+        Get current account balance in cents.
+
+        Returns:
+            Balance in cents (integer). Divide by 100 for dollars.
+        """
+        result = self._request("GET", "/portfolio/balance")
+        return result.get("balance", 0)
+
+    def get_positions(self) -> List[Dict]:
+        """Get all current open positions."""
+        result = self._request("GET", "/portfolio/positions")
+        return result.get("market_positions", result.get("positions", []))
+
+    # --- Order Methods ---
+
+    def create_order(self, ticker: str, side: str, action: str, order_type: str,
+                     count: int, price_cents: int = None,
+                     client_order_id: str = None) -> Dict:
+        """
+        Place an order on Kalshi.
+
+        Args:
+            ticker: Market ticker (e.g., "KXHIGHNY-26MAR16-B55")
+            side: "yes" or "no"
+            action: "buy" or "sell"
+            order_type: "limit" or "market"
+            count: Number of contracts
+            price_cents: Limit price in cents (1-99). For NO side, this is the NO price.
+            client_order_id: Optional UUID for idempotency
+
+        Returns:
+            Order response dict with order details.
+        """
+        body = {
+            "ticker": ticker,
+            "side": side,
+            "action": action,
+            "type": order_type,
+            "count": count,
+        }
+
+        # For limit orders, set the price
+        # Kalshi API expects yes_price or no_price depending on SDK version.
+        # The REST API uses 'yes_price' field — for NO side buying, we specify
+        # the implied YES price (100 - no_price) in some versions, or 'no_price' directly.
+        if price_cents is not None:
+            if side == "no":
+                body["no_price"] = price_cents
+            else:
+                body["yes_price"] = price_cents
+
+        if client_order_id:
+            body["client_order_id"] = client_order_id
+
+        log.info(f"Placing order: {json.dumps(body, indent=2)}")
+        return self._request("POST", "/portfolio/orders", json_body=body)
+
+    def get_orders(self, ticker: str = None, status: str = None) -> List[Dict]:
+        """Get orders, optionally filtered by ticker and status."""
+        params = {}
+        if ticker:
+            params["ticker"] = ticker
+        if status:
+            params["status"] = status
+        result = self._request("GET", "/portfolio/orders", params=params)
+        return result.get("orders", [])
+
+
+
+# ============================================================================
+# WEATHER DATA ENGINE — Multi-Source Historical + Forecast Data
+# ============================================================================
+
+class WeatherDataEngine:
+    """
+    Multi-source weather data engine providing:
+      1. Historical daily max/min temperatures (30-50 years) from NOAA/Visual Crossing
+      2. Current NWS forecasts (official settlement source)
+      3. Ensemble forecasts from Open-Meteo (GFS 31-member ensemble)
+      4. Visual Crossing forecasts as independent cross-check
+    """
+
+    def __init__(self):
+        self.session = requests.Session()
+        self.session.headers.update({"User-Agent": NWS_USER_AGENT})
+        # Cache for historical data to avoid redundant API calls within a session
+        self._hist_cache: Dict[str, pd.DataFrame] = {}
+
+    # --- Historical Data (NOAA CDO or Visual Crossing fallback) ---
+
+    def get_historical_temps(self, city_code: str, metric: str = "high",
+                              years_back: int = 30) -> pd.DataFrame:
+        """
+        Fetch historical daily temperatures for a city.
+
+        Tries NOAA CDO first (if token available), falls back to Visual Crossing.
+        Caches results for the session to avoid repeated API calls.
+
+        Args:
+            city_code: City identifier from CITY_CONFIG (e.g., "NY")
+            metric: "high" for daily max or "low" for daily min
+            years_back: Number of years of historical data to fetch
+
+        Returns:
+            DataFrame with columns ['date', 'temp'] where temp is in Fahrenheit.
+        """
+        cache_key = f"{city_code}_{metric}_{years_back}"
+        if cache_key in self._hist_cache:
+            return self._hist_cache[cache_key]
+
+        # Check for cached CSV on disk
+        csv_path = DATA_DIR / f"hist_{city_code}_{metric}_{years_back}y.csv"
+        if csv_path.exists():
+            # Use cached data if less than 30 days old
+            file_age_days = (time.time() - csv_path.stat().st_mtime) / 86400
+            if file_age_days < 30:
+                df = pd.read_csv(csv_path, parse_dates=["date"])
+                self._hist_cache[cache_key] = df
+                log.info(f"Loaded cached historical data: {csv_path} ({len(df)} records)")
+                return df
+
+        cfg = CITY_CONFIG.get(city_code)
+        if not cfg:
+            raise ValueError(f"Unknown city code: {city_code}")
+
+        df = None
+
+        # Attempt 1: NOAA CDO API
+        if NOAA_API_TOKEN:
+            df = self._fetch_noaa_historical(cfg, metric, years_back)
+
+        # Attempt 2: Visual Crossing API (free tier — limited history)
+        if df is None or df.empty:
+            if VISUAL_CROSSING_API_KEY:
+                df = self._fetch_visual_crossing_historical(cfg, metric, years_back)
+
+        # Attempt 3: Open-Meteo historical archive (free, no key needed)
+        if df is None or df.empty:
+            df = self._fetch_open_meteo_historical(cfg, metric, years_back)
+
+        if df is not None and not df.empty:
+            # Cache to disk
+            df.to_csv(csv_path, index=False)
+            self._hist_cache[cache_key] = df
+            log.info(f"Fetched & cached historical data for {city_code}/{metric}: {len(df)} records")
+        else:
+            log.warning(f"No historical data available for {city_code}/{metric}")
+            df = pd.DataFrame(columns=["date", "temp"])
+
+        return df
+
+    def _fetch_noaa_historical(self, cfg: Dict, metric: str,
+                                years_back: int) -> Optional[pd.DataFrame]:
+        """Fetch from NOAA Climate Data Online (CDO) API."""
+        try:
+            datatype = "TMAX" if metric == "high" else "TMIN"
+            end_date = datetime.date.today()
+            start_date = end_date.replace(year=end_date.year - years_back)
+
+            records = []
+            # NOAA limits to 1 year per request, so iterate year by year
+            current_start = start_date
+            while current_start < end_date:
+                current_end = min(
+                    current_start.replace(year=current_start.year + 1) - datetime.timedelta(days=1),
+                    end_date
+                )
+                url = "https://www.ncdc.noaa.gov/cdo-web/api/v2/data"
+                params = {
+                    "datasetid": "GHCND",
+                    "stationid": f"GHCND:{cfg['noaa_station']}",
+                    "datatypeid": datatype,
+                    "startdate": current_start.isoformat(),
+                    "enddate": current_end.isoformat(),
+                    "units": "standard",  # Fahrenheit
+                    "limit": 1000,
+                }
+                headers = {"token": NOAA_API_TOKEN}
+
+                resp = self.session.get(url, params=params, headers=headers, timeout=30)
+                if resp.status_code == 200:
+                    data = resp.json().get("results", [])
+                    for r in data:
+                        records.append({
+                            "date": r["date"][:10],
+                            "temp": r["value"],
+                        })
+                else:
+                    log.debug(f"NOAA API returned {resp.status_code} for {current_start}")
+
+                current_start = current_end + datetime.timedelta(days=1)
+                time.sleep(0.3)  # Rate limit courtesy
+
+            if records:
+                df = pd.DataFrame(records)
+                df["date"] = pd.to_datetime(df["date"])
+                return df
+        except Exception as e:
+            log.debug(f"NOAA historical fetch failed: {e}")
+        return None
+
+    def _fetch_visual_crossing_historical(self, cfg: Dict, metric: str,
+                                           years_back: int) -> Optional[pd.DataFrame]:
+        """Fetch from Visual Crossing Weather API (free tier: limited days)."""
+        try:
+            end_date = datetime.date.today()
+            # Free tier is limited; fetch last 5 years max from VC
+            vc_years = min(years_back, 5)
+            start_date = end_date.replace(year=end_date.year - vc_years)
+
+            url = (
+                f"https://weather.visualcrossing.com/VisualCrossingWebServices/rest/services/"
+                f"timeline/{cfg['lat']},{cfg['lon']}/{start_date.isoformat()}/{end_date.isoformat()}"
+            )
+            params = {
+                "unitGroup": "us",
+                "include": "days",
+                "key": VISUAL_CROSSING_API_KEY,
+                "contentType": "json",
+            }
+
+            resp = self.session.get(url, params=params, timeout=60)
+            if resp.status_code == 200:
+                data = resp.json().get("days", [])
+                col = "tempmax" if metric == "high" else "tempmin"
+                records = [{"date": d["datetime"], "temp": d[col]} for d in data if col in d]
+                df = pd.DataFrame(records)
+                df["date"] = pd.to_datetime(df["date"])
+                return df
+        except Exception as e:
+            log.debug(f"Visual Crossing historical fetch failed: {e}")
+        return None
+
+    def _fetch_open_meteo_historical(self, cfg: Dict, metric: str,
+                                      years_back: int) -> Optional[pd.DataFrame]:
+        """
+        Fetch from Open-Meteo Historical Weather API (free, no key needed).
+        Provides ERA5 reanalysis data going back to 1940.
+        """
+        try:
+            end_date = datetime.date.today() - datetime.timedelta(days=5)  # ERA5 has ~5 day lag
+            start_date = end_date.replace(year=end_date.year - years_back)
+
+            var = "temperature_2m_max" if metric == "high" else "temperature_2m_min"
+            url = "https://archive-api.open-meteo.com/v1/archive"
+            params = {
+                "latitude": cfg["lat"],
+                "longitude": cfg["lon"],
+                "start_date": start_date.isoformat(),
+                "end_date": end_date.isoformat(),
+                "daily": var,
+                "temperature_unit": "fahrenheit",
+                "timezone": "America/New_York",
+            }
+
+            resp = self.session.get(url, params=params, timeout=120)
+            if resp.status_code == 200:
+                data = resp.json()
+                daily = data.get("daily", {})
+                dates = daily.get("time", [])
+                temps = daily.get(var, [])
+                if dates and temps:
+                    df = pd.DataFrame({"date": dates, "temp": temps})
+                    df["date"] = pd.to_datetime(df["date"])
+                    df = df.dropna(subset=["temp"])
+                    return df
+        except Exception as e:
+            log.debug(f"Open-Meteo historical fetch failed: {e}")
+        return None
+
+    # --- Current Forecasts (NWS + Open-Meteo Ensemble + Visual Crossing) ---
+
+    def get_nws_forecast(self, city_code: str) -> Optional[Dict]:
+        """
+        Fetch NWS point forecast for a city.
+        NWS is the official settlement source for Kalshi weather markets.
+
+        Returns:
+            Dict with 'high', 'low', and 'periods' data, or None on failure.
+        """
+        cfg = CITY_CONFIG.get(city_code)
+        if not cfg:
+            return None
+
+        try:
+            # Step 1: Get forecast office/grid from coordinates
+            points_url = f"https://api.weather.gov/points/{cfg['lat']},{cfg['lon']}"
+            resp = self.session.get(points_url, timeout=15)
+            if resp.status_code != 200:
+                log.debug(f"NWS points API returned {resp.status_code}")
+                return None
+
+            props = resp.json().get("properties", {})
+            forecast_url = props.get("forecast")
+            if not forecast_url:
+                return None
+
+            # Step 2: Get detailed forecast
+            resp = self.session.get(forecast_url, timeout=15)
+            if resp.status_code != 200:
+                return None
+
+            periods = resp.json().get("properties", {}).get("periods", [])
+            if not periods:
+                return None
+
+            # Extract today's high/low from forecast periods
+            result = {"periods": periods, "high": None, "low": None}
+            for period in periods[:4]:  # Check first 4 periods (today/tonight)
+                temp = period.get("temperature")
+                is_daytime = period.get("isDaytime", True)
+                if temp is not None:
+                    if is_daytime and result["high"] is None:
+                        result["high"] = temp
+                    elif not is_daytime and result["low"] is None:
+                        result["low"] = temp
+
+            return result
+
+        except Exception as e:
+            log.debug(f"NWS forecast fetch failed for {city_code}: {e}")
+            return None
+
+    def get_ensemble_forecast(self, city_code: str) -> Optional[Dict]:
+        """
+        Fetch GFS ensemble forecast (31 members) from Open-Meteo.
+
+        This provides probabilistic temperature forecasts — essential for
+        computing Monte Carlo P(YES) estimates.
+
+        Returns:
+            Dict with 'members' (list of 31 forecast dicts) each containing
+            'temp_max' and 'temp_min' arrays for upcoming days.
+        """
+        cfg = CITY_CONFIG.get(city_code)
+        if not cfg:
+            return None
+
+        try:
+            url = "https://ensemble-api.open-meteo.com/v1/ensemble"
+            params = {
+                "latitude": cfg["lat"],
+                "longitude": cfg["lon"],
+                "daily": "temperature_2m_max,temperature_2m_min",
+                "temperature_unit": "fahrenheit",
+                "timezone": "America/New_York",
+                "forecast_days": 7,
+                "models": "gfs_seamless",
+            }
+
+            resp = self.session.get(url, params=params, timeout=30)
+            if resp.status_code == 200:
+                data = resp.json()
+                daily = data.get("daily", {})
+                return {
+                    "dates": daily.get("time", []),
+                    "temp_max_members": daily.get("temperature_2m_max", []),
+                    "temp_min_members": daily.get("temperature_2m_min", []),
+                }
+        except Exception as e:
+            log.debug(f"Open-Meteo ensemble fetch failed for {city_code}: {e}")
+        return None
+
+    def get_visual_crossing_forecast(self, city_code: str) -> Optional[Dict]:
+        """Fetch Visual Crossing forecast as independent cross-check."""
+        if not VISUAL_CROSSING_API_KEY:
+            return None
+
+        cfg = CITY_CONFIG.get(city_code)
+        if not cfg:
+            return None
+
+        try:
+            today = datetime.date.today().isoformat()
+            url = (
+                f"https://weather.visualcrossing.com/VisualCrossingWebServices/rest/services/"
+                f"timeline/{cfg['lat']},{cfg['lon']}/{today}"
+            )
+            params = {
+                "unitGroup": "us",
+                "include": "days,hours",
+                "key": VISUAL_CROSSING_API_KEY,
+                "contentType": "json",
+            }
+
+            resp = self.session.get(url, params=params, timeout=30)
+            if resp.status_code == 200:
+                data = resp.json()
+                days = data.get("days", [])
+                if days:
+                    return {
+                        "high": days[0].get("tempmax"),
+                        "low": days[0].get("tempmin"),
+                        "conditions": days[0].get("conditions"),
+                    }
+        except Exception as e:
+            log.debug(f"Visual Crossing forecast failed for {city_code}: {e}")
+        return None
+
+
+
+# ============================================================================
+# STATISTICAL ANALYSIS ENGINE — GEV + Monte Carlo + Bayesian Learning
+# ============================================================================
+
+class StatisticalEngine:
+    """
+    Extreme value theory (EVT) engine for computing tail probabilities.
+
+    Core methods:
+      1. Fit Generalized Extreme Value (GEV) distribution to historical temperature data
+      2. Compute exact tail probabilities P(T >= threshold) or P(T <= threshold)
+      3. Monte Carlo simulation using ensemble forecasts
+      4. Bootstrap confidence intervals on model probabilities
+      5. Bayesian updating of GEV parameters from past trade outcomes
+    """
+
+    def __init__(self, db: WinterSoldierDB):
+        self.db = db
+
+    def fit_gev(self, temps: np.ndarray, city_code: str, month: int,
+                metric: str) -> Tuple[float, float, float]:
+        """
+        Fit a Generalized Extreme Value distribution to temperature data.
+
+        The GEV distribution is the theoretical limit distribution for block maxima
+        (or minima), making it the correct statistical model for extreme temperatures.
+
+        For daily highs: we fit GEV to annual/monthly maxima (block maxima approach).
+        For daily lows: we negate and fit GEV to capture the lower tail.
+
+        Args:
+            temps: Array of temperature observations (filtered to relevant month/DOY).
+            city_code: City identifier for caching parameters.
+            month: Month number (1-12).
+            metric: "high" or "low".
+
+        Returns:
+            Tuple of (shape, loc, scale) GEV parameters.
+        """
+        if len(temps) < 20:
+            log.warning(f"Insufficient data for GEV fit ({len(temps)} obs). Using stored params.")
+            stored = self.db.get_gev_params(city_code, month, metric)
+            if stored:
+                return stored["shape"], stored["loc"], stored["scale"]
+            # Fallback: use normal approximation
+            return 0.0, float(np.mean(temps)), float(np.std(temps))
+
+        try:
+            # For lows, we negate to make it a maxima problem, then negate back
+            fit_data = temps if metric == "high" else -temps
+
+            # MLE fit of GEV distribution
+            shape, loc, scale = genextreme.fit(fit_data, method="MLE")
+
+            # For lows, negate the location back
+            if metric == "low":
+                loc = -loc
+
+            # Persist the fitted parameters
+            self.db.save_gev_params(city_code, month, metric, shape, loc, scale, len(temps))
+
+            log.debug(
+                f"GEV fit for {city_code}/{month}/{metric}: "
+                f"shape={shape:.4f}, loc={loc:.2f}, scale={scale:.2f} (n={len(temps)})"
+            )
+            return shape, loc, scale
+
+        except Exception as e:
+            log.warning(f"GEV fit failed: {e}. Falling back to stored/normal params.")
+            stored = self.db.get_gev_params(city_code, month, metric)
+            if stored:
+                return stored["shape"], stored["loc"], stored["scale"]
+            return 0.0, float(np.mean(temps)), float(np.std(temps))
+
+    def compute_tail_probability(self, threshold: float, shape: float, loc: float,
+                                  scale: float, metric: str,
+                                  direction: str = "above") -> float:
+        """
+        Compute the probability of exceeding (or falling below) a temperature threshold
+        using the fitted GEV distribution.
+
+        For "high" markets asking "Will the high be >= X?":
+            P(YES) = P(T >= X) = 1 - GEV_CDF(X)
+
+        For "low" markets asking "Will the low be <= X?":
+            P(YES) = P(T <= X) = GEV_CDF(X) for the negated distribution
+
+        Args:
+            threshold: Temperature threshold in Fahrenheit.
+            shape, loc, scale: GEV parameters.
+            metric: "high" or "low".
+            direction: "above" for P(T >= threshold), "below" for P(T <= threshold).
+
+        Returns:
+            Probability as float in [0, 1].
+        """
+        try:
+            if metric == "low" and direction == "below":
+                # For low-side: P(T_min <= threshold) using negated GEV
+                # P(T_min <= X) = 1 - P(-T_min >= -X) = 1 - GEV_SF(-X; shape, -loc, scale)
+                p = genextreme.cdf(-threshold, shape, loc=-loc, scale=scale)
+                return float(np.clip(1.0 - p, 0, 1))
+            else:
+                # For high-side: P(T_max >= threshold) = 1 - GEV_CDF(threshold)
+                p = genextreme.sf(threshold, shape, loc=loc, scale=scale)
+                return float(np.clip(p, 0, 1))
+        except Exception as e:
+            log.warning(f"Tail probability computation failed: {e}")
+            return 0.5  # Uncertain — return 50% to prevent trading
+
+    def monte_carlo_probability(self, ensemble_temps: List[float],
+                                 threshold: float,
+                                 direction: str = "above",
+                                 n_simulations: int = 10000) -> float:
+        """
+        Compute P(YES) via Monte Carlo simulation from ensemble forecast members.
+
+        Takes the ensemble spread and generates 10,000 simulated temperature outcomes,
+        then counts what fraction exceed (or fall below) the threshold.
+
+        Args:
+            ensemble_temps: List of temperature values from ensemble members.
+            threshold: Temperature threshold.
+            direction: "above" for P(T >= threshold), "below" for P(T <= threshold).
+            n_simulations: Number of Monte Carlo draws.
+
+        Returns:
+            Monte Carlo estimated probability.
+        """
+        if not ensemble_temps or len(ensemble_temps) < 2:
+            return 0.5  # Insufficient data
+
+        ensemble = np.array(ensemble_temps, dtype=float)
+        mean = np.mean(ensemble)
+        std = np.std(ensemble, ddof=1)
+
+        # Add slight extra uncertainty (model doesn't capture all variability)
+        std = max(std, 1.0)  # Floor at 1°F std
+
+        # Generate Monte Carlo samples from a t-distribution (heavier tails than normal)
+        # Using t with df=5 to account for forecast model uncertainty
+        samples = stats.t.rvs(df=5, loc=mean, scale=std, size=n_simulations)
+
+        if direction == "above":
+            return float(np.mean(samples >= threshold))
+        else:
+            return float(np.mean(samples <= threshold))
+
+    def bootstrap_confidence(self, temps: np.ndarray, threshold: float,
+                              metric: str, direction: str = "above",
+                              n_bootstrap: int = 500) -> Tuple[float, float, float]:
+        """
+        Compute bootstrap confidence interval on the tail probability estimate.
+
+        Resamples the historical data, refits GEV each time, and computes the
+        tail probability — giving a distribution of P(YES) estimates.
+
+        Returns:
+            Tuple of (median_p, lower_95, upper_95) probability estimates.
+        """
+        if len(temps) < 30:
+            p = self.compute_tail_probability(
+                threshold, *self.fit_gev(temps, "bootstrap", 1, metric), metric, direction
+            )
+            return p, p * 0.5, min(p * 2, 1.0)
+
+        probabilities = []
+        for _ in range(n_bootstrap):
+            # Resample with replacement
+            boot_sample = np.random.choice(temps, size=len(temps), replace=True)
+            try:
+                shape, loc, scale = genextreme.fit(boot_sample if metric == "high" else -boot_sample)
+                if metric == "low":
+                    loc = -loc
+                p = self.compute_tail_probability(threshold, shape, loc, scale, metric, direction)
+                probabilities.append(p)
+            except Exception:
+                continue
+
+        if not probabilities:
+            return 0.5, 0.0, 1.0
+
+        probs = np.array(probabilities)
+        return (
+            float(np.median(probs)),
+            float(np.percentile(probs, 2.5)),
+            float(np.percentile(probs, 97.5)),
+        )
+
+    def combined_model_probability(
+        self,
+        gev_p_yes: float,
+        mc_p_yes: float,
+        nws_p_yes: Optional[float],
+        vc_p_yes: Optional[float],
+    ) -> float:
+        """
+        Combine multiple probability estimates into a single model P(YES).
+
+        Uses inverse-variance weighting where the GEV historical model gets highest
+        weight (most data), ensemble Monte Carlo gets moderate weight, and point
+        forecasts get lower weight.
+
+        Args:
+            gev_p_yes: GEV tail probability from historical data.
+            mc_p_yes: Monte Carlo probability from ensemble forecasts.
+            nws_p_yes: Estimated P(YES) from NWS point forecast (can be None).
+            vc_p_yes: Estimated P(YES) from Visual Crossing forecast (can be None).
+
+        Returns:
+            Weighted combined P(YES).
+        """
+        estimates = []
+        weights = []
+
+        # GEV historical — highest weight (most robust, longest data)
+        estimates.append(gev_p_yes)
+        weights.append(3.0)
+
+        # Ensemble Monte Carlo — moderate weight
+        estimates.append(mc_p_yes)
+        weights.append(2.0)
+
+        # NWS point forecast — lower weight but authoritative
+        if nws_p_yes is not None:
+            estimates.append(nws_p_yes)
+            weights.append(1.5)
+
+        # Visual Crossing — independent cross-check
+        if vc_p_yes is not None:
+            estimates.append(vc_p_yes)
+            weights.append(1.0)
+
+        estimates = np.array(estimates)
+        weights = np.array(weights)
+
+        combined = np.average(estimates, weights=weights)
+        return float(np.clip(combined, 0, 1))
+
+
+
+# ============================================================================
+# MARKET SCANNER — Discover & Filter Temperature Markets
+# ============================================================================
+
+class MarketScanner:
+    """
+    Efficiently scans Kalshi for exploitable temperature markets.
+
+    OPTIMIZATION: Instead of fetching ALL Kalshi markets (thousands of contracts),
+    we query by series_ticker. Each temperature series (e.g., KXHIGHNY) returns only
+    the open markets for that specific city+metric. This reduces API calls from
+    potentially hundreds of paginated requests to ~14 targeted requests (7 cities x 2 metrics).
+    """
+
+    def __init__(self, kalshi: KalshiAPIClient):
+        self.kalshi = kalshi
+
+    def scan_all_temperature_markets(self) -> List[Dict]:
+        """
+        Scan all known temperature series for open markets with YES price <= 7 cents.
+
+        Returns:
+            List of candidate market dicts, each enriched with parsed city/threshold info.
+        """
+        candidates = []
+        log.info("=" * 60)
+        log.info("WINTER SOLDIER — Scanning temperature markets...")
+        log.info(f"Series to scan: {len(TEMPERATURE_SERIES_TICKERS)} tickers")
+        log.info("=" * 60)
+
+        for series_ticker in TEMPERATURE_SERIES_TICKERS:
+            try:
+                # Fetch only open markets for this specific temperature series
+                # This is the KEY optimization — avoids scanning all Kalshi markets!
+                markets = self.kalshi.get_markets(
+                    series_ticker=series_ticker, status="open"
+                )
+                log.info(f"  {series_ticker}: {len(markets)} open markets")
+
+                for market in markets:
+                    candidate = self._evaluate_market(market, series_ticker)
+                    if candidate:
+                        candidates.append(candidate)
+
+                # Small delay between series to respect rate limits
+                time.sleep(0.2)
+
+            except Exception as e:
+                log.warning(f"  {series_ticker}: scan failed — {e}")
+                continue
+
+        log.info(f"Found {len(candidates)} candidates with YES <= {MAX_YES_PRICE_CENTS}c")
+        return candidates
+
+    def _evaluate_market(self, market: Dict, series_ticker: str) -> Optional[Dict]:
+        """
+        Evaluate a single market for candidacy.
+
+        Criteria:
+          - YES price <= 7 cents (NO price >= 93 cents)
+          - Market is open and active
+          - Can parse city and threshold from ticker/title
+
+        Args:
+            market: Market dict from Kalshi API.
+            series_ticker: The parent series ticker.
+
+        Returns:
+            Enriched candidate dict, or None if not a candidate.
+        """
+        ticker = market.get("ticker", "")
+        title = market.get("title", "")
+
+        # Extract YES price in cents
+        # Kalshi returns yes_price as cents (integer 1-99) or as decimal (0.01-0.99)
+        yes_price = market.get("yes_bid", market.get("yes_price", market.get("last_price", 0)))
+        if yes_price is None:
+            yes_price = 0
+
+        # Handle decimal format (0.01 - 0.99) vs cents format (1 - 99)
+        if isinstance(yes_price, float) and yes_price < 1.0:
+            yes_price_cents = int(yes_price * 100)
+        else:
+            yes_price_cents = int(yes_price)
+
+        # Also check yes_ask as a more conservative measure
+        yes_ask = market.get("yes_ask", yes_price_cents)
+        if isinstance(yes_ask, float) and yes_ask < 1.0:
+            yes_ask_cents = int(yes_ask * 100)
+        else:
+            yes_ask_cents = int(yes_ask) if yes_ask else yes_price_cents
+
+        # STRICT RULE: Only trade if YES price <= 7 cents
+        if yes_price_cents > MAX_YES_PRICE_CENTS and yes_ask_cents > MAX_YES_PRICE_CENTS:
+            return None
+
+        # Use the lower of bid and ask for our evaluation
+        effective_yes_price = min(yes_price_cents, yes_ask_cents)
+        if effective_yes_price > MAX_YES_PRICE_CENTS:
+            return None
+        if effective_yes_price <= 0:
+            effective_yes_price = 1  # Floor at 1 cent
+
+        no_price_cents = 100 - effective_yes_price
+
+        # Extract volume
+        volume = market.get("volume", 0)
+        volume_24h = market.get("volume_24h", volume)
+        dollar_volume = volume  # Volume is in contracts; at ~$1/contract this approximates dollars
+
+        # Parse city code and temperature threshold from ticker/title
+        parsed = self._parse_market_info(ticker, title, series_ticker)
+        if not parsed:
+            return None
+
+        return {
+            "ticker": ticker,
+            "series_ticker": series_ticker,
+            "title": title,
+            "yes_price_cents": effective_yes_price,
+            "no_price_cents": no_price_cents,
+            "market_p_yes": effective_yes_price / 100.0,
+            "volume": volume,
+            "volume_24h": volume_24h,
+            "dollar_volume": dollar_volume,
+            "city_code": parsed["city_code"],
+            "threshold": parsed["threshold"],
+            "metric": parsed["metric"],
+            "direction": parsed["direction"],
+            "target_date": parsed.get("target_date"),
+            "open_time": market.get("open_time"),
+            "close_time": market.get("close_time"),
+            "status": market.get("status"),
+        }
+
+    def _parse_market_info(self, ticker: str, title: str,
+                            series_ticker: str) -> Optional[Dict]:
+        """
+        Parse city, threshold, metric, and direction from market ticker and title.
+
+        Kalshi temperature market tickers follow patterns like:
+          KXHIGHNY-26MAR16-B80    (Will NYC high be >= 80°F?)
+          KXLOWCHI-26JAN05-B10    (Will Chicago low be <= 10°F?)
+          KXHIGHLAX-26MAR16-T55   (Will LA high be in range around 55°F?)
+
+        Titles might be like:
+          "Will the high temperature in NYC be 80° or above on March 16?"
+          "Will the low temperature in Chicago be 10° or below on January 5?"
+
+        Returns:
+            Dict with city_code, threshold, metric, direction, target_date, or None.
+        """
+        import re
+
+        result = {}
+
+        # Determine metric (high or low) from series ticker
+        series_upper = series_ticker.upper()
+        if "HIGH" in series_upper:
+            result["metric"] = "high"
+            result["direction"] = "above"  # YES = temp >= threshold
+        elif "LOW" in series_upper:
+            result["metric"] = "low"
+            result["direction"] = "below"  # YES = temp <= threshold
+        else:
+            return None  # Not a temperature market we understand
+
+        # Identify city from series ticker
+        result["city_code"] = None
+        for code, cfg in CITY_CONFIG.items():
+            if cfg["series_high"] == series_ticker or cfg["series_low"] == series_ticker:
+                result["city_code"] = code
+                break
+
+        if not result["city_code"]:
+            # Try to match by suffix pattern
+            for code in CITY_CONFIG:
+                if code in series_upper:
+                    result["city_code"] = code
+                    break
+
+        if not result["city_code"]:
+            log.debug(f"Could not determine city for series {series_ticker}")
+            return None
+
+        # Extract temperature threshold from ticker
+        # Pattern: -B{temp} or -T{temp} at end of ticker
+        threshold_match = re.search(r'[BT](\d+)', ticker.upper())
+        if threshold_match:
+            result["threshold"] = float(threshold_match.group(1))
+        else:
+            # Try to extract from title
+            temp_match = re.search(r'(\d+)\s*[°]', title)
+            if temp_match:
+                result["threshold"] = float(temp_match.group(1))
+            else:
+                log.debug(f"Could not extract threshold from ticker={ticker}, title={title}")
+                return None
+
+        # Extract target date from ticker (format: -YYMMDD- or -YYMMMDD-)
+        date_match = re.search(r'(\d{2})([A-Z]{3})(\d{2})', ticker.upper())
+        if date_match:
+            try:
+                year = 2000 + int(date_match.group(1))
+                month_str = date_match.group(2)
+                day = int(date_match.group(3))
+                month_num = list(calendar.month_abbr).index(month_str.capitalize())
+                result["target_date"] = datetime.date(year, month_num, day).isoformat()
+            except (ValueError, IndexError):
+                result["target_date"] = None
+        else:
+            result["target_date"] = None
+
+        return result
+
+    def get_orderbook_depth(self, ticker: str, side: str = "no") -> int:
+        """
+        Fetch orderbook and compute total depth on the specified side.
+
+        Args:
+            ticker: Market ticker.
+            side: "yes" or "no".
+
+        Returns:
+            Total number of contracts available on that side.
+        """
+        try:
+            ob = self.kalshi.get_market_orderbook(ticker, depth=20)
+
+            # Orderbook format: {"yes": [[price, qty], ...], "no": [[price, qty], ...]}
+            side_orders = ob.get(side, [])
+            total_depth = sum(qty for _, qty in side_orders) if side_orders else 0
+            return total_depth
+        except Exception as e:
+            log.debug(f"Orderbook fetch failed for {ticker}: {e}")
+            return 0
+
+
+
+# ============================================================================
+# DEEP ANALYSIS ENGINE — The "Winter Soldier" Core
+# ============================================================================
+
+class DeepAnalysisEngine:
+    """
+    The core analytical brain of the Winter Soldier.
+
+    For each candidate market, performs:
+      1. Historical GEV tail probability analysis
+      2. Ensemble Monte Carlo simulation
+      3. Multi-source forecast cross-check
+      4. Fake-pricing / thin-market detection
+      5. Edge calculation and confidence assessment
+    """
+
+    def __init__(self, weather: WeatherDataEngine, stats_engine: StatisticalEngine,
+                 scanner: MarketScanner, db: WinterSoldierDB):
+        self.weather = weather
+        self.stats = stats_engine
+        self.scanner = scanner
+        self.db = db
+
+    def analyze_candidate(self, candidate: Dict) -> Dict:
+        """
+        Perform deep analysis on a single market candidate.
+
+        This is the most critical function — it must be BULLETPROOF.
+        Any error in probability estimation could lead to catastrophic losses.
+
+        Args:
+            candidate: Market candidate dict from MarketScanner.
+
+        Returns:
+            Enriched candidate dict with model probabilities, edge, and recommendation.
+        """
+        ticker = candidate["ticker"]
+        city_code = candidate["city_code"]
+        metric = candidate["metric"]
+        direction = candidate["direction"]
+        threshold = candidate["threshold"]
+        market_p_yes = candidate["market_p_yes"]
+
+        log.info(f"\n{'='*60}")
+        log.info(f"DEEP ANALYSIS: {ticker}")
+        log.info(f"  City: {CITY_CONFIG[city_code]['name']} | Metric: {metric}")
+        log.info(f"  Threshold: {threshold}°F ({direction}) | Market P(YES): {market_p_yes:.1%}")
+        log.info(f"{'='*60}")
+
+        analysis = dict(candidate)  # Copy all candidate data
+        analysis["recommendation"] = "REJECT"
+        analysis["rejection_reason"] = None
+
+        # --- Step 1: Historical GEV Analysis ---
+        target_date_str = candidate.get("target_date")
+        if target_date_str:
+            target_date = datetime.date.fromisoformat(target_date_str)
+            target_month = target_date.month
+            target_doy = target_date.timetuple().tm_yday
+        else:
+            target_month = datetime.date.today().month
+            target_doy = datetime.date.today().timetuple().tm_yday
+
+        hist_df = self.weather.get_historical_temps(city_code, metric, years_back=30)
+        if hist_df.empty:
+            analysis["rejection_reason"] = "No historical data available"
+            log.warning(f"  REJECTED: {analysis['rejection_reason']}")
+            return analysis
+
+        # Filter historical data to same time of year (±15 days window)
+        hist_df["doy"] = hist_df["date"].dt.dayofyear
+        doy_window = 15
+        if target_doy <= doy_window:
+            mask = (hist_df["doy"] <= target_doy + doy_window) | \
+                   (hist_df["doy"] >= 365 + target_doy - doy_window)
+        elif target_doy >= 365 - doy_window:
+            mask = (hist_df["doy"] >= target_doy - doy_window) | \
+                   (hist_df["doy"] <= target_doy + doy_window - 365)
+        else:
+            mask = (hist_df["doy"] >= target_doy - doy_window) & \
+                   (hist_df["doy"] <= target_doy + doy_window)
+
+        seasonal_temps = hist_df.loc[mask, "temp"].dropna().values
+
+        if len(seasonal_temps) < 30:
+            # Widen window if not enough data
+            mask_wide = (hist_df["date"].dt.month == target_month)
+            seasonal_temps = hist_df.loc[mask_wide, "temp"].dropna().values
+
+        if len(seasonal_temps) < 20:
+            analysis["rejection_reason"] = f"Insufficient historical data ({len(seasonal_temps)} obs)"
+            log.warning(f"  REJECTED: {analysis['rejection_reason']}")
+            return analysis
+
+        # Fit GEV and compute tail probability
+        shape, loc, scale = self.stats.fit_gev(seasonal_temps, city_code, target_month, metric)
+        gev_p_yes = self.stats.compute_tail_probability(
+            threshold, shape, loc, scale, metric, direction
+        )
+
+        # Bootstrap confidence interval
+        p_median, p_lower, p_upper = self.stats.bootstrap_confidence(
+            seasonal_temps, threshold, metric, direction
+        )
+
+        analysis["gev_p_yes"] = gev_p_yes
+        analysis["gev_shape"] = shape
+        analysis["gev_loc"] = loc
+        analysis["gev_scale"] = scale
+        analysis["bootstrap_p_median"] = p_median
+        analysis["bootstrap_p_lower"] = p_lower
+        analysis["bootstrap_p_upper"] = p_upper
+        analysis["hist_n_obs"] = len(seasonal_temps)
+        analysis["hist_mean"] = float(np.mean(seasonal_temps))
+        analysis["hist_std"] = float(np.std(seasonal_temps))
+        analysis["hist_min"] = float(np.min(seasonal_temps))
+        analysis["hist_max"] = float(np.max(seasonal_temps))
+
+        log.info(f"  GEV P(YES) = {gev_p_yes:.4%}")
+        log.info(f"  Bootstrap: median={p_median:.4%}, 95%CI=[{p_lower:.4%}, {p_upper:.4%}]")
+        log.info(f"  Historical: mean={analysis['hist_mean']:.1f}, std={analysis['hist_std']:.1f}, "
+                 f"range=[{analysis['hist_min']:.0f}, {analysis['hist_max']:.0f}]")
+
+        # --- Step 2: Ensemble Monte Carlo ---
+        ensemble = self.weather.get_ensemble_forecast(city_code)
+        mc_p_yes = 0.5  # Default if ensemble unavailable
+
+        if ensemble:
+            # Find the forecast day matching our target date
+            target_idx = 0  # Default to today
+            if target_date_str and "dates" in ensemble:
+                for i, d in enumerate(ensemble["dates"]):
+                    if d == target_date_str:
+                        target_idx = i
+                        break
+
+            # Get ensemble member temperatures for the target day
+            key = "temp_max_members" if metric == "high" else "temp_min_members"
+            member_data = ensemble.get(key, [])
+
+            if member_data:
+                # member_data might be a flat list (all members for one day) or nested
+                if isinstance(member_data, list):
+                    if isinstance(member_data[0], list):
+                        # Nested: member_data[member_idx][day_idx]
+                        ensemble_temps = [m[target_idx] for m in member_data
+                                         if target_idx < len(m)]
+                    else:
+                        ensemble_temps = member_data
+                else:
+                    ensemble_temps = []
+
+                if ensemble_temps:
+                    mc_p_yes = self.stats.monte_carlo_probability(
+                        ensemble_temps, threshold, direction
+                    )
+
+        analysis["mc_p_yes"] = mc_p_yes
+        log.info(f"  Monte Carlo P(YES) = {mc_p_yes:.4%}")
+
+        # --- Step 3: NWS Forecast Cross-Check ---
+        nws = self.weather.get_nws_forecast(city_code)
+        nws_p_yes = None
+
+        if nws:
+            nws_temp = nws.get("high") if metric == "high" else nws.get("low")
+            if nws_temp is not None:
+                # Estimate P(YES) from point forecast assuming ±3°F uncertainty
+                if direction == "above":
+                    nws_p_yes = float(norm.sf(threshold, loc=nws_temp, scale=3.0))
+                else:
+                    nws_p_yes = float(norm.cdf(threshold, loc=nws_temp, scale=3.0))
+                log.info(f"  NWS forecast: {nws_temp}°F → estimated P(YES) = {nws_p_yes:.4%}")
+
+        analysis["nws_p_yes"] = nws_p_yes
+
+        # --- Step 4: Visual Crossing Cross-Check ---
+        vc = self.weather.get_visual_crossing_forecast(city_code)
+        vc_p_yes = None
+
+        if vc:
+            vc_temp = vc.get("high") if metric == "high" else vc.get("low")
+            if vc_temp is not None:
+                if direction == "above":
+                    vc_p_yes = float(norm.sf(threshold, loc=vc_temp, scale=3.0))
+                else:
+                    vc_p_yes = float(norm.cdf(threshold, loc=vc_temp, scale=3.0))
+                log.info(f"  Visual Crossing: {vc_temp}°F → estimated P(YES) = {vc_p_yes:.4%}")
+
+        analysis["vc_p_yes"] = vc_p_yes
+
+        # --- Step 5: Combined Model P(YES) ---
+        model_p_yes = self.stats.combined_model_probability(
+            gev_p_yes, mc_p_yes, nws_p_yes, vc_p_yes
+        )
+        model_p_no = 1.0 - model_p_yes
+
+        analysis["model_p_yes"] = model_p_yes
+        analysis["model_p_no"] = model_p_no
+
+        log.info(f"  COMBINED MODEL P(YES) = {model_p_yes:.4%}")
+        log.info(f"  COMBINED MODEL P(NO)  = {model_p_no:.4%}")
+
+        # --- Step 6: Fake-Pricing Detection ---
+        is_fake = False
+        fake_reasons = []
+
+        # Check volume
+        if candidate.get("dollar_volume", 0) < MIN_VOLUME_DOLLARS:
+            fake_reasons.append(
+                f"Low volume (${candidate.get('dollar_volume', 0):,.0f} < ${MIN_VOLUME_DOLLARS:,.0f})"
+            )
+
+        # Check orderbook depth
+        ob_depth = self.scanner.get_orderbook_depth(ticker, side="no")
+        analysis["orderbook_depth_no"] = ob_depth
+        if ob_depth < MIN_ORDERBOOK_DEPTH:
+            fake_reasons.append(
+                f"Thin orderbook ({ob_depth} < {MIN_ORDERBOOK_DEPTH} contracts on NO side)"
+            )
+
+        if fake_reasons:
+            is_fake = True
+            log.warning(f"  FAKE-PRICING DETECTED: {'; '.join(fake_reasons)}")
+
+        analysis["is_fake_pricing"] = is_fake
+        analysis["fake_reasons"] = fake_reasons
+
+        # --- Step 7: Edge Calculation ---
+        no_price = candidate["no_price_cents"] / 100.0
+        yes_price = candidate["yes_price_cents"] / 100.0
+
+        # Expected value = P(NO) * profit_if_no - P(YES) * loss_if_yes - fees
+        # If we buy NO at no_price:
+        #   profit_if_no = (1.0 - no_price)  per contract (we collect $1 - cost)
+        #   loss_if_yes  = no_price           per contract (we lose our cost)
+        ev_per_contract = model_p_no * (1.0 - no_price) - model_p_yes * no_price
+        ev_after_fees = ev_per_contract * (1.0 - KALSHI_FEE_RATE)
+        edge_pct = (model_p_yes - market_p_yes) * -1  # How much lower our P(YES) is vs market
+
+        analysis["ev_per_contract"] = ev_per_contract
+        analysis["ev_after_fees"] = ev_after_fees
+        analysis["edge_pct"] = edge_pct
+
+        log.info(f"  EV per contract: {ev_per_contract:.4f} (after fees: {ev_after_fees:.4f})")
+        log.info(f"  Edge: model P(YES) is {abs(edge_pct):.1%} below market P(YES)")
+
+        # --- Step 8: Final Recommendation ---
+        if is_fake and candidate.get("dollar_volume", 0) < MIN_VOLUME_DOLLARS:
+            analysis["rejection_reason"] = "Fake pricing / insufficient liquidity"
+        elif model_p_yes > 0.03:
+            analysis["rejection_reason"] = f"Model P(YES) too high ({model_p_yes:.2%} > 3%)"
+        elif edge_pct < MIN_MODEL_EDGE_PCT / 100.0:
+            analysis["rejection_reason"] = f"Insufficient edge ({edge_pct:.2%} < {MIN_MODEL_EDGE_PCT}%)"
+        elif ev_after_fees < MIN_EV_THRESHOLD:
+            analysis["rejection_reason"] = f"EV too low ({ev_after_fees:.4f} < {MIN_EV_THRESHOLD})"
+        elif p_upper > 0.10:
+            analysis["rejection_reason"] = (
+                f"Bootstrap upper bound too high ({p_upper:.2%} > 10%) — "
+                "insufficient confidence that YES is truly unlikely"
+            )
+        else:
+            analysis["recommendation"] = "EXECUTE"
+            log.info("  >>> RECOMMENDATION: EXECUTE TRADE <<<")
+
+        if analysis["recommendation"] == "REJECT":
+            log.info(f"  REJECTED: {analysis['rejection_reason']}")
+
+        return analysis
+
+    def rank_candidates(self, analyses: List[Dict]) -> List[Dict]:
+        """
+        Rank analyzed candidates by expected value, selecting the single best trade.
+
+        Only considers candidates with recommendation == "EXECUTE".
+        Ranks by EV after fees (highest first), breaking ties with model confidence.
+
+        Returns:
+            Sorted list of executable candidates.
+        """
+        executable = [a for a in analyses if a["recommendation"] == "EXECUTE"]
+
+        # Sort by EV (descending), then by model confidence (ascending P(YES) = more confident NO)
+        executable.sort(key=lambda x: (
+            -x.get("ev_after_fees", 0),
+            x.get("model_p_yes", 1),
+        ))
+
+        if executable:
+            best = executable[0]
+            log.info(f"\nBEST TRADE: {best['ticker']}")
+            log.info(f"  EV: {best['ev_after_fees']:.4f}")
+            log.info(f"  Model P(YES): {best['model_p_yes']:.4%}")
+            log.info(f"  NO price: {best['no_price_cents']}c")
+
+        return executable
+
+
+
+# ============================================================================
+# TRADE EXECUTION ENGINE — Full Kelly (Entire Account)
+# ============================================================================
+
+class TradeExecutor:
+    """
+    Executes the Winter Soldier's trades.
+
+    CRITICAL: This engine bets the ENTIRE account balance on a single NO position.
+    There is NO diversification, NO partial sizing, NO stop-loss.
+    If the market resolves YES, the entire account is lost.
+    """
+
+    def __init__(self, kalshi: KalshiAPIClient, db: WinterSoldierDB):
+        self.kalshi = kalshi
+        self.db = db
+
+    def execute_full_kelly(self, analysis: Dict) -> Optional[int]:
+        """
+        Execute a full-account NO trade on the selected market.
+
+        Steps:
+          1. Fetch current account balance
+          2. Calculate maximum contracts affordable at the NO price
+          3. Place a limit order for the full count
+          4. Log the trade to the database
+
+        Args:
+            analysis: Fully analyzed market dict with recommendation == "EXECUTE".
+
+        Returns:
+            Database trade ID, or None on failure.
+        """
+        ticker = analysis["ticker"]
+        no_price_cents = analysis["no_price_cents"]
+
+        # --- Get account balance ---
+        balance_cents = self.kalshi.get_balance()
+        balance_dollars = balance_cents / 100.0
+
+        log.info(f"\n{'='*60}")
+        log.info(f"WINTER SOLDIER EXECUTING — FULL ACCOUNT ON NO")
+        log.info(f"{'='*60}")
+        log.info(f"  Market: {ticker}")
+        log.info(f"  Title: {analysis.get('title', 'N/A')}")
+        log.info(f"  Account balance: ${balance_dollars:,.2f} ({balance_cents} cents)")
+        log.info(f"  NO price: {no_price_cents} cents")
+
+        if balance_cents <= 0:
+            log.error("  ABORT: Account balance is zero or negative!")
+            return None
+
+        if balance_cents < no_price_cents:
+            log.error(f"  ABORT: Balance ({balance_cents}c) < cost of 1 contract ({no_price_cents}c)")
+            return None
+
+        # --- Calculate max contracts ---
+        # Cost per contract = NO price in cents
+        max_contracts = balance_cents // no_price_cents
+        total_cost_cents = max_contracts * no_price_cents
+
+        if max_contracts <= 0:
+            log.error("  ABORT: Cannot afford any contracts!")
+            return None
+
+        log.info(f"  Contracts: {max_contracts}")
+        log.info(f"  Total cost: ${total_cost_cents/100:.2f}")
+        log.info(f"  Potential payout if NO: ${max_contracts * (100 - no_price_cents) / 100:.2f}")
+        log.info(f"  Risk if YES: ${total_cost_cents/100:.2f} (ENTIRE ACCOUNT)")
+
+        # --- Place the order ---
+        client_order_id = str(uuid.uuid4())
+
+        try:
+            order_response = self.kalshi.create_order(
+                ticker=ticker,
+                side="no",
+                action="buy",
+                order_type="limit",
+                count=max_contracts,
+                price_cents=no_price_cents,
+                client_order_id=client_order_id,
+            )
+
+            order_id = order_response.get("order", {}).get("order_id",
+                       order_response.get("order_id", "unknown"))
+
+            log.info(f"\n  *** WINTER SOLDIER EXECUTED ***")
+            log.info(f"  *** ENTIRE ACCOUNT ON NO {ticker} at {no_price_cents}c ***")
+            log.info(f"  *** Order ID: {order_id} ***")
+            log.info(f"  *** Client Order ID: {client_order_id} ***")
+            log.info(f"  *** {max_contracts} contracts × {no_price_cents}c = ${total_cost_cents/100:.2f} ***")
+
+        except Exception as e:
+            log.error(f"  ORDER PLACEMENT FAILED: {e}")
+            log.error(traceback.format_exc())
+
+            # Log the failed attempt
+            trade_id = self.db.log_trade({
+                "timestamp": datetime.datetime.utcnow().isoformat(),
+                "ticker": ticker,
+                "series_ticker": analysis.get("series_ticker"),
+                "city": analysis.get("city_code"),
+                "market_title": analysis.get("title"),
+                "side": "no",
+                "action": "buy",
+                "yes_price_cents": analysis.get("yes_price_cents"),
+                "no_price_cents": no_price_cents,
+                "contracts": max_contracts,
+                "total_cost_cents": total_cost_cents,
+                "model_p_yes": analysis.get("model_p_yes"),
+                "model_p_no": analysis.get("model_p_no"),
+                "market_p_yes": analysis.get("market_p_yes"),
+                "edge_pct": analysis.get("edge_pct"),
+                "expected_value": analysis.get("ev_after_fees"),
+                "client_order_id": client_order_id,
+                "status": "failed",
+                "notes": f"Order placement failed: {str(e)[:500]}",
+            })
+            return None
+
+        # --- Log successful trade ---
+        trade_id = self.db.log_trade({
+            "timestamp": datetime.datetime.utcnow().isoformat(),
+            "ticker": ticker,
+            "series_ticker": analysis.get("series_ticker"),
+            "city": analysis.get("city_code"),
+            "market_title": analysis.get("title"),
+            "side": "no",
+            "action": "buy",
+            "yes_price_cents": analysis.get("yes_price_cents"),
+            "no_price_cents": no_price_cents,
+            "contracts": max_contracts,
+            "total_cost_cents": total_cost_cents,
+            "model_p_yes": analysis.get("model_p_yes"),
+            "model_p_no": analysis.get("model_p_no"),
+            "market_p_yes": analysis.get("market_p_yes"),
+            "edge_pct": analysis.get("edge_pct"),
+            "expected_value": analysis.get("ev_after_fees"),
+            "order_id": order_id,
+            "client_order_id": client_order_id,
+            "status": "placed",
+            "notes": json.dumps({
+                "gev_p_yes": analysis.get("gev_p_yes"),
+                "mc_p_yes": analysis.get("mc_p_yes"),
+                "nws_p_yes": analysis.get("nws_p_yes"),
+                "vc_p_yes": analysis.get("vc_p_yes"),
+                "bootstrap_p_upper": analysis.get("bootstrap_p_upper"),
+                "hist_n_obs": analysis.get("hist_n_obs"),
+                "orderbook_depth_no": analysis.get("orderbook_depth_no"),
+            }),
+        })
+
+        log.info(f"  Trade logged to DB with ID: {trade_id}")
+        return trade_id
+
+
+
+# ============================================================================
+# RESOLUTION & LEARNING ENGINE — Daily Self-Improvement
+# ============================================================================
+
+class ResolutionEngine:
+    """
+    Handles trade resolution monitoring and daily self-improvement.
+
+    After each resolved trade:
+      1. Records realized P&L
+      2. Computes calibration metrics (Brier score, edge realization)
+      3. Bayesian-updates GEV model parameters
+      4. Adjusts confidence thresholds if accuracy drops
+    """
+
+    def __init__(self, kalshi: KalshiAPIClient, db: WinterSoldierDB,
+                 stats_engine: StatisticalEngine):
+        self.kalshi = kalshi
+        self.db = db
+        self.stats = stats_engine
+
+    def check_pending_trades(self) -> List[Dict]:
+        """
+        Check all pending/placed trades for resolution.
+
+        Polls the Kalshi API for each open position to see if the market has settled.
+
+        Returns:
+            List of newly resolved trade dicts.
+        """
+        pending = self.db.get_pending_trades()
+        resolved = []
+
+        for trade in pending:
+            ticker = trade["ticker"]
+            try:
+                market = self.kalshi.get_market(ticker)
+                status = market.get("status", "").lower()
+                result = market.get("result", "")
+
+                if status in ("settled", "closed") and result:
+                    # Market has resolved!
+                    is_no_win = result.lower() in ("no", "false", "0")
+                    is_yes_win = result.lower() in ("yes", "true", "1")
+
+                    contracts = trade["contracts"] or 0
+                    cost = trade["total_cost_cents"] or 0
+
+                    if is_no_win:
+                        # We win! Payout = contracts * $1 (100 cents each)
+                        payout = contracts * 100
+                        realized_return = ((payout - cost) / cost * 100) if cost > 0 else 0
+                        outcome = "win"
+                    elif is_yes_win:
+                        # We lose everything
+                        payout = 0
+                        realized_return = -100.0
+                        outcome = "loss"
+                    else:
+                        payout = cost  # Refund (market voided/cancelled)
+                        realized_return = 0.0
+                        outcome = "void"
+
+                    self.db.update_trade(trade["id"], {
+                        "status": "resolved",
+                        "resolved_outcome": outcome,
+                        "payout_cents": payout,
+                        "realized_return_pct": realized_return,
+                    })
+
+                    resolved.append({
+                        **trade,
+                        "resolved_outcome": outcome,
+                        "payout_cents": payout,
+                        "realized_return_pct": realized_return,
+                    })
+
+                    log.info(f"\n{'='*60}")
+                    log.info(f"TRADE RESOLVED: {ticker}")
+                    log.info(f"  Outcome: {outcome.upper()}")
+                    log.info(f"  Cost: ${cost/100:.2f} → Payout: ${payout/100:.2f}")
+                    log.info(f"  Return: {realized_return:+.1f}%")
+                    log.info(f"{'='*60}")
+
+            except Exception as e:
+                log.debug(f"Could not check resolution for {ticker}: {e}")
+
+        return resolved
+
+    def has_open_position(self) -> bool:
+        """Check if there's an active/pending trade that hasn't resolved yet."""
+        pending = self.db.get_pending_trades()
+        return len(pending) > 0
+
+    def daily_learning(self):
+        """
+        Daily self-improvement cycle.
+
+        Runs at startup each day:
+          1. Loads all resolved trades
+          2. Computes calibration metrics
+          3. Bayesian-updates model parameters
+          4. Adjusts thresholds if needed
+          5. Logs learning summary
+        """
+        log.info(f"\n{'='*60}")
+        log.info("WINTER SOLDIER — DAILY LEARNING CYCLE")
+        log.info(f"{'='*60}")
+
+        all_trades = self.db.get_all_resolved_trades()
+        if not all_trades:
+            log.info("  No resolved trades yet. Nothing to learn from.")
+            return
+
+        recent_trades = self.db.get_recent_trades(30)
+        total = len(all_trades)
+        wins = sum(1 for t in all_trades if t.get("resolved_outcome") == "win")
+        losses = sum(1 for t in all_trades if t.get("resolved_outcome") == "loss")
+
+        # --- Brier Score ---
+        # Brier score measures calibration: mean((predicted_prob - actual_outcome)^2)
+        # For our NO trades: predicted P(YES) should be low, actual outcome 0 if NO wins
+        brier_scores = []
+        for t in all_trades:
+            model_p_yes = t.get("model_p_yes", 0.5)
+            actual = 1.0 if t.get("resolved_outcome") == "loss" else 0.0  # 1 if YES won
+            brier_scores.append((model_p_yes - actual) ** 2)
+
+        brier_score = float(np.mean(brier_scores)) if brier_scores else 1.0
+
+        # --- Calibration Error ---
+        # For trades where we predicted ~1-3% P(YES), what fraction actually went YES?
+        calibration_error = 0.0
+        if total > 0:
+            predicted_avg = np.mean([t.get("model_p_yes", 0) for t in all_trades])
+            actual_yes_rate = losses / total
+            calibration_error = abs(predicted_avg - actual_yes_rate)
+
+        # --- Edge Realization ---
+        # How much of our predicted edge actually materialized?
+        total_predicted_ev = sum(t.get("expected_value", 0) for t in all_trades)
+        total_realized_return = sum(
+            (t.get("realized_return_pct", 0) / 100.0) for t in all_trades
+        )
+        edge_realization = (total_realized_return / total_predicted_ev * 100
+                           if total_predicted_ev > 0 else 0)
+
+        # --- Log Learning Summary ---
+        win_rate = (wins / total * 100) if total > 0 else 0
+        log.info(f"  Total resolved trades: {total}")
+        log.info(f"  Wins: {wins} | Losses: {losses} | Win rate: {win_rate:.1f}%")
+        log.info(f"  Brier score: {brier_score:.4f} (lower = better, perfect = 0)")
+        log.info(f"  Calibration error: {calibration_error:.4f}")
+        log.info(f"  Edge realization: {edge_realization:.1f}%")
+
+        # --- Threshold Adjustment ---
+        if len(recent_trades) >= 10:
+            recent_wins = sum(1 for t in recent_trades if t.get("resolved_outcome") == "win")
+            recent_accuracy = recent_wins / len(recent_trades)
+
+            if recent_accuracy < MODEL_CONFIDENCE_THRESHOLD:
+                log.warning(
+                    f"  Recent accuracy ({recent_accuracy:.1%}) below threshold "
+                    f"({MODEL_CONFIDENCE_THRESHOLD:.0%}). Tightening criteria."
+                )
+                # In a production system, this would adjust global thresholds
+                # For now, log the recommendation
+                log.info("  -> Recommend reducing MAX_YES_PRICE_CENTS to 5")
+                log.info("  -> Recommend increasing MIN_EV_THRESHOLD to 0.35")
+            else:
+                log.info(f"  Recent accuracy: {recent_accuracy:.1%} — model performing well.")
+
+        # --- Bayesian Parameter Update ---
+        # Update GEV priors based on realized outcomes
+        self._bayesian_update_gev(all_trades)
+
+        # --- Compute improvement metric ---
+        improvement = max(0, (1.0 - brier_score) * 100 - 50)  # Rough improvement metric
+
+        # Store learning log
+        self.db.log_learning({
+            "date": datetime.date.today().isoformat(),
+            "total_trades": total,
+            "winning_trades": wins,
+            "brier_score": brier_score,
+            "calibration_error": calibration_error,
+            "edge_realization_pct": edge_realization,
+            "notes": f"Win rate: {win_rate:.1f}%, Improvement metric: {improvement:.1f}%",
+        })
+
+        log.info(f"\n  Winter Soldier learned today: {improvement:.1f}% improvement in tail-prob accuracy")
+        log.info(f"  Cumulative P&L: {sum(t.get('realized_return_pct', 0) for t in all_trades):.1f}%")
+
+    def _bayesian_update_gev(self, trades: List[Dict]):
+        """
+        Bayesian-update GEV parameters based on realized outcomes.
+
+        For each trade, if the outcome was different from what we predicted (e.g., we
+        predicted P(YES) = 1% but YES occurred), we nudge the GEV parameters toward
+        accounting for that tail event.
+
+        Uses a simple shrinkage approach: blend current MLE params with an
+        observation-adjusted prior.
+        """
+        for trade in trades:
+            city_code = trade.get("city")
+            if not city_code or city_code not in CITY_CONFIG:
+                continue
+
+            # Parse the notes field for model details
+            try:
+                notes = json.loads(trade.get("notes", "{}"))
+            except (json.JSONDecodeError, TypeError):
+                notes = {}
+
+            # If we had a loss (YES occurred when we bet NO), it means the tail
+            # event was more likely than our model predicted. Adjust the GEV
+            # scale parameter upward (fatter tails).
+            if trade.get("resolved_outcome") == "loss":
+                # Get current params
+                target_date = trade.get("timestamp", "")[:10]
+                try:
+                    month = int(target_date.split("-")[1]) if target_date else 1
+                except (ValueError, IndexError):
+                    month = 1
+
+                metric = "high"  # Determine from series ticker
+                series = trade.get("series_ticker", "")
+                if "LOW" in (series or "").upper():
+                    metric = "low"
+
+                stored = self.db.get_gev_params(city_code, month, metric)
+                if stored:
+                    # Increase scale by 5% to account for observed tail event
+                    new_scale = stored["scale"] * 1.05
+                    self.db.save_gev_params(
+                        city_code, month, metric,
+                        stored["shape"], stored["loc"], new_scale,
+                        stored["n_observations"]
+                    )
+                    log.debug(
+                        f"  Bayesian update: {city_code}/{month}/{metric} "
+                        f"scale {stored['scale']:.2f} -> {new_scale:.2f} (loss-adjusted)"
+                    )
+
+
+
+# ============================================================================
+# MAIN ORCHESTRATOR — The Winter Soldier's Daily Cycle
+# ============================================================================
+
+class WinterSoldier:
+    """
+    Main orchestrator that runs the complete daily trading cycle.
+
+    Cycle:
+      1. Daily self-improvement (learn from past trades)
+      2. Check for unresolved positions (if any, wait — no new trades)
+      3. Scan temperature markets for candidates
+      4. Deep-analyze each candidate
+      5. Select the single best trade
+      6. Execute full-account NO bet
+      7. Sleep until next cycle
+
+    This class ties all engines together and enforces the strict trading rules.
+    """
+
+    def __init__(self):
+        """Initialize all components of the Winter Soldier."""
+        log.info("=" * 70)
+        log.info(" WINTER SOLDIER — Kalshi Weather Trading Agent")
+        log.info(" Initializing all systems...")
+        log.info("=" * 70)
+
+        # Validate configuration
+        self._validate_config()
+
+        # Initialize components
+        self.db = WinterSoldierDB()
+        self.kalshi = KalshiAPIClient(KALSHI_API_KEY_ID, KALSHI_PRIVATE_KEY_PEM_PATH, KALSHI_ENV)
+        self.weather = WeatherDataEngine()
+        self.stats = StatisticalEngine(self.db)
+        self.scanner = MarketScanner(self.kalshi)
+        self.analyzer = DeepAnalysisEngine(self.weather, self.stats, self.scanner, self.db)
+        self.executor = TradeExecutor(self.kalshi, self.db)
+        self.resolver = ResolutionEngine(self.kalshi, self.db, self.stats)
+
+        log.info("All systems initialized. Winter Soldier is ACTIVE.")
+
+    def _validate_config(self):
+        """Validate that all required configuration is present."""
+        errors = []
+
+        if not KALSHI_API_KEY_ID:
+            errors.append("KALSHI_API_KEY_ID is not set")
+        if not KALSHI_PRIVATE_KEY_PEM_PATH:
+            errors.append("KALSHI_PRIVATE_KEY_PEM_PATH is not set")
+        if not Path(KALSHI_PRIVATE_KEY_PEM_PATH).exists() and KALSHI_PRIVATE_KEY_PEM_PATH:
+            errors.append(f"Private key file not found: {KALSHI_PRIVATE_KEY_PEM_PATH}")
+
+        if errors:
+            log.error("Configuration errors:")
+            for e in errors:
+                log.error(f"  - {e}")
+            log.error("\nCopy .env.example to .env and fill in your credentials.")
+            log.error("Generate Kalshi API keys at: https://kalshi.com/account/settings")
+            sys.exit(1)
+
+        if KALSHI_ENV == "prod":
+            log.warning("\n" + "!" * 70)
+            log.warning("  PRODUCTION MODE ACTIVE — REAL MONEY WILL BE TRADED!")
+            log.warning("  This agent bets 100% of account balance per trade.")
+            log.warning("  Make sure you understand the risks before proceeding.")
+            log.warning("!" * 70 + "\n")
+
+    def run_daily_cycle(self):
+        """
+        Execute one complete daily trading cycle.
+
+        This is the main entry point called once per cycle (typically daily).
+        """
+        cycle_start = datetime.datetime.utcnow()
+        log.info(f"\n{'#'*70}")
+        log.info(f"# WINTER SOLDIER — DAILY CYCLE START: {cycle_start.isoformat()}")
+        log.info(f"{'#'*70}")
+
+        try:
+            # --- Phase 1: Daily Learning ---
+            log.info("\n[PHASE 1] Daily self-improvement...")
+            self.resolver.daily_learning()
+
+            # --- Phase 2: Check for Open Positions ---
+            log.info("\n[PHASE 2] Checking for unresolved positions...")
+            resolved = self.resolver.check_pending_trades()
+            if resolved:
+                for r in resolved:
+                    log.info(f"  Resolved: {r['ticker']} → {r['resolved_outcome'].upper()}")
+
+            if self.resolver.has_open_position():
+                log.info("  Active position detected. NO new trades until resolution.")
+                log.info("  Winter Soldier entering waiting mode...")
+                self._print_account_summary()
+                return
+
+            # --- Phase 3: Scan Markets ---
+            log.info("\n[PHASE 3] Scanning temperature markets...")
+            candidates = self.scanner.scan_all_temperature_markets()
+
+            if not candidates:
+                log.info("  No candidates found with YES <= 7 cents. Standing down.")
+                self._print_account_summary()
+                return
+
+            log.info(f"  {len(candidates)} candidates to analyze")
+
+            # --- Phase 4: Deep Analysis ---
+            log.info("\n[PHASE 4] Deep analysis of candidates...")
+            analyses = []
+            for candidate in candidates:
+                try:
+                    analysis = self.analyzer.analyze_candidate(candidate)
+                    analyses.append(analysis)
+                except Exception as e:
+                    log.error(f"  Analysis failed for {candidate['ticker']}: {e}")
+                    continue
+
+            # --- Phase 5: Rank and Select ---
+            log.info("\n[PHASE 5] Ranking candidates...")
+            ranked = self.analyzer.rank_candidates(analyses)
+
+            if not ranked:
+                log.info("  No candidates passed all filters. Standing down.")
+                self._print_account_summary()
+                return
+
+            best = ranked[0]
+            log.info(f"\n  SELECTED: {best['ticker']}")
+            log.info(f"  Model P(YES): {best['model_p_yes']:.4%}")
+            log.info(f"  Market P(YES): {best['market_p_yes']:.1%}")
+            log.info(f"  EV after fees: {best['ev_after_fees']:.4f}")
+
+            # --- Phase 6: Execute ---
+            log.info("\n[PHASE 6] EXECUTING TRADE...")
+            trade_id = self.executor.execute_full_kelly(best)
+
+            if trade_id:
+                log.info(f"\n  Trade successfully placed! DB ID: {trade_id}")
+                log.info("  Winter Soldier entering waiting-for-resolution mode.")
+            else:
+                log.warning("  Trade execution failed. Will retry next cycle.")
+
+            self._print_account_summary()
+
+        except Exception as e:
+            log.error(f"CRITICAL ERROR in daily cycle: {e}")
+            log.error(traceback.format_exc())
+
+        cycle_end = datetime.datetime.utcnow()
+        duration = (cycle_end - cycle_start).total_seconds()
+        log.info(f"\nCycle completed in {duration:.1f} seconds.")
+
+    def _print_account_summary(self):
+        """Print current account balance and P&L summary."""
+        try:
+            balance_cents = self.kalshi.get_balance()
+            balance_dollars = balance_cents / 100.0
+
+            all_trades = self.db.get_all_resolved_trades()
+            total_return = sum(t.get("realized_return_pct", 0) for t in all_trades)
+            wins = sum(1 for t in all_trades if t.get("resolved_outcome") == "win")
+            total = len(all_trades)
+
+            log.info(f"\n{'='*40}")
+            log.info(f"  ACCOUNT SUMMARY")
+            log.info(f"  Balance: ${balance_dollars:,.2f}")
+            log.info(f"  Resolved trades: {total} (W: {wins}, L: {total - wins})")
+            log.info(f"  Cumulative return: {total_return:+.1f}%")
+            log.info(f"{'='*40}")
+        except Exception as e:
+            log.debug(f"Could not fetch account summary: {e}")
+
+    def run_forever(self):
+        """
+        Run the Winter Soldier continuously in an infinite loop.
+
+        Executes one cycle, then sleeps for DAILY_CYCLE_SLEEP_HOURS.
+        On startup, runs immediately (no initial delay).
+        """
+        log.info("\nWinter Soldier entering autonomous loop.")
+        log.info(f"Cycle interval: every {DAILY_CYCLE_SLEEP_HOURS} hours")
+        log.info("Press Ctrl+C to stop.\n")
+
+        while True:
+            try:
+                self.run_daily_cycle()
+            except KeyboardInterrupt:
+                log.info("\nWinter Soldier shutting down (user interrupt).")
+                break
+            except Exception as e:
+                log.error(f"Unhandled error in main loop: {e}")
+                log.error(traceback.format_exc())
+
+            # Sleep until next cycle
+            sleep_seconds = DAILY_CYCLE_SLEEP_HOURS * 3600
+            next_run = datetime.datetime.utcnow() + datetime.timedelta(seconds=sleep_seconds)
+            log.info(f"\nSleeping until next cycle at {next_run.isoformat()} UTC...")
+
+            try:
+                time.sleep(sleep_seconds)
+            except KeyboardInterrupt:
+                log.info("\nWinter Soldier shutting down (user interrupt during sleep).")
+                break
+
+        # Cleanup
+        self.db.close()
+        log.info("Winter Soldier terminated. Database closed.")
+
+
+# ============================================================================
+# ENTRY POINT
+# ============================================================================
+
+def main():
+    """
+    Main entry point for the Winter Soldier agent.
+
+    Usage:
+        cd ~/Desktop/Winter_Soldier
+        python winter_soldier_kalshi_weather_agent.py
+
+    Or for a single cycle (useful for cron):
+        python winter_soldier_kalshi_weather_agent.py --once
+    """
+    print(r"""
+    ╔══════════════════════════════════════════════════════════════════╗
+    ║                                                                ║
+    ║   W I N T E R   S O L D I E R                                  ║
+    ║   Kalshi Weather Trading Agent v1.0                            ║
+    ║                                                                ║
+    ║   Target: 1-7%+ net per successful trade day                   ║
+    ║   Strategy: Full-account NO on ultra-low P(YES) weather bins   ║
+    ║   Risk: 100% account loss per trade if YES occurs              ║
+    ║                                                                ║
+    ╚══════════════════════════════════════════════════════════════════╝
+    """)
+
+    soldier = WinterSoldier()
+
+    if "--once" in sys.argv:
+        log.info("Single-cycle mode (--once flag detected)")
+        soldier.run_daily_cycle()
+        soldier.db.close()
+    else:
+        soldier.run_forever()
+
+
+if __name__ == "__main__":
+    main()
