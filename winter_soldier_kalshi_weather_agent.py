@@ -1425,10 +1425,16 @@ class StatisticalEngine:
                                  direction: str = "above",
                                  n_simulations: int = 10000) -> float:
         """
-        Compute P(YES) via Monte Carlo simulation from ensemble forecast members.
+        Compute P(YES) via dual approach: ensemble counting + Monte Carlo simulation.
 
-        Takes the ensemble spread and generates 10,000 simulated temperature outcomes,
-        then counts what fraction exceed (or fall below) the threshold.
+        First computes raw ensemble counting probability (simple, transparent —
+        inspired by suislanchez bot which counts members directly). Then augments
+        with parametric Monte Carlo for smoother probability estimates, especially
+        when ensemble count gives coarse 3.2% steps (1/31 resolution).
+
+        The final probability is clipped to [0.05, 0.95] — a critical safety measure
+        from the suislanchez architecture that prevents catastrophic bets on outcomes
+        the model considers "certain" but weather can still surprise.
 
         Args:
             ensemble_temps: List of temperature values from ensemble members.
@@ -1437,26 +1443,40 @@ class StatisticalEngine:
             n_simulations: Number of Monte Carlo draws.
 
         Returns:
-            Monte Carlo estimated probability.
+            Monte Carlo estimated probability, clipped to [0.05, 0.95].
         """
         if not ensemble_temps or len(ensemble_temps) < 2:
             return 0.5  # Insufficient data
 
         ensemble = np.array(ensemble_temps, dtype=float)
+
+        # --- Method 1: Direct ensemble counting (transparent, no parametric assumptions) ---
+        if direction == "above":
+            count_p = float(np.mean(ensemble >= threshold))
+        else:
+            count_p = float(np.mean(ensemble <= threshold))
+
+        # --- Method 2: Parametric Monte Carlo (smoother, handles tail events better) ---
         mean = np.mean(ensemble)
         std = np.std(ensemble, ddof=1)
-
-        # Add slight extra uncertainty (model doesn't capture all variability)
         std = max(std, 1.0)  # Floor at 1°F std
 
         # Generate Monte Carlo samples from a t-distribution (heavier tails than normal)
-        # Using t with df=5 to account for forecast model uncertainty
         samples = stats.t.rvs(df=5, loc=mean, scale=std, size=n_simulations)
 
         if direction == "above":
-            return float(np.mean(samples >= threshold))
+            mc_p = float(np.mean(samples >= threshold))
         else:
-            return float(np.mean(samples <= threshold))
+            mc_p = float(np.mean(samples <= threshold))
+
+        # --- Blend: weight ensemble counting (0.6) + Monte Carlo (0.4) ---
+        # Ensemble counting is more trustworthy but coarser; MC is smoother for tails
+        blended = 0.6 * count_p + 0.4 * mc_p
+
+        # --- CRITICAL: Clip to [0.05, 0.95] ---
+        # Never bet as if anything is 100% certain. Weather always has surprises.
+        # This safety measure prevents catastrophic losses from overconfident models.
+        return float(np.clip(blended, 0.05, 0.95))
 
     def bootstrap_confidence(self, temps: np.ndarray, threshold: float,
                               metric: str, direction: str = "above",
