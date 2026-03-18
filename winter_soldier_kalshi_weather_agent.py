@@ -1232,6 +1232,122 @@ class WeatherDataEngine:
             log.debug(f"NWS station observations failed for {city_code}: {e}")
             return None
 
+    def get_multi_model_forecast(self, city_code: str,
+                                  target_date: str = None) -> Optional[Dict]:
+        """
+        Fetch forecasts from multiple weather models and return all predictions.
+
+        Inspired by cpratim/Kalshi-Weather-Trading which queries 7 distinct weather
+        models via Open-Meteo and dynamically selects the one closest to market-implied
+        fair value. This approach treats the market as an information aggregator and
+        only bets when a credible weather model diverges from consensus.
+
+        Models queried:
+          - gfs_seamless (US Global Forecast System, 31 members)
+          - ecmwf_ifs025 (European Centre, gold standard)
+          - best_match (Open-Meteo's blended model)
+          - icon_seamless (German DWD ICON model)
+          - gem_seamless (Canadian GEM model)
+          - jma_seamless (Japan Meteorological Agency)
+          - ukmo_seamless (UK Met Office)
+
+        Returns:
+            Dict with model names as keys and forecast dicts as values, or None.
+        """
+        cfg = CITY_CONFIG.get(city_code)
+        if not cfg:
+            return None
+
+        models = [
+            "gfs_seamless", "ecmwf_ifs025", "best_match",
+            "icon_seamless", "gem_seamless", "jma_seamless", "ukmo_seamless",
+        ]
+
+        if target_date is None:
+            target_date = datetime.date.today().isoformat()
+
+        results = {}
+        for model_name in models:
+            try:
+                url = "https://api.open-meteo.com/v1/forecast"
+                params = {
+                    "latitude": cfg["lat"],
+                    "longitude": cfg["lon"],
+                    "daily": "temperature_2m_max,temperature_2m_min",
+                    "temperature_unit": "fahrenheit",
+                    "timezone": "America/New_York",
+                    "forecast_days": LOOKAHEAD_DAYS,
+                    "models": model_name,
+                }
+
+                resp = self.session.get(url, params=params, timeout=15)
+                if resp.status_code == 200:
+                    data = resp.json()
+                    daily = data.get("daily", {})
+                    dates = daily.get("time", [])
+                    highs = daily.get("temperature_2m_max", [])
+                    lows = daily.get("temperature_2m_min", [])
+
+                    # Find the target date's forecast
+                    for i, d in enumerate(dates):
+                        if d == target_date and i < len(highs):
+                            results[model_name] = {
+                                "high": highs[i],
+                                "low": lows[i] if i < len(lows) else None,
+                                "model": model_name,
+                            }
+                            break
+
+                time.sleep(0.1)  # Rate limit courtesy
+            except Exception as e:
+                log.debug(f"Multi-model forecast failed for {model_name}: {e}")
+                continue
+
+        if results:
+            log.debug(f"  Multi-model forecasts for {city_code} on {target_date}: "
+                      f"{len(results)} models")
+            return results
+        return None
+
+    def select_best_forecast(self, multi_model: Dict, market_fair_value: float,
+                              metric: str = "high") -> Optional[Dict]:
+        """
+        Select the weather model whose forecast is closest to the market-implied
+        fair value, then return its prediction.
+
+        This is the key insight from cpratim's approach: the market aggregates
+        information from many participants, so the weather model that most closely
+        agrees with the market is likely the most accurate for current conditions.
+        We then use this model's full prediction for edge detection.
+
+        Args:
+            multi_model: Dict of model forecasts from get_multi_model_forecast().
+            market_fair_value: Market-implied temperature (from price distribution).
+            metric: "high" or "low".
+
+        Returns:
+            Best forecast dict with model name, or None.
+        """
+        if not multi_model:
+            return None
+
+        best_model = None
+        best_distance = float("inf")
+
+        for model_name, forecast in multi_model.items():
+            temp = forecast.get(metric)
+            if temp is None:
+                continue
+            distance = abs(temp - market_fair_value)
+            if distance < best_distance:
+                best_distance = distance
+                best_model = forecast
+
+        if best_model:
+            log.debug(f"  Best model: {best_model.get('model', 'unknown')} "
+                      f"(distance={best_distance:.1f}°F from market fair value)")
+        return best_model
+
     def get_ensemble_forecast(self, city_code: str) -> Optional[Dict]:
         """
         Fetch GFS ensemble forecast (31 members) from Open-Meteo.
@@ -2115,6 +2231,99 @@ class DeepAnalysisEngine:
         self.scanner = scanner
         self.db = db
 
+    # --- Market Microstructure Analysis (inspired by cpratim/Kalshi-Weather-Trading) ---
+
+    @staticmethod
+    def compute_market_entropy(markets: List[Dict]) -> float:
+        """
+        Compute Shannon entropy of the price distribution across all contracts
+        in a temperature event.
+
+        Low entropy = market has strong consensus on which bucket will hit.
+        High entropy = market is uncertain, prices spread evenly.
+
+        High entropy markets are MORE profitable to trade because there's more
+        mispricing to exploit. Low entropy markets are already well-priced.
+
+        Args:
+            markets: List of market dicts from the same event with yes_price fields.
+
+        Returns:
+            Shannon entropy in bits. Higher = more uncertainty.
+        """
+        prices = []
+        for m in markets:
+            p = m.get("yes_bid", m.get("yes_price", m.get("last_price", 0)))
+            if isinstance(p, float) and p < 1.0:
+                p = int(p * 100)
+            p = max(1, int(p or 1))  # Floor at 1 cent
+            prices.append(p / 100.0)
+
+        # Normalize to form a probability distribution
+        total = sum(prices)
+        if total <= 0:
+            return 0.0
+        probs = [p / total for p in prices]
+
+        # Shannon entropy: -sum(p * log2(p))
+        entropy = 0.0
+        for p in probs:
+            if p > 0:
+                entropy -= p * np.log2(p)
+        return entropy
+
+    @staticmethod
+    def compute_forecast_bucket_delta(forecast_temp: float,
+                                       bucket_boundaries: List[float]) -> float:
+        """
+        Compute the distance from the forecast temperature to the nearest
+        bucket boundary.
+
+        Markets near bucket boundaries have the MOST uncertainty and thus the
+        MOST trading opportunity. If the forecast is 64.8°F and the bucket
+        boundary is at 65°F, even a small forecast error could flip which bucket
+        is correct — creating a high-value trading opportunity.
+
+        Conversely, if the forecast is 62°F and boundaries are at 60°F and 64°F,
+        the forecast is solidly in the middle of the bucket and there's less
+        opportunity for mispricing.
+
+        Args:
+            forecast_temp: Forecasted temperature in °F.
+            bucket_boundaries: List of temperature boundaries between buckets.
+
+        Returns:
+            Distance in °F to the nearest boundary. Lower = more uncertainty.
+        """
+        if not bucket_boundaries:
+            return float("inf")
+        return min(abs(forecast_temp - b) for b in bucket_boundaries)
+
+    @staticmethod
+    def compute_time_to_settlement(close_time_str: str) -> float:
+        """
+        Compute seconds until market settlement.
+
+        Inspired by cpratim's "time_to_strike" feature — the single most
+        important feature in their ML model. Markets converge to true values
+        as settlement approaches, and forecast accuracy is highest within
+        the last ~16.7 hours (60,000 seconds).
+
+        Args:
+            close_time_str: ISO format close time string.
+
+        Returns:
+            Seconds until settlement. Negative if already past.
+        """
+        try:
+            close_time_str = close_time_str.replace("Z", "+00:00")
+            close_time = datetime.datetime.fromisoformat(close_time_str)
+            now = datetime.datetime.now(close_time.tzinfo) if close_time.tzinfo \
+                else datetime.datetime.utcnow()
+            return (close_time - now).total_seconds()
+        except Exception:
+            return 86400.0  # Default: 24 hours
+
     def analyze_candidate(self, candidate: Dict) -> Dict:
         """
         Perform deep analysis on a single market candidate.
@@ -2335,6 +2544,36 @@ class DeepAnalysisEngine:
         log.info(f"  COMBINED MODEL P(YES) = {model_p_yes:.4%}")
         log.info(f"  COMBINED MODEL P(NO)  = {model_p_no:.4%}")
 
+        # --- Step 5b: Multi-Model Forecast Cross-Check ---
+        # Query 7 weather models and check consensus (cpratim technique)
+        multi_model = self.weather.get_multi_model_forecast(city_code, target_date_str)
+        if multi_model:
+            model_temps = [f.get(metric) for f in multi_model.values() if f.get(metric) is not None]
+            if model_temps:
+                model_spread = max(model_temps) - min(model_temps)
+                model_mean = np.mean(model_temps)
+                analysis["multi_model_count"] = len(model_temps)
+                analysis["multi_model_mean"] = float(model_mean)
+                analysis["multi_model_spread"] = float(model_spread)
+                log.info(f"  Multi-model ({len(model_temps)} models): mean={model_mean:.1f}°F, "
+                         f"spread={model_spread:.1f}°F")
+
+                # If model spread is very large (>8°F), models disagree — be cautious
+                if model_spread > 8.0:
+                    log.warning(f"  High model disagreement (spread={model_spread:.1f}°F)")
+
+        # --- Step 5c: Time-to-Settlement Gating ---
+        # cpratim's most important feature: prices converge as settlement approaches
+        close_time = candidate.get("close_time", "")
+        time_to_settlement = self.compute_time_to_settlement(close_time) if close_time else 86400
+        analysis["time_to_settlement_hours"] = time_to_settlement / 3600.0
+
+        # Only log if the market is very close to settlement
+        if time_to_settlement < 60000:  # ~16.7 hours — cpratim's time gate
+            log.info(f"  Time to settlement: {time_to_settlement/3600:.1f}h (INSIDE convergence window)")
+        elif time_to_settlement < 86400:
+            log.info(f"  Time to settlement: {time_to_settlement/3600:.1f}h")
+
         # --- Step 6: Fake-Pricing Detection ---
         is_fake = False
         fake_reasons = []
@@ -2371,6 +2610,14 @@ class DeepAnalysisEngine:
         ev_per_contract = model_p_no * (1.0 - no_price) - model_p_yes * no_price
         ev_after_fees = ev_per_contract * (1.0 - KALSHI_FEE_RATE)
         edge_pct = (model_p_yes - market_p_yes) * -1  # How much lower our P(YES) is vs market
+
+        # Time-to-settlement EV boost (cpratim insight):
+        # Trades within the convergence window (<16.7h) get a confidence boost
+        # because forecast accuracy is highest close to settlement.
+        if time_to_settlement < 60000:  # Inside convergence window
+            convergence_boost = 1.0 + 0.1 * (1.0 - time_to_settlement / 60000)
+            ev_after_fees *= convergence_boost
+            log.info(f"  Convergence boost: {convergence_boost:.2f}x (settlement in {time_to_settlement/3600:.1f}h)")
 
         analysis["ev_per_contract"] = ev_per_contract
         analysis["ev_after_fees"] = ev_after_fees
