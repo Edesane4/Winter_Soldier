@@ -194,7 +194,7 @@ CITY_CONFIG = {
         "lon": -87.6298,
         "noaa_station": "USW00094846",  # Midway Airport
         "series_high": "KXHIGHCHI",
-        "series_low": "KXLOWCHI",
+        "series_low": "KXLOWTCHI",
         "nws_gridpoint": "LOT/65,76",   # NWS gridpoint for hourly forecast
         "timezone": "America/Chicago",
     },
@@ -205,7 +205,7 @@ CITY_CONFIG = {
         "lon": -80.1918,
         "noaa_station": "USW00012839",
         "series_high": "KXHIGHMIA",
-        "series_low": "KXLOWMIA",
+        "series_low": "KXLOWTMIA",
         "nws_gridpoint": "MFL/75,54",   # NWS gridpoint for hourly forecast
         "timezone": "America/New_York",
     },
@@ -216,7 +216,7 @@ CITY_CONFIG = {
         "lon": -118.2437,
         "noaa_station": "USW00023174",
         "series_high": "KXHIGHLAX",
-        "series_low": "KXLOWLAX",
+        "series_low": "KXLOWTLAX",
         "nws_gridpoint": "LOX/154,44",  # NWS gridpoint for hourly forecast
         "timezone": "America/Los_Angeles",
     },
@@ -227,7 +227,7 @@ CITY_CONFIG = {
         "lon": -104.9903,
         "noaa_station": "USW00003017",
         "series_high": "KXHIGHDEN",
-        "series_low": "KXLOWDEN",
+        "series_low": "KXLOWTDEN",
         "nws_gridpoint": "BOU/62,60",   # NWS gridpoint for hourly forecast
         "timezone": "America/Denver",
     },
@@ -238,7 +238,7 @@ CITY_CONFIG = {
         "lon": -97.7431,
         "noaa_station": "USW00013904",
         "series_high": "KXHIGHAUS",
-        "series_low": "KXLOWAUS",
+        "series_low": "KXLOWTAUS",
         "nws_gridpoint": "EWX/156,91",  # NWS gridpoint for hourly forecast
         "timezone": "America/Chicago",
     },
@@ -248,8 +248,8 @@ CITY_CONFIG = {
         "lat": 33.7490,
         "lon": -84.3880,
         "noaa_station": "USW00013874",
-        "series_high": "KXHIGHATL",
-        "series_low": "KXLOWATL",
+        "series_high": "KXHIGHTATL",
+        "series_low": "KXLOWTATL",
         "nws_gridpoint": "FFC/52,88",   # NWS gridpoint for hourly forecast
         "timezone": "America/New_York",
     },
@@ -270,8 +270,8 @@ CITY_CONFIG = {
         "lat": 32.7767,
         "lon": -96.7970,
         "noaa_station": "USW00013960",
-        "series_high": "KXHIGHDAL",
-        "series_low": "KXLOWDAL",
+        "series_high": "KXHIGHTDAL",
+        "series_low": "KXLOWTDAL",
         "nws_gridpoint": "FWD/80,103",  # NWS gridpoint for hourly forecast
         "timezone": "America/Chicago",
     },
@@ -281,8 +281,8 @@ CITY_CONFIG = {
         "lat": 47.6062,
         "lon": -122.3321,
         "noaa_station": "USW00024233",
-        "series_high": "KXHIGHSEA",
-        "series_low": "KXLOWSEA",
+        "series_high": "KXHIGHTSEA",
+        "series_low": "KXLOWTSEA",
         "nws_gridpoint": "SEW/124,67",  # NWS gridpoint for hourly forecast
         "timezone": "America/Los_Angeles",
     },
