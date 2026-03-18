@@ -843,12 +843,33 @@ class KalshiAPIClient:
         """
         Fetch the current orderbook for a market.
 
-        Returns:
-            Dict with 'yes' and 'no' arrays, each containing [price, quantity] pairs.
+        Handles both Kalshi API formats:
+          - New (fixed-point): {"orderbook_fp": {"yes_dollars": [["0.42", "13.00"], ...], "no_dollars": [...]}}
+          - Legacy (integer):  {"orderbook": {"yes": [[42, 13], ...], "no": [...]}}
+
+        Normalizes to: {"yes": [[price_cents, qty], ...], "no": [[price_cents, qty], ...]}
         """
         params = {"depth": depth}
         result = self._request("GET", f"/markets/{ticker}/orderbook", params=params)
-        return result.get("orderbook", result)
+
+        # Try new fixed-point format first
+        ob_fp = result.get("orderbook_fp")
+        if ob_fp:
+            normalized = {"yes": [], "no": []}
+            for side_key, dollar_key in [("yes", "yes_dollars"), ("no", "no_dollars")]:
+                for level in ob_fp.get(dollar_key, []):
+                    if isinstance(level, (list, tuple)) and len(level) >= 2:
+                        try:
+                            price_cents = int(round(float(level[0]) * 100))
+                            qty = int(round(float(level[1])))
+                            normalized[side_key].append([price_cents, qty])
+                        except (ValueError, TypeError):
+                            continue
+            return normalized
+
+        # Fall back to legacy integer format
+        ob = result.get("orderbook", result)
+        return ob
 
     def get_event(self, event_ticker: str) -> Dict:
         """Fetch event details by event ticker."""
@@ -1988,6 +2009,56 @@ class MarketScanner:
     def __init__(self, kalshi: KalshiAPIClient):
         self.kalshi = kalshi
 
+    @staticmethod
+    def _parse_fp_value(market: Dict, field_name: str) -> int:
+        """Parse a fixed-point or integer value from a market dict.
+        Tries field_name + '_fp' (string like '100.00') first, then field_name (integer)."""
+        fp_val = market.get(f"{field_name}_fp")
+        if fp_val is not None:
+            try:
+                return int(round(float(fp_val)))
+            except (ValueError, TypeError):
+                pass
+        val = market.get(field_name, 0)
+        try:
+            return int(val) if val else 0
+        except (ValueError, TypeError):
+            return 0
+
+    @staticmethod
+    def _parse_price_to_cents(market: Dict, field_name: str) -> int:
+        """
+        Parse a price field from a Kalshi market dict to integer cents.
+
+        Handles both:
+          - New dollar-string format: field_name + "_dollars" (e.g. "yes_bid_dollars": "0.56")
+          - Legacy integer cents format: field_name (e.g. "yes_bid": 56)
+
+        Returns:
+            Price in integer cents (0-100), or 0 if not available.
+        """
+        # Try new dollar-string format first (e.g. "yes_bid_dollars": "0.5600")
+        dollar_val = market.get(f"{field_name}_dollars")
+        if dollar_val is not None:
+            try:
+                return int(round(float(dollar_val) * 100))
+            except (ValueError, TypeError):
+                pass
+
+        # Fall back to legacy integer cents (e.g. "yes_bid": 56)
+        cents_val = market.get(field_name)
+        if cents_val is not None:
+            try:
+                val = float(cents_val)
+                # If it looks like a decimal (0.01-0.99), convert to cents
+                if 0 < val < 1.0:
+                    return int(round(val * 100))
+                return int(val)
+            except (ValueError, TypeError):
+                pass
+
+        return 0
+
     def scan_all_temperature_markets(self) -> List[Dict]:
         """
         Scan all known temperature series for open markets with YES price <= 7 cents.
@@ -2045,34 +2116,27 @@ class MarketScanner:
         title = market.get("title", "")
 
         # Extract YES price in cents
-        # Kalshi returns yes_price as cents (integer 1-99) or as decimal (0.01-0.99)
-        yes_price = market.get("yes_bid", market.get("yes_price", market.get("last_price", 0)))
-        if yes_price is None:
-            yes_price = 0
+        # Kalshi API now uses dollar-string fields (e.g. "0.56") instead of integer cents.
+        # We check both new (_dollars) and legacy fields for backward compatibility.
+        yes_price_cents = self._parse_price_to_cents(market, "yes_bid")
+        yes_ask_cents = self._parse_price_to_cents(market, "yes_ask")
 
-        # Handle decimal format (0.01 - 0.99) vs cents format (1 - 99)
-        if isinstance(yes_price, float) and yes_price < 1.0:
-            yes_price_cents = int(yes_price * 100)
-        else:
-            yes_price_cents = int(yes_price)
+        # If both are 0, try last_price as fallback
+        if yes_price_cents == 0 and yes_ask_cents == 0:
+            yes_price_cents = self._parse_price_to_cents(market, "last_price")
+            yes_ask_cents = yes_price_cents
 
-        # Also check yes_ask as a more conservative measure
-        yes_ask = market.get("yes_ask", yes_price_cents)
-        if isinstance(yes_ask, float) and yes_ask < 1.0:
-            yes_ask_cents = int(yes_ask * 100)
-        else:
-            yes_ask_cents = int(yes_ask) if yes_ask else yes_price_cents
-
-        # Use the lower of bid and ask for our evaluation
-        effective_yes_price = min(yes_price_cents, yes_ask_cents)
+        # Use the lower of bid and ask for our evaluation (more conservative)
+        effective_yes_price = min(yes_price_cents, yes_ask_cents) if yes_ask_cents > 0 else yes_price_cents
         if effective_yes_price <= 0:
             effective_yes_price = 1  # Floor at 1 cent
 
         no_price_cents = 100 - effective_yes_price
 
         # Extract volume
-        volume = market.get("volume", 0)
-        volume_24h = market.get("volume_24h", volume)
+        # Volume: try new fixed-point format first, fall back to legacy integer
+        volume = self._parse_fp_value(market, "volume")
+        volume_24h = self._parse_fp_value(market, "volume_24h") or volume
         dollar_volume = volume  # Volume is in contracts; at ~$1/contract this approximates dollars
 
         # Parse city code and temperature threshold from ticker/title
@@ -2352,12 +2416,9 @@ class ForecastEdgeScanner:
             # Check if the forecast temperature falls in this bucket
             if low_bound <= forecast_max <= high_bound:
                 # This is the NWS-forecasted bucket — check if underpriced
-                yes_price = market.get("yes_bid", market.get("yes_price",
-                            market.get("last_price", 0)))
-                if isinstance(yes_price, float) and yes_price < 1.0:
-                    yes_price_cents = int(yes_price * 100)
-                else:
-                    yes_price_cents = int(yes_price) if yes_price else 0
+                yes_price_cents = MarketScanner._parse_price_to_cents(market, "yes_bid")
+                if yes_price_cents == 0:
+                    yes_price_cents = MarketScanner._parse_price_to_cents(market, "last_price")
 
                 if yes_price_cents <= 0:
                     continue
@@ -2473,12 +2534,9 @@ class ForecastEdgeScanner:
                     if not temp_range:
                         continue
 
-                    yes_price = market.get("yes_bid", market.get("yes_price",
-                                market.get("last_price", 0)))
-                    if isinstance(yes_price, float) and yes_price < 1.0:
-                        yes_price_cents = int(yes_price * 100)
-                    else:
-                        yes_price_cents = int(yes_price) if yes_price else 0
+                    yes_price_cents = MarketScanner._parse_price_to_cents(market, "yes_bid")
+                    if yes_price_cents == 0:
+                        yes_price_cents = MarketScanner._parse_price_to_cents(market, "last_price")
 
                     day_markets.append({
                         "ticker": market.get("ticker", ""),
@@ -2651,10 +2709,10 @@ class DeepAnalysisEngine:
         """
         prices = []
         for m in markets:
-            p = m.get("yes_bid", m.get("yes_price", m.get("last_price", 0)))
-            if isinstance(p, float) and p < 1.0:
-                p = int(p * 100)
-            p = max(1, int(p or 1))  # Floor at 1 cent
+            p = MarketScanner._parse_price_to_cents(m, "yes_bid")
+            if p == 0:
+                p = MarketScanner._parse_price_to_cents(m, "last_price")
+            p = max(1, p)  # Floor at 1 cent
             prices.append(p / 100.0)
 
         # Normalize to form a probability distribution
