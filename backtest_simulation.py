@@ -33,7 +33,7 @@ from scipy.stats import norm
 KALSHI_FEE_RATE = 0.01              # 1% Kalshi fee on profit
 MAX_HEATING_RATE = 5.0              # Max °F/hour heating (generous)
 SAFETY_BUFFER = 3.0                 # Extra °F safety margin
-POSITION_PCT = 0.50                 # Deploy 50% of bankroll per lock
+POSITION_PCT = 1.00                 # Deploy 100% of bankroll — outcome is guaranteed
 MAX_TRADES_PER_CYCLE = 20
 
 CITIES = {
