@@ -3143,65 +3143,106 @@ class TradeExecutor:
         """
         Execute a STRIKER-mode trade on a GUARANTEED outcome.
 
-        Since the outcome is mathematically impossible (verified by the striker
-        gate), there is no risk — only liquidity constraints. Position sizing
-        is about how much capital to deploy, not risk management.
+        Sweeps the ENTIRE NO orderbook. Every price level, every contract.
+        The outcome is mathematically impossible — buy everything available.
 
-        Deploys up to STRIKER_MAX_POSITION_PCT of current bankroll per lock.
-        Compounding: each cycle re-reads balance, so wins from earlier trades
-        in the same session increase future position sizes automatically.
+        For each level: buy NO, immediately post limit sell at 99c.
+        Capital recycled on fill, ready for the next lock.
         """
         ticker = analysis["ticker"]
-        no_price_cents = analysis["no_price_cents"]
         lock_type = analysis.get("striker_lock_type", "UNKNOWN")
-        max_pct = analysis.get("striker_max_pct", STRIKER_MAX_POSITION_PCT)
 
-        # --- Get CURRENT account balance (reflects compounding from earlier trades) ---
+        # --- Get CURRENT account balance ---
         balance_cents = self.kalshi.get_balance()
         balance_dollars = balance_cents / 100.0
 
-        profit_per_contract_cents = 100 - no_price_cents  # Guaranteed profit
-
         log.info(f"\n{'='*60}")
-        log.info(f"WINTER SOLDIER STRIKER — {lock_type} LOCK EXECUTING")
+        log.info(f"WINTER SOLDIER STRIKER — {lock_type} LOCK — SWEEPING BOOK")
         log.info(f"{'='*60}")
         log.info(f"  Market: {ticker}")
         log.info(f"  Title: {analysis.get('title', 'N/A')}")
         log.info(f"  Lock: {analysis.get('striker_lock_reason', 'N/A')}")
         log.info(f"  CURRENT balance: ${balance_dollars:,.2f}")
-        log.info(f"  NO price: {no_price_cents}c → GUARANTEED profit: {profit_per_contract_cents}c/contract")
 
         if balance_cents <= 0:
             log.error("  ABORT: Account balance is zero!")
             return None
 
-        # --- Size for liquidity, not risk (outcome is guaranteed) ---
-        position_cents = int(balance_cents * max_pct)
-        contracts = position_cents // no_price_cents
+        # --- Fetch full NO orderbook ---
+        try:
+            ob = self.kalshi.get_market_orderbook(ticker, depth=20)
+            no_levels = ob.get("no", [])
+        except Exception as e:
+            log.error(f"  Failed to fetch orderbook: {e}")
+            # Fall back to single-level execution at the evaluated price
+            no_levels = [[analysis["no_price_cents"], analysis.get("orderbook_depth_no", 1)]]
 
-        # Also check orderbook depth — don't exceed what the book can fill
-        orderbook_depth = analysis.get("orderbook_depth_no", 9999)
-        contracts = min(contracts, orderbook_depth)
-
-        # Enforce minimum
-        if contracts < 1 and balance_cents >= no_price_cents:
-            contracts = 1
-
-        if contracts <= 0:
-            log.warning("  ABORT: Cannot afford any contracts or no liquidity")
+        if not no_levels:
+            log.warning("  ABORT: No NO contracts available in orderbook")
             return None
 
-        total_cost_cents = contracts * no_price_cents
-        guaranteed_profit_cents = contracts * profit_per_contract_cents
-        compound_return_pct = (guaranteed_profit_cents / balance_cents) * 100
+        total_contracts = 0
+        total_cost = 0
+        total_guaranteed_profit = 0
+        last_trade_id = None
 
-        log.info(f"  Deploying: {max_pct:.0%} of bankroll")
-        log.info(f"  Contracts: {contracts} @ {no_price_cents}c = ${total_cost_cents/100:.2f}")
-        log.info(f"  GUARANTEED profit: ${guaranteed_profit_cents/100:.2f} "
-                 f"(+{compound_return_pct:.1f}% compound return)")
-        log.info(f"  New balance after settlement: ${(balance_cents + guaranteed_profit_cents)/100:.2f}")
+        log.info(f"  Orderbook levels: {len(no_levels)}")
 
-        return self._place_and_log(analysis, "no", no_price_cents, contracts, total_cost_cents)
+        # --- Sweep every level, cheapest first (biggest margin) ---
+        for price_cents, qty_available in sorted(no_levels, key=lambda x: x[0]):
+            if balance_cents <= 0:
+                break
+            if price_cents <= 0 or price_cents >= 100:
+                continue
+
+            # Buy as many as we can afford at this level
+            affordable = balance_cents // price_cents
+            contracts = min(affordable, qty_available)
+            if contracts <= 0:
+                continue
+
+            cost_cents = contracts * price_cents
+            profit_per = 100 - price_cents
+            level_profit = contracts * profit_per
+
+            log.info(f"  SWEEP: {contracts}x NO @ {price_cents}c "
+                     f"(YES={100-price_cents}c) = ${cost_cents/100:.2f} → "
+                     f"guaranteed +${level_profit/100:.2f}")
+
+            # Update analysis for this price level
+            analysis_copy = dict(analysis)
+            analysis_copy["no_price_cents"] = price_cents
+            analysis_copy["yes_price_cents"] = 100 - price_cents
+
+            trade_id = self._place_and_log(analysis_copy, "no", price_cents, contracts, cost_cents)
+
+            if trade_id is not None:
+                last_trade_id = trade_id
+                total_contracts += contracts
+                total_cost += cost_cents
+                total_guaranteed_profit += level_profit
+                # Re-read balance after each fill (reflects actual state)
+                balance_cents = self.kalshi.get_balance()
+            else:
+                log.warning(f"  Level @ {price_cents}c failed — continuing sweep")
+
+        if total_contracts == 0:
+            log.warning("  ABORT: No contracts filled across any level")
+            return None
+
+        avg_price = total_cost / total_contracts if total_contracts else 0
+        compound_pct = (total_guaranteed_profit / (total_cost + total_guaranteed_profit)) * 100
+
+        log.info(f"\n  ╔══════════════════════════════════════════════════╗")
+        log.info(f"  ║  BOOK SWEEP COMPLETE                             ║")
+        log.info(f"  ║  Contracts: {total_contracts:>6}                             ║")
+        log.info(f"  ║  Avg NO price: {avg_price:>5.0f}c                           ║")
+        log.info(f"  ║  Total cost: ${total_cost/100:>10,.2f}                     ║")
+        log.info(f"  ║  GUARANTEED profit: ${total_guaranteed_profit/100:>10,.2f}           ║")
+        log.info(f"  ║  Return: +{compound_pct:.1f}%                               ║")
+        log.info(f"  ╚══════════════════════════════════════════════════╝")
+
+        return last_trade_id
 
     def execute_full_kelly(self, analysis: Dict) -> Optional[int]:
         """Backward-compatible alias for execute_trade."""

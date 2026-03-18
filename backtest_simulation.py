@@ -34,7 +34,7 @@ KALSHI_FEE_RATE = 0.01              # 1% Kalshi fee on profit
 MAX_HEATING_RATE = 5.0              # Max °F/hour heating (generous)
 SAFETY_BUFFER = 3.0                 # Extra °F safety margin
 POSITION_PCT = 1.00                 # Deploy 100% of bankroll — outcome is guaranteed
-MAX_TRADES_PER_CYCLE = 20
+MAX_TRADES_PER_CYCLE = 200          # Sweep full books across all cities/strikes
 
 CITIES = {
     "NYC": {"mean_high_mar": 52, "std": 8},
@@ -97,47 +97,52 @@ def simulate_temp_curve(true_high: float) -> dict:
     return curve
 
 
-def market_yes_price(true_p_yes: float, hour: int) -> int:
+def generate_no_orderbook(hour: int) -> List[Tuple[int, int]]:
     """
-    Simulate YES market price with realistic mispricing.
+    Generate a realistic multi-level NO orderbook for an impossible outcome.
 
-    Key insight: markets are SLOW to update, especially on impossible outcomes.
-    Retail bettors leave YES contracts alive at all price levels:
-      - Most common: 3-10c (stale/forgotten orders)
-      - Frequent:    10-20c (retail "what if" bets)
-      - Occasional:  20-50c (major mispricing / stale book from morning)
+    Returns list of (no_price_cents, quantity) tuples representing the book.
+    Books are packed — hundreds of contracts across multiple price levels.
 
-    Winter Soldier buys NO at ANY price. If NO is 84c (YES=16c), that's
-    a 16c guaranteed profit per contract. Bigger margin = bigger win.
+    Example book on an impossible outcome at 3pm:
+      NO @ 56c — 45 contracts  (YES=44c, huge margin)
+      NO @ 62c — 80 contracts
+      NO @ 70c — 120 contracts
+      NO @ 78c — 200 contracts
+      NO @ 85c — 150 contracts
+      NO @ 91c — 100 contracts
+      NO @ 95c — 60 contracts
+      NO @ 97c — 30 contracts
+
+    Winter Soldier sweeps ALL of these. Every single one is guaranteed profit.
     """
-    r = np.random.random()
+    levels = []
 
     if hour >= 17:
-        # 5pm: most markets corrected, but stragglers remain
-        if r < 0.50:
-            price = np.random.randint(2, 8)      # 2-7c (typical late-day)
-        elif r < 0.80:
-            price = np.random.randint(8, 16)     # 8-15c (slow to update)
-        else:
-            price = np.random.randint(16, 35)    # 16-34c (major mispricing)
+        # 5pm: book is tighter, most contracts at 90c+, but still deep
+        price_ranges = [(88, 93, 80, 200), (93, 96, 50, 150), (96, 99, 20, 80)]
+        # Some stale levels remain lower
+        if np.random.random() < 0.40:
+            price_ranges.insert(0, (75, 88, 30, 100))
     elif hour >= 15:
-        # 3pm: more mispricing still alive
-        if r < 0.35:
-            price = np.random.randint(3, 10)     # 3-9c
-        elif r < 0.70:
-            price = np.random.randint(10, 20)    # 10-19c
-        else:
-            price = np.random.randint(20, 45)    # 20-44c (stale morning book)
+        # 3pm: wider spread, lots of contracts at various levels
+        price_ranges = [(60, 75, 30, 100), (75, 85, 60, 180), (85, 93, 80, 200), (93, 98, 30, 100)]
+        if np.random.random() < 0.30:
+            price_ranges.insert(0, (50, 60, 20, 60))
     else:
-        # Noon: markets haven't caught up to reality yet
-        if r < 0.25:
-            price = np.random.randint(5, 15)     # 5-14c
-        elif r < 0.60:
-            price = np.random.randint(15, 30)    # 15-29c
-        else:
-            price = np.random.randint(30, 55)    # 30-54c (big opportunity)
+        # Noon: widest spread, big opportunity at low prices
+        price_ranges = [(45, 60, 20, 80), (60, 75, 40, 120), (75, 85, 60, 150), (85, 95, 40, 120)]
 
-    return max(price, 1)
+    for low, high, min_qty, max_qty in price_ranges:
+        n_levels = np.random.randint(2, 5)
+        for _ in range(n_levels):
+            price = np.random.randint(low, high)
+            qty = np.random.randint(min_qty, max_qty)
+            levels.append((price, qty))
+
+    # Sort by price (cheapest NO first — biggest margin first)
+    levels.sort(key=lambda x: x[0])
+    return levels
 
 
 def run_striker_backtest(num_days=90, starting_balance=500.0, seed=42):
@@ -206,84 +211,67 @@ def run_striker_backtest(num_days=90, starting_balance=500.0, seed=42):
                     if max_possible >= strike:
                         continue  # Could still happen — skip
 
-                    # IT'S IMPOSSIBLE. Check if there's a profitable market.
-                    # True P(YES) is 0% — it cannot happen.
-                    yes_price_cents = market_yes_price(0.0, scan_hour)
-                    no_price_cents = 100 - yes_price_cents
-
-                    # SIZE: deploy % of CURRENT balance (compounding)
-                    position_cents = int(balance_cents * POSITION_PCT)
-                    contracts = position_cents // no_price_cents
-                    if contracts <= 0:
+                    # IT'S IMPOSSIBLE. Sweep the ENTIRE NO orderbook.
+                    book = generate_no_orderbook(scan_hour)
+                    if not book:
                         continue
 
-                    # Liquidity cap (thin books on tight strikes)
-                    max_liquidity = np.random.randint(3, 30)
-                    contracts = min(contracts, max_liquidity)
+                    # Sweep every level — buy every NO contract available
+                    for no_price_cents, level_qty in book:
+                        if cycle_trades >= MAX_TRADES_PER_CYCLE:
+                            break
+                        if balance_cents <= 0:
+                            break
 
-                    # Slippage: 30% of the time, NO costs 1-2c more
-                    if np.random.random() < 0.30:
-                        slip = np.random.choice([1, 2])
-                        no_price_cents = min(no_price_cents + slip, 99)
                         yes_price_cents = 100 - no_price_cents
 
-                    cost_cents = contracts * no_price_cents
-                    if cost_cents > balance_cents:
-                        contracts = balance_cents // no_price_cents
+                        # Buy as many as we can afford at this level
+                        affordable = balance_cents // no_price_cents
+                        contracts = min(affordable, level_qty)
+                        if contracts <= 0:
+                            continue
+
                         cost_cents = contracts * no_price_cents
-                    if contracts <= 0:
-                        continue
+                        balance_cents -= cost_cents
 
-                    balance_cents -= cost_cents
+                        # --- LIMIT SELL AT 99c ---
+                        # Post sell immediately. Capital recycled on fill.
+                        if scan_hour >= 17:
+                            fill_prob = 0.85
+                        elif scan_hour >= 15:
+                            fill_prob = 0.65
+                        else:
+                            fill_prob = 0.40
 
-                    # --- LIMIT SELL AT 99c ---
-                    # Instead of waiting for settlement (100c), post a limit sell
-                    # at 99c. If it fills, we get capital back immediately and can
-                    # compound into the next lock. We lose 1c/contract vs settlement
-                    # but gain SPEED — capital is redeployed same cycle.
-                    #
-                    # Fill probability depends on time: later = higher chance the
-                    # market realizes NO is a lock and bids up to 99c.
-                    if scan_hour >= 17:
-                        fill_prob = 0.85  # Late day, obvious lock — high fill
-                    elif scan_hour >= 15:
-                        fill_prob = 0.65  # Afternoon, market catching up
-                    else:
-                        fill_prob = 0.40  # Noon, slower price discovery
+                        sold_at_99 = np.random.random() < fill_prob
 
-                    sold_at_99 = np.random.random() < fill_prob
+                        if sold_at_99:
+                            sell_revenue_cents = contracts * 99
+                            fee_cents = int((sell_revenue_cents - cost_cents) * KALSHI_FEE_RATE)
+                            net_revenue = sell_revenue_cents - fee_cents
+                        else:
+                            payout_cents = contracts * 100
+                            fee_cents = int((payout_cents - cost_cents) * KALSHI_FEE_RATE)
+                            net_revenue = payout_cents - fee_cents
 
-                    if sold_at_99:
-                        # Limit sell filled at 99c — capital back immediately
-                        sell_revenue_cents = contracts * 99
-                        fee_cents = int((sell_revenue_cents - cost_cents) * KALSHI_FEE_RATE)
-                        net_revenue = sell_revenue_cents - fee_cents
                         profit_cents = net_revenue - cost_cents
-                    else:
-                        # Limit sell didn't fill — hold to settlement at 100c
-                        payout_cents = contracts * 100
-                        fee_cents = int((payout_cents - cost_cents) * KALSHI_FEE_RATE)
-                        net_payout = payout_cents - fee_cents
-                        profit_cents = net_payout - cost_cents
-                        net_revenue = net_payout
+                        balance_cents += net_revenue
 
-                    balance_cents += net_revenue
+                        day_pnl += profit_cents
+                        cycle_trades += 1
 
-                    day_pnl += profit_cents
-                    cycle_trades += 1
-
-                    result.trades.append(Trade(
-                        day=day, scan_hour=scan_hour, city=city_code,
-                        strike=strike, observed_max=round(observed_max, 1),
-                        max_possible=round(max_possible, 1),
-                        no_price_cents=no_price_cents,
-                        yes_price_cents=yes_price_cents,
-                        contracts=contracts,
-                        profit_cents=profit_cents,
-                        lock_type="OBSERVED" if hours_left == 0 else "PHYSICS",
-                        balance_after=balance_cents,
-                        sold_at_99=sold_at_99,
-                    ))
+                        result.trades.append(Trade(
+                            day=day, scan_hour=scan_hour, city=city_code,
+                            strike=strike, observed_max=round(observed_max, 1),
+                            max_possible=round(max_possible, 1),
+                            no_price_cents=no_price_cents,
+                            yes_price_cents=yes_price_cents,
+                            contracts=contracts,
+                            profit_cents=profit_cents,
+                            lock_type="OBSERVED" if hours_left == 0 else "PHYSICS",
+                            balance_after=balance_cents,
+                            sold_at_99=sold_at_99,
+                        ))
 
         result.daily_pnl.append(day_pnl / 100.0)
         result.balance_history.append(balance_cents / 100.0)
