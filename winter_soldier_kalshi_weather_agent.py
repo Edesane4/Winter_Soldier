@@ -2780,28 +2780,12 @@ class DeepAnalysisEngine:
         except Exception:
             return 86400.0  # Default: 24 hours
 
-    def _quick_forecast_prescreen(self, candidate: Dict) -> Optional[Dict]:
+    def _fetch_city_forecasts(self, city_code: str) -> Dict:
         """
-        Fast pre-screen for striker mode: fetch only cheap forecasts and check
-        if any impossibility lock could possibly trigger. If not, fast-reject
-        without doing expensive GEV/bootstrap/Monte Carlo.
-
-        Returns:
-            Dict with quick forecast data if a lock MIGHT be possible, or None to fast-reject.
+        Fetch all forecast data for a city in parallel. Returns a cache dict
+        that can be shared across all candidates for this city.
         """
-        city_code = candidate["city_code"]
-        metric = candidate["metric"]
-        direction = candidate["direction"]
-        threshold = candidate["threshold"]
-        target_date_str = candidate.get("target_date")
         today_str = datetime.date.today().isoformat()
-
-        # Fetch NWS forecast and hourly in parallel (cheap, ~2-3s total)
-        nws_result = {}
-        hourly_result = {}
-        obs_result = {}
-        vc_result = {}
-        multi_result = {}
 
         def fetch_nws():
             return self.weather.get_nws_forecast(city_code)
@@ -2810,15 +2794,13 @@ class DeepAnalysisEngine:
             return self.weather.get_nws_hourly_forecast(city_code)
 
         def fetch_obs():
-            if target_date_str == today_str:
-                return self.weather.get_nws_station_observations(city_code, hours=24)
-            return None
+            return self.weather.get_nws_station_observations(city_code, hours=24)
 
         def fetch_vc():
             return self.weather.get_visual_crossing_forecast(city_code)
 
         def fetch_multi():
-            return self.weather.get_multi_model_forecast(city_code, target_date_str)
+            return self.weather.get_multi_model_forecast(city_code, None)
 
         def fetch_ensemble():
             return self.weather.get_ensemble_forecast(city_code)
@@ -2831,12 +2813,38 @@ class DeepAnalysisEngine:
             f_multi = pool.submit(fetch_multi)
             f_ensemble = pool.submit(fetch_ensemble)
 
-            nws_result = f_nws.result()
-            hourly_result = f_hourly.result()
-            obs_result = f_obs.result()
-            vc_result = f_vc.result()
-            multi_result = f_multi.result()
-            ensemble_result = f_ensemble.result()
+            return {
+                "nws": f_nws.result(),
+                "hourly": f_hourly.result(),
+                "observations": f_obs.result(),
+                "vc": f_vc.result(),
+                "multi_model": f_multi.result(),
+                "ensemble": f_ensemble.result(),
+            }
+
+    def _quick_forecast_prescreen(self, candidate: Dict, city_forecasts: Dict) -> Optional[Dict]:
+        """
+        Fast pre-screen using already-fetched city forecasts. Check if any
+        impossibility lock could trigger for this candidate.
+
+        Args:
+            candidate: Market candidate dict.
+            city_forecasts: Pre-fetched forecast data for this city (from _fetch_city_forecasts).
+
+        Returns:
+            Dict with forecast data if a lock MIGHT be possible, or None to fast-reject.
+        """
+        city_code = candidate["city_code"]
+        metric = candidate["metric"]
+        direction = candidate["direction"]
+        threshold = candidate["threshold"]
+        target_date_str = candidate.get("target_date")
+        today_str = datetime.date.today().isoformat()
+
+        nws_result = city_forecasts.get("nws")
+        hourly_result = city_forecasts.get("hourly")
+        obs_result = city_forecasts.get("observations")
+        multi_result = city_forecasts.get("multi_model")
 
         # Extract forecast temps
         nws_temp = None
@@ -2904,9 +2912,9 @@ class DeepAnalysisEngine:
             "nws": nws_result,
             "hourly": hourly_result,
             "observations": obs_result,
-            "vc": vc_result,
+            "vc": city_forecasts.get("vc"),
             "multi_model": multi_result,
-            "ensemble": ensemble_result,
+            "ensemble": city_forecasts.get("ensemble"),
             "nws_temp": nws_temp,
             "nws_hourly_max": nws_hourly_max,
             "observed_max": observed_max,
@@ -4673,18 +4681,39 @@ class WinterSoldier:
             # In striker mode, fast pre-screen candidates before expensive analysis
             if TRADE_MODE == "striker":
                 log.info(f"\n[PHASE 5a] Fast pre-screening {len(candidates)} NO-side candidates...")
+
+                # Group candidates by city to fetch forecasts ONCE per city
+                from collections import defaultdict
+                city_groups = defaultdict(list)
+                for c in candidates:
+                    city_groups[c["city_code"]].append(c)
+
                 prescreened = []
                 fast_rejected = 0
-                for candidate in candidates:
+                for city_code, city_candidates in city_groups.items():
+                    city_name = CITY_CONFIG.get(city_code, {}).get("name", city_code)
+                    log.info(f"  Fetching forecasts for {city_name} ({len(city_candidates)} markets)...")
                     try:
-                        prefetched = self.analyzer._quick_forecast_prescreen(candidate)
-                        if prefetched is None:
-                            fast_rejected += 1
-                        else:
-                            prescreened.append((candidate, prefetched))
+                        city_forecasts = self.analyzer._fetch_city_forecasts(city_code)
                     except Exception as e:
-                        log.debug(f"  Pre-screen failed for {candidate['ticker']}: {e}")
-                        prescreened.append((candidate, None))  # Fall back to full analysis
+                        log.warning(f"  Forecast fetch failed for {city_name}: {e}")
+                        # Fall back to full analysis for this city's candidates
+                        for c in city_candidates:
+                            prescreened.append((c, None))
+                        continue
+
+                    for candidate in city_candidates:
+                        try:
+                            prefetched = self.analyzer._quick_forecast_prescreen(
+                                candidate, city_forecasts)
+                            if prefetched is None:
+                                fast_rejected += 1
+                            else:
+                                prescreened.append((candidate, prefetched))
+                        except Exception as e:
+                            log.debug(f"  Pre-screen failed for {candidate['ticker']}: {e}")
+                            prescreened.append((candidate, None))
+
                 log.info(f"  Fast-rejected {fast_rejected}/{len(candidates)} (no lock possible)")
                 log.info(f"  {len(prescreened)} candidates proceed to deep analysis")
                 candidates_to_analyze = prescreened
