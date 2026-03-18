@@ -124,11 +124,21 @@ MIN_MODEL_EDGE_PCT = 4.0         # Minimum edge: model P(YES) must be >= 4pp bel
 MIN_EV_THRESHOLD = 0.25          # Minimum expected value threshold (25%)
 MIN_VOLUME_DOLLARS = 0           # Striker: no volume minimum — outcome is guaranteed
 MIN_ORDERBOOK_DEPTH = 1          # Striker: even 1 contract is worth taking
-KALSHI_FEE_RATE = 0.01           # Kalshi fee rate (~1% on profit)
 MAX_RETRIES = 4                  # Max API retries with exponential backoff
 RETRY_BASE_DELAY = 2.0           # Base delay in seconds for exponential backoff
 DAILY_CYCLE_SLEEP_HOURS = 6      # Hours to sleep between daily cycles
 MODEL_CONFIDENCE_THRESHOLD = 0.85 # Minimum bootstrap confidence for trade
+
+# --- Kalshi Fee Structure ---
+# Maker orders (limit orders that rest on the book): FREE — $0.00
+# Taker orders (immediate fills against resting orders): $0.02-$0.44 per 100 contracts
+# Max taker fee: $1.75 per 100 contracts = $0.0175 per contract
+# Strategy: Use limit orders whenever possible (maker = free).
+# For striker mode, we place limit orders → fees are essentially zero.
+KALSHI_TAKER_FEE_PER_CONTRACT = 0.0175  # Max taker fee: $0.0175/contract (worst case)
+KALSHI_MAKER_FEE_PER_CONTRACT = 0.0     # Maker orders are FREE
+# Default to maker fees since striker uses limit orders
+KALSHI_FEE_PER_CONTRACT = KALSHI_MAKER_FEE_PER_CONTRACT
 
 # --- Kelly Criterion Position Sizing ---
 # Instead of 100% all-in, use fractional Kelly for bankroll management.
@@ -2845,13 +2855,9 @@ class DeepAnalysisEngine:
         target_date_str = candidate.get("target_date")
         today_str = datetime.date.today().isoformat()
 
-        # ── FAST REJECT 1: Price makes positive EV impossible ──
-        # If YES <= 3c, NO costs >= 97c. Max profit = 3c - fees = ~2c.
-        # After 1% Kalshi fee on the $1 payout, NO at 97c+ is always negative EV.
-        yes_price_cents = candidate.get("yes_price_cents", 50)
-        no_price_cents = candidate.get("no_price_cents", 50)
-        if yes_price_cents <= 3 or no_price_cents >= 97:
-            return None  # NO price too high for any profit margin
+        # With maker orders (limit orders), fees = $0.00.
+        # Even YES=1c (NO=99c) is profitable: 1c/contract guaranteed profit.
+        # Only reject if NO=100c (no profit possible) which shouldn't exist.
 
         nws_result = city_forecasts.get("nws")
         hourly_result = city_forecasts.get("hourly")
@@ -2975,8 +2981,9 @@ class DeepAnalysisEngine:
 
             # Quick EV check: can this price ever be profitable?
             no_price = candidate["no_price_cents"] / 100.0
-            # Best case: model says P(NO)=100%, EV = (1 - no_price) - fees
-            max_possible_ev = (1.0 - no_price) * (1.0 - KALSHI_FEE_RATE)
+            # Best case: P(NO)=100%, profit = (1 - no_price) - flat fee per contract
+            # With maker orders (limit orders), fee = $0. Even taker max = $0.0175
+            max_possible_ev = (1.0 - no_price) - KALSHI_FEE_PER_CONTRACT
             if max_possible_ev <= 0:
                 analysis["rejection_reason"] = (
                     f"STRIKER: NO price {no_price:.2f} too high — "
@@ -3337,8 +3344,9 @@ class DeepAnalysisEngine:
         # If we buy NO at no_price:
         #   profit_if_no = (1.0 - no_price)  per contract (we collect $1 - cost)
         #   loss_if_yes  = no_price           per contract (we lose our cost)
+        # Fees: maker (limit orders) = FREE, taker (immediate) = max $0.0175/contract
         ev_per_contract = model_p_no * (1.0 - no_price) - model_p_yes * no_price
-        ev_after_fees = ev_per_contract * (1.0 - KALSHI_FEE_RATE)
+        ev_after_fees = ev_per_contract - KALSHI_FEE_PER_CONTRACT
         edge_pct = (model_p_yes - market_p_yes) * -1  # How much lower our P(YES) is vs market
 
         # Time-to-settlement EV boost (cpratim insight):
@@ -3551,28 +3559,43 @@ class DeepAnalysisEngine:
             )
             return analysis
 
-        # Positive EV check (should always pass for locks, but be safe)
-        if ev_after_fees <= 0:
-            analysis["rejection_reason"] = (
-                f"STRIKER: Lock confirmed but negative EV ({ev_after_fees:.4f}) — "
-                "NO price too close to $1.00, no profit margin"
-            )
-            return analysis
+        # ═══════════════════════════════════════════════════════════════
+        # LOCK CONFIRMED → GUARANTEED WIN → ALWAYS EXECUTE
+        #
+        # The outcome is MATHEMATICALLY IMPOSSIBLE. P(NO) = 100%.
+        # Even buying NO at 99c = guaranteed 1c profit per contract.
+        # With limit orders (maker), fees = $0.00.
+        # With taker orders, max fee = $0.0175/contract.
+        #
+        # ROI examples at different NO prices:
+        #   NO @ 99c → profit = 1c/contract  → ROI = 1.01%
+        #   NO @ 98c → profit = 2c/contract  → ROI = 2.04%
+        #   NO @ 97c → profit = 3c/contract  → ROI = 3.09%
+        #   NO @ 95c → profit = 5c/contract  → ROI = 5.26%
+        #   NO @ 90c → profit = 10c/contract → ROI = 11.11%
+        #
+        # Compounding 15+ trades/day at 1-5% ROI each = exponential growth.
+        # NEVER reject a confirmed lock. This is free money.
+        # ═══════════════════════════════════════════════════════════════
+        no_price_cents = candidate.get("no_price_cents", 99)
+        profit_per_contract_cents = 100 - no_price_cents
+        roi_pct = (profit_per_contract_cents / no_price_cents) * 100.0 if no_price_cents > 0 else 0
 
-        # ═══════════════════════════════════════════════════════════════
-        # FIRE. Outcome is guaranteed. Deploy capital.
-        # ═══════════════════════════════════════════════════════════════
         analysis["striker_lock_type"] = lock_type
         analysis["striker_lock_reason"] = lock_reason
         analysis["striker_max_pct"] = STRIKER_MAX_POSITION_PCT
+        analysis["striker_profit_per_contract_cents"] = profit_per_contract_cents
+        analysis["striker_roi_pct"] = roi_pct
         analysis["recommendation"] = "EXECUTE"
         analysis["trade_side"] = "no"
 
-        log.info(f"  ╔══════════════════════════════════════════════════╗")
-        log.info(f"  ║  STRIKER LOCKED: {lock_type:>10}                      ║")
-        log.info(f"  ║  Outcome: GUARANTEED NO                         ║")
-        log.info(f"  ║  Position: up to {STRIKER_MAX_POSITION_PCT:.0%} of bankroll              ║")
-        log.info(f"  ╚══════════════════════════════════════════════════╝")
+        log.info(f"  ╔══════════════════════════════════════════════════════════╗")
+        log.info(f"  ║  STRIKER LOCKED: {lock_type:>10}                            ║")
+        log.info(f"  ║  Outcome: GUARANTEED NO — 100% WIN                      ║")
+        log.info(f"  ║  NO price: {no_price_cents}c → Profit: {profit_per_contract_cents}c/contract ({roi_pct:.2f}% ROI)  ║")
+        log.info(f"  ║  Fees: $0.00 (maker/limit order)                        ║")
+        log.info(f"  ║  Position: up to {STRIKER_MAX_POSITION_PCT:.0%} of bankroll                    ║")
+        log.info(f"  ╚══════════════════════════════════════════════════════════╝")
         log.info(f"  {lock_reason}")
 
         return analysis
@@ -3600,7 +3623,7 @@ class DeepAnalysisEngine:
                 yes_price = fc["yes_price_cents"] / 100.0
                 p_win = fc.get("nws_accuracy", 0.85)
                 ev = p_win * (1.0 - yes_price) - (1.0 - p_win) * yes_price
-                ev_after_fees = ev * (1.0 - KALSHI_FEE_RATE)
+                ev_after_fees = ev - KALSHI_FEE_PER_CONTRACT
                 fc["ev_per_contract"] = ev
                 fc["ev_after_fees"] = ev_after_fees
                 fc["trade_side"] = "yes"
