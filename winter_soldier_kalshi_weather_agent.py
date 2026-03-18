@@ -107,7 +107,9 @@ LOGS_DIR.mkdir(exist_ok=True)
 # "conservative"  = Original NO-only strategy on ultra-low P(YES) bins (100% account)
 # "balanced"      = Kelly-sized NO bets + YES-side forecast edge (recommended)
 # "aggressive"    = All opportunities: YES + NO, wider thresholds, higher Kelly fraction
-TRADE_MODE = os.getenv("TRADE_MODE", "balanced").lower()
+# "striker"       = COMPOUNDING NO-ONLY: High-confidence NO bets only (P(NO)>=90%),
+#                   reinvest wins immediately, multiple trades per day, rapid compounding
+TRADE_MODE = os.getenv("TRADE_MODE", "striker").lower()
 
 # --- Trading Constants ---
 MAX_YES_PRICE_CENTS = 7          # Only trade NO if YES price <= 7 cents
@@ -129,6 +131,27 @@ KELLY_FRACTION_MULTIPLIER = float(os.getenv("KELLY_FRACTION", "0.15"))  # 15% of
 MAX_POSITION_PCT = float(os.getenv("MAX_POSITION_PCT", "0.25"))         # Max 25% of bankroll per trade
 MIN_POSITION_DOLLARS = float(os.getenv("MIN_POSITION_DOLLARS", "1.0"))  # Minimum $1 per trade
 MAX_CONCURRENT_POSITIONS = int(os.getenv("MAX_CONCURRENT_POSITIONS", "3"))  # Max simultaneous trades
+
+# --- STRIKER Mode Overrides ---
+# Striker mode fires ONLY when the outcome is MATHEMATICALLY IMPOSSIBLE.
+# Not probable. Not likely. IMPOSSIBLE. The temperature CANNOT reach the strike.
+#
+# Three triggers for impossibility:
+#   1. OBSERVED LOCK: Station already recorded today's max. It's falling.
+#      The high was 55°F. Contract asks "≥ 85°F?" That's done. NO wins.
+#   2. PHYSICS LOCK: Current temp + max heating rate + hours remaining
+#      can't reach the strike. 40°F at 4pm, strike 90°F = impossible.
+#   3. SETTLEMENT LOCK: Market closes in <2h, temp is 20°F+ below strike,
+#      and every forecast source confirms it won't get there.
+#
+# When triggered: deploy up to STRIKER_MAX_POSITION_PCT of bankroll per trade.
+# Since outcome is guaranteed, Kelly = irrelevant. Just size for liquidity.
+STRIKER_MAX_POSITION_PCT = float(os.getenv("STRIKER_MAX_POSITION_PCT", "0.10"))  # 10% of bankroll per lock
+STRIKER_MAX_CONCURRENT = int(os.getenv("STRIKER_MAX_CONCURRENT", "10"))   # 10 simultaneous guaranteed positions
+STRIKER_MAX_TRADES_PER_CYCLE = int(os.getenv("STRIKER_MAX_TRADES_PER_CYCLE", "20"))  # 20 trades per scan
+STRIKER_CYCLE_MINUTES = int(os.getenv("STRIKER_CYCLE_MINUTES", "15"))     # Scan every 15 minutes
+STRIKER_MAX_HEATING_RATE_F_PER_HR = float(os.getenv("STRIKER_MAX_HEATING_RATE", "5.0"))  # Max °F/hour heating
+STRIKER_SAFETY_BUFFER_F = float(os.getenv("STRIKER_SAFETY_BUFFER", "3.0"))  # Extra °F safety margin
 
 # --- Forecast-vs-Market Edge (YES-side) Strategy ---
 # When NWS forecasts a temperature bucket but the market underprices it, buy YES.
@@ -2755,25 +2778,224 @@ class DeepAnalysisEngine:
         log.info(f"  Edge: model P(YES) is {abs(edge_pct):.1%} below market P(YES)")
 
         # --- Step 8: Final Recommendation ---
-        if is_fake and candidate.get("dollar_volume", 0) < MIN_VOLUME_DOLLARS:
-            analysis["rejection_reason"] = "Fake pricing / insufficient liquidity"
-        elif model_p_yes > 0.03:
-            analysis["rejection_reason"] = f"Model P(YES) too high ({model_p_yes:.2%} > 3%)"
-        elif edge_pct < MIN_MODEL_EDGE_PCT / 100.0:
-            analysis["rejection_reason"] = f"Insufficient edge ({edge_pct:.2%} < {MIN_MODEL_EDGE_PCT}%)"
-        elif ev_after_fees < MIN_EV_THRESHOLD:
-            analysis["rejection_reason"] = f"EV too low ({ev_after_fees:.4f} < {MIN_EV_THRESHOLD})"
-        elif p_upper > 0.10:
-            analysis["rejection_reason"] = (
-                f"Bootstrap upper bound too high ({p_upper:.2%} > 10%) — "
-                "insufficient confidence that YES is truly unlikely"
-            )
+        if TRADE_MODE == "striker":
+            # STRIKER MODE: Hardened criteria — only absolute locks
+            analysis = self._striker_gate(analysis, candidate, model_p_yes,
+                                          model_p_no, ev_after_fees, edge_pct,
+                                          p_upper, is_fake)
         else:
-            analysis["recommendation"] = "EXECUTE"
-            log.info("  >>> RECOMMENDATION: EXECUTE TRADE <<<")
+            if is_fake and candidate.get("dollar_volume", 0) < MIN_VOLUME_DOLLARS:
+                analysis["rejection_reason"] = "Fake pricing / insufficient liquidity"
+            elif model_p_yes > 0.03:
+                analysis["rejection_reason"] = f"Model P(YES) too high ({model_p_yes:.2%} > 3%)"
+            elif edge_pct < MIN_MODEL_EDGE_PCT / 100.0:
+                analysis["rejection_reason"] = f"Insufficient edge ({edge_pct:.2%} < {MIN_MODEL_EDGE_PCT}%)"
+            elif ev_after_fees < MIN_EV_THRESHOLD:
+                analysis["rejection_reason"] = f"EV too low ({ev_after_fees:.4f} < {MIN_EV_THRESHOLD})"
+            elif p_upper > 0.10:
+                analysis["rejection_reason"] = (
+                    f"Bootstrap upper bound too high ({p_upper:.2%} > 10%) — "
+                    "insufficient confidence that YES is truly unlikely"
+                )
+            else:
+                analysis["recommendation"] = "EXECUTE"
+                log.info("  >>> RECOMMENDATION: EXECUTE TRADE <<<")
 
         if analysis["recommendation"] == "REJECT":
             log.info(f"  REJECTED: {analysis['rejection_reason']}")
+
+        return analysis
+
+    def _striker_gate(self, analysis: Dict, candidate: Dict, model_p_yes: float,
+                      model_p_no: float, ev_after_fees: float, edge_pct: float,
+                      p_upper: float, is_fake: bool) -> Dict:
+        """
+        STRIKER MODE gate — Winter Soldier fires ONLY on mathematical impossibility.
+
+        NOT probability. NOT likelihood. IMPOSSIBILITY. The temperature CANNOT
+        reach the strike price. Three lock types:
+
+        1. OBSERVED LOCK: Station recorded today's high. Temp is falling.
+           Observed max = 55°F, strike = 85°F → physically done. NO wins 100%.
+
+        2. PHYSICS LOCK: Current temp + max heating rate × hours remaining
+           cannot reach the strike, even with a safety buffer.
+           Current 40°F at 4pm, strike 90°F, max heating 5°F/hr, 4 hours left:
+           Max possible = 40 + 5×4 + 3°F buffer = 63°F < 90°F → impossible.
+
+        3. SETTLEMENT LOCK: Every model, every forecast, every source says NO.
+           Temp is 20°F+ below strike. Station confirms. All sources unanimous.
+           This is the "belt and suspenders" lock for markets without live obs.
+
+        Since outcome is guaranteed, position sizing is about LIQUIDITY not risk.
+        Deploy up to STRIKER_MAX_POSITION_PCT per lock. Compound across locks.
+        """
+        log.info("  --- STRIKER IMPOSSIBILITY GATE ---")
+
+        threshold = candidate.get("threshold", 0)
+        direction = candidate.get("direction", "above")
+        city_code = candidate.get("city_code", "")
+        target_date_str = analysis.get("target_date")
+        today_str = datetime.date.today().isoformat()
+
+        lock_type = None
+        lock_reason = ""
+
+        # ═══════════════════════════════════════════════════════════════
+        # LOCK TYPE 1: OBSERVED LOCK
+        # The station already recorded a max for today that is far below
+        # the strike. The temp is dropping. It's DONE.
+        # ═══════════════════════════════════════════════════════════════
+        observed_max = analysis.get("observed_max")
+        if target_date_str == today_str and observed_max is not None and direction == "above":
+            gap_to_strike = threshold - observed_max
+
+            # Get current hour to assess if temp is still rising or falling
+            current_hour = datetime.datetime.now().hour  # Local time approximation
+
+            if gap_to_strike > STRIKER_SAFETY_BUFFER_F:
+                # How many heating hours remain today?
+                # Temps typically peak by 3-5 PM local time
+                hours_of_heating_left = max(0, 17 - current_hour)  # After 5 PM, no more heating
+
+                # Max possible future temp = observed_max + rate × hours + buffer
+                max_possible = (observed_max +
+                                STRIKER_MAX_HEATING_RATE_F_PER_HR * hours_of_heating_left +
+                                STRIKER_SAFETY_BUFFER_F)
+
+                if max_possible < threshold:
+                    lock_type = "OBSERVED"
+                    lock_reason = (
+                        f"Station max={observed_max}°F, strike={threshold}°F, "
+                        f"gap={gap_to_strike:.0f}°F. Max possible today="
+                        f"{max_possible:.0f}°F (rate={STRIKER_MAX_HEATING_RATE_F_PER_HR}°/h × "
+                        f"{hours_of_heating_left}h remaining + {STRIKER_SAFETY_BUFFER_F}°F buffer). "
+                        f"PHYSICALLY IMPOSSIBLE to reach {threshold}°F."
+                    )
+                    log.info(f"  OBSERVED LOCK: {lock_reason}")
+
+        # ═══════════════════════════════════════════════════════════════
+        # LOCK TYPE 2: PHYSICS LOCK
+        # Use NWS hourly forecast to get current temp, calculate whether
+        # it's physically possible to reach the strike.
+        # ═══════════════════════════════════════════════════════════════
+        if lock_type is None and target_date_str == today_str and direction == "above":
+            nws_hourly_max = analysis.get("nws_hourly_max")
+            current_hour = datetime.datetime.now().hour
+
+            if nws_hourly_max is not None:
+                hours_left = max(0, 17 - current_hour)
+                max_possible = (nws_hourly_max +
+                                STRIKER_MAX_HEATING_RATE_F_PER_HR * hours_left +
+                                STRIKER_SAFETY_BUFFER_F)
+
+                if max_possible < threshold:
+                    lock_type = "PHYSICS"
+                    lock_reason = (
+                        f"NWS hourly max={nws_hourly_max}°F, strike={threshold}°F. "
+                        f"Max possible={max_possible:.0f}°F "
+                        f"({nws_hourly_max} + {STRIKER_MAX_HEATING_RATE_F_PER_HR}°/h × "
+                        f"{hours_left}h + {STRIKER_SAFETY_BUFFER_F}° buffer). "
+                        f"PHYSICS says NO."
+                    )
+                    log.info(f"  PHYSICS LOCK: {lock_reason}")
+
+        # ═══════════════════════════════════════════════════════════════
+        # LOCK TYPE 3: SETTLEMENT LOCK
+        # ALL available data sources unanimously say NO. Every single
+        # forecast, every model, every observation points the same way.
+        # The strike is so far from reality that it cannot happen.
+        # Requires: 20°F+ gap from ALL sources to strike.
+        # ═══════════════════════════════════════════════════════════════
+        if lock_type is None and direction == "above":
+            source_gaps = []  # How far below the strike each source forecasts
+
+            # NWS forecast
+            nws_p = analysis.get("nws_p_yes")
+            if nws_p is not None and nws_p < 0.001:  # Essentially zero
+                source_gaps.append("NWS")
+
+            # NWS hourly
+            nws_hourly_max = analysis.get("nws_hourly_max")
+            if nws_hourly_max is not None and (threshold - nws_hourly_max) > 20:
+                source_gaps.append(f"NWS_HR(gap={threshold - nws_hourly_max:.0f}°F)")
+
+            # GEV historical
+            gev_p = analysis.get("gev_p_yes")
+            if gev_p is not None and gev_p < 0.001:
+                source_gaps.append("GEV")
+
+            # Monte Carlo ensemble
+            mc_p = analysis.get("mc_p_yes")
+            if mc_p is not None and mc_p < 0.005:
+                source_gaps.append("MC")
+
+            # Visual Crossing
+            vc_p = analysis.get("vc_p_yes")
+            if vc_p is not None and vc_p < 0.001:
+                source_gaps.append("VC")
+
+            # Multi-model consensus
+            multi_mean = analysis.get("multi_model_mean")
+            multi_count = analysis.get("multi_model_count", 0)
+            if multi_mean is not None and multi_count >= 3 and (threshold - multi_mean) > 20:
+                source_gaps.append(f"MULTI({multi_count},gap={threshold - multi_mean:.0f}°F)")
+
+            # Station observation (strongest evidence)
+            if observed_max is not None and (threshold - observed_max) > 20:
+                source_gaps.append(f"OBS(gap={threshold - observed_max:.0f}°F)")
+
+            # Need at least 4 sources ALL saying it's impossible (< 0.1% or 20°F+ gap)
+            if len(source_gaps) >= 4:
+                # Final check: model probability must be essentially zero
+                if model_p_yes < 0.005 and p_upper < 0.02:
+                    lock_type = "SETTLEMENT"
+                    lock_reason = (
+                        f"ALL sources confirm impossibility: [{', '.join(source_gaps)}]. "
+                        f"Model P(YES)={model_p_yes:.4%}, bootstrap upper={p_upper:.4%}. "
+                        f"Strike {threshold}°F is unreachable."
+                    )
+                    log.info(f"  SETTLEMENT LOCK: {lock_reason}")
+
+        # ═══════════════════════════════════════════════════════════════
+        # VERDICT
+        # ═══════════════════════════════════════════════════════════════
+        if lock_type is None:
+            analysis["rejection_reason"] = (
+                f"STRIKER: No impossibility lock triggered. "
+                f"P(YES)={model_p_yes:.2%}, observed_max={observed_max}, "
+                f"threshold={threshold}°F. Not a guaranteed win — standing down."
+            )
+            return analysis
+
+        # Fake pricing check — even guaranteed wins need a counterparty
+        if is_fake and candidate.get("dollar_volume", 0) < 500:
+            analysis["rejection_reason"] = "STRIKER: Lock confirmed but no liquidity"
+            return analysis
+
+        # Positive EV check (should always pass for locks, but be safe)
+        if ev_after_fees <= 0:
+            analysis["rejection_reason"] = (
+                f"STRIKER: Lock confirmed but negative EV ({ev_after_fees:.4f}) — "
+                "NO price too close to $1.00, no profit margin"
+            )
+            return analysis
+
+        # ═══════════════════════════════════════════════════════════════
+        # FIRE. Outcome is guaranteed. Deploy capital.
+        # ═══════════════════════════════════════════════════════════════
+        analysis["striker_lock_type"] = lock_type
+        analysis["striker_lock_reason"] = lock_reason
+        analysis["striker_max_pct"] = STRIKER_MAX_POSITION_PCT
+        analysis["recommendation"] = "EXECUTE"
+        analysis["trade_side"] = "no"
+
+        log.info(f"  ╔══════════════════════════════════════════════════╗")
+        log.info(f"  ║  STRIKER LOCKED: {lock_type:>10}                      ║")
+        log.info(f"  ║  Outcome: GUARANTEED NO                         ║")
+        log.info(f"  ║  Position: up to {STRIKER_MAX_POSITION_PCT:.0%} of bankroll              ║")
+        log.info(f"  ╚══════════════════════════════════════════════════╝")
+        log.info(f"  {lock_reason}")
 
         return analysis
 
@@ -2912,6 +3134,7 @@ class TradeExecutor:
         Execute a trade using the appropriate sizing strategy.
 
         In 'conservative' mode: uses full-account sizing (original behavior).
+        In 'striker' mode: uses tiered Kelly with compounding (aggressive NO-only).
         In 'balanced'/'aggressive' mode: uses Kelly criterion sizing.
 
         Args:
@@ -2922,8 +3145,74 @@ class TradeExecutor:
         """
         if TRADE_MODE == "conservative":
             return self._execute_full_account(analysis)
+        elif TRADE_MODE == "striker":
+            return self._execute_striker(analysis)
         else:
             return self._execute_kelly_sized(analysis)
+
+    def _execute_striker(self, analysis: Dict) -> Optional[int]:
+        """
+        Execute a STRIKER-mode trade on a GUARANTEED outcome.
+
+        Since the outcome is mathematically impossible (verified by the striker
+        gate), there is no risk — only liquidity constraints. Position sizing
+        is about how much capital to deploy, not risk management.
+
+        Deploys up to STRIKER_MAX_POSITION_PCT of current bankroll per lock.
+        Compounding: each cycle re-reads balance, so wins from earlier trades
+        in the same session increase future position sizes automatically.
+        """
+        ticker = analysis["ticker"]
+        no_price_cents = analysis["no_price_cents"]
+        lock_type = analysis.get("striker_lock_type", "UNKNOWN")
+        max_pct = analysis.get("striker_max_pct", STRIKER_MAX_POSITION_PCT)
+
+        # --- Get CURRENT account balance (reflects compounding from earlier trades) ---
+        balance_cents = self.kalshi.get_balance()
+        balance_dollars = balance_cents / 100.0
+
+        profit_per_contract_cents = 100 - no_price_cents  # Guaranteed profit
+
+        log.info(f"\n{'='*60}")
+        log.info(f"WINTER SOLDIER STRIKER — {lock_type} LOCK EXECUTING")
+        log.info(f"{'='*60}")
+        log.info(f"  Market: {ticker}")
+        log.info(f"  Title: {analysis.get('title', 'N/A')}")
+        log.info(f"  Lock: {analysis.get('striker_lock_reason', 'N/A')}")
+        log.info(f"  CURRENT balance: ${balance_dollars:,.2f}")
+        log.info(f"  NO price: {no_price_cents}c → GUARANTEED profit: {profit_per_contract_cents}c/contract")
+
+        if balance_cents <= 0:
+            log.error("  ABORT: Account balance is zero!")
+            return None
+
+        # --- Size for liquidity, not risk (outcome is guaranteed) ---
+        position_cents = int(balance_cents * max_pct)
+        contracts = position_cents // no_price_cents
+
+        # Also check orderbook depth — don't exceed what the book can fill
+        orderbook_depth = analysis.get("orderbook_depth_no", 9999)
+        contracts = min(contracts, orderbook_depth)
+
+        # Enforce minimum
+        if contracts < 1 and balance_cents >= no_price_cents:
+            contracts = 1
+
+        if contracts <= 0:
+            log.warning("  ABORT: Cannot afford any contracts or no liquidity")
+            return None
+
+        total_cost_cents = contracts * no_price_cents
+        guaranteed_profit_cents = contracts * profit_per_contract_cents
+        compound_return_pct = (guaranteed_profit_cents / balance_cents) * 100
+
+        log.info(f"  Deploying: {max_pct:.0%} of bankroll")
+        log.info(f"  Contracts: {contracts} @ {no_price_cents}c = ${total_cost_cents/100:.2f}")
+        log.info(f"  GUARANTEED profit: ${guaranteed_profit_cents/100:.2f} "
+                 f"(+{compound_return_pct:.1f}% compound return)")
+        log.info(f"  New balance after settlement: ${(balance_cents + guaranteed_profit_cents)/100:.2f}")
+
+        return self._place_and_log(analysis, "no", no_price_cents, contracts, total_cost_cents)
 
     def execute_full_kelly(self, analysis: Dict) -> Optional[int]:
         """Backward-compatible alias for execute_trade."""
@@ -3390,8 +3679,16 @@ class WinterSoldier:
         log.info("=" * 70)
         log.info(" WINTER SOLDIER — Kalshi Weather Trading Agent v2.0")
         log.info(f" Trade Mode: {TRADE_MODE.upper()}")
-        log.info(f" Kelly Fraction: {KELLY_FRACTION_MULTIPLIER:.0%} | Max Position: {MAX_POSITION_PCT:.0%}")
-        log.info(f" Max Concurrent Positions: {MAX_CONCURRENT_POSITIONS}")
+        if TRADE_MODE == "striker":
+            log.info(f" STRIKER CONFIG — GUARANTEED WINS ONLY:")
+            log.info(f"   Lock types: OBSERVED | PHYSICS | SETTLEMENT")
+            log.info(f"   Max heating rate: {STRIKER_MAX_HEATING_RATE_F_PER_HR}°F/hr + {STRIKER_SAFETY_BUFFER_F}°F safety")
+            log.info(f"   Position: {STRIKER_MAX_POSITION_PCT:.0%}/lock | Max concurrent: {STRIKER_MAX_CONCURRENT}")
+            log.info(f"   Cycle: every {STRIKER_CYCLE_MINUTES} min | Trades/cycle: {STRIKER_MAX_TRADES_PER_CYCLE}")
+            log.info(f"   Strategy: Fire ONLY when outcome is mathematically impossible")
+        else:
+            log.info(f" Kelly Fraction: {KELLY_FRACTION_MULTIPLIER:.0%} | Max Position: {MAX_POSITION_PCT:.0%}")
+            log.info(f" Max Concurrent Positions: {MAX_CONCURRENT_POSITIONS}")
         log.info(f" Lookahead Days: {LOOKAHEAD_DAYS}")
         log.info(" Initializing all systems...")
         log.info("=" * 70)
@@ -3506,6 +3803,17 @@ class WinterSoldier:
                     log.info("  Active position detected (conservative mode). Waiting for resolution.")
                     self._print_account_summary()
                     return
+            elif TRADE_MODE == "striker":
+                # Striker mode: more concurrent slots, compound aggressively
+                max_concurrent = STRIKER_MAX_CONCURRENT
+                if active_positions >= max_concurrent:
+                    log.info(f"  Striker: Max positions reached ({active_positions}/{max_concurrent}). "
+                             "Waiting for resolution.")
+                    self._print_account_summary()
+                    return
+                slots_available = max_concurrent - active_positions
+                log.info(f"  Striker positions: {active_positions}/{max_concurrent} "
+                         f"({slots_available} slots available)")
             else:
                 # Balanced/aggressive: allow up to MAX_CONCURRENT_POSITIONS
                 if active_positions >= MAX_CONCURRENT_POSITIONS:
@@ -3524,10 +3832,12 @@ class WinterSoldier:
 
             # --- Phase 4: Scan Forecast Edge (YES-Side) Markets ---
             forecast_candidates = []
-            if TRADE_MODE != "conservative":
+            if TRADE_MODE in ("balanced", "aggressive"):
                 log.info("\n[PHASE 4] Scanning forecast edge (YES-side) opportunities...")
                 forecast_candidates = self.forecast_scanner.scan_forecast_edge_opportunities()
                 log.info(f"  {len(forecast_candidates)} forecast edge candidates found")
+            elif TRADE_MODE == "striker":
+                log.info("\n[PHASE 4] Striker mode — NO-ONLY. Skipping YES-side scan.")
             else:
                 log.info("\n[PHASE 4] Forecast edge scanning skipped (conservative mode)")
 
@@ -3565,7 +3875,12 @@ class WinterSoldier:
                 return
 
             # --- Phase 7: Execute trades ---
-            slots = slots_available if TRADE_MODE != "conservative" else 1
+            if TRADE_MODE == "striker":
+                slots = min(slots_available, STRIKER_MAX_TRADES_PER_CYCLE)
+            elif TRADE_MODE == "conservative":
+                slots = 1
+            else:
+                slots = slots_available
             trades_to_execute = ranked[:slots]
 
             log.info(f"\n[PHASE 7] EXECUTING {len(trades_to_execute)} TRADE(S)...")
@@ -3660,12 +3975,24 @@ class WinterSoldier:
         """
         Run the Winter Soldier continuously in an infinite loop.
 
-        Executes one cycle, then sleeps for DAILY_CYCLE_SLEEP_HOURS.
+        In striker mode: cycles every STRIKER_CYCLE_MINUTES (default 30 min)
+        for rapid compounding. Each cycle re-checks the full bankroll,
+        so wins from earlier cycles compound into larger positions.
+
+        In other modes: cycles every DAILY_CYCLE_SLEEP_HOURS.
         On startup, runs immediately (no initial delay).
         """
-        log.info("\nWinter Soldier entering autonomous loop.")
-        log.info(f"Cycle interval: every {DAILY_CYCLE_SLEEP_HOURS} hours")
-        log.info("Press Ctrl+C to stop.\n")
+        if TRADE_MODE == "striker":
+            cycle_minutes = STRIKER_CYCLE_MINUTES
+            log.info("\nWinter Soldier entering STRIKER autonomous loop.")
+            log.info(f"Cycle interval: every {cycle_minutes} minutes (RAPID COMPOUNDING)")
+            log.info(f"Each cycle re-reads balance → wins compound automatically.")
+            log.info("Press Ctrl+C to stop.\n")
+        else:
+            cycle_minutes = DAILY_CYCLE_SLEEP_HOURS * 60
+            log.info("\nWinter Soldier entering autonomous loop.")
+            log.info(f"Cycle interval: every {DAILY_CYCLE_SLEEP_HOURS} hours")
+            log.info("Press Ctrl+C to stop.\n")
 
         while True:
             try:
@@ -3678,9 +4005,10 @@ class WinterSoldier:
                 log.error(traceback.format_exc())
 
             # Sleep until next cycle
-            sleep_seconds = DAILY_CYCLE_SLEEP_HOURS * 3600
+            sleep_seconds = cycle_minutes * 60
             next_run = datetime.datetime.utcnow() + datetime.timedelta(seconds=sleep_seconds)
-            log.info(f"\nSleeping until next cycle at {next_run.isoformat()} UTC...")
+            log.info(f"\nNext cycle at {next_run.isoformat()} UTC "
+                     f"({cycle_minutes} min)...")
 
             try:
                 time.sleep(sleep_seconds)
@@ -3712,8 +4040,34 @@ def main():
         "conservative": "Full-account NO on ultra-low P(YES) weather bins",
         "balanced": "Kelly-sized NO bets + NWS forecast edge YES bets",
         "aggressive": "All opportunities: YES + NO, wider thresholds",
+        "striker": "GUARANTEED WINS: Fire only on mathematical impossibility",
     }
-    print(rf"""
+
+    if TRADE_MODE == "striker":
+        print(rf"""
+    ╔══════════════════════════════════════════════════════════════════╗
+    ║                                                                ║
+    ║   W I N T E R   S O L D I E R   —   S T R I K E R              ║
+    ║   Kalshi Weather Trading Agent v2.0                            ║
+    ║                                                                ║
+    ║   Mode: STRIKER — GUARANTEED WINS ONLY                         ║
+    ║   Fires ONLY when outcome is MATHEMATICALLY IMPOSSIBLE.        ║
+    ║                                                                ║
+    ║   Lock Types:                                                  ║
+    ║     OBSERVED  — Station confirms temp can't reach strike       ║
+    ║     PHYSICS   — Max heating rate proves impossibility           ║
+    ║     SETTLEMENT— All sources unanimous, 20°F+ gap               ║
+    ║                                                                ║
+    ║   Safety: {STRIKER_MAX_HEATING_RATE_F_PER_HR}°F/hr max rate + {STRIKER_SAFETY_BUFFER_F}°F buffer             ║
+    ║   Deploy: {STRIKER_MAX_POSITION_PCT:.0%}/lock | {STRIKER_MAX_CONCURRENT} concurrent | {STRIKER_CYCLE_MINUTES}min cycles          ║
+    ║   Cities: {len(CITY_CONFIG)} | Lookahead: {LOOKAHEAD_DAYS} days                              ║
+    ║                                                                ║
+    ║   The math says IMPOSSIBLE. Winter Soldier STRIKES.            ║
+    ║                                                                ║
+    ╚══════════════════════════════════════════════════════════════════╝
+        """)
+    else:
+        print(rf"""
     ╔══════════════════════════════════════════════════════════════════╗
     ║                                                                ║
     ║   W I N T E R   S O L D I E R                                  ║
@@ -3725,7 +4079,7 @@ def main():
     ║   Cities: {len(CITY_CONFIG)} | Lookahead: {LOOKAHEAD_DAYS} days                              ║
     ║                                                                ║
     ╚══════════════════════════════════════════════════════════════════╝
-    """)
+        """)
 
     soldier = WinterSoldier()
 

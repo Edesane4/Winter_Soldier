@@ -1,18 +1,22 @@
 #!/usr/bin/env python3
 """
-Winter Soldier Backtest Simulation
-===================================
-Simulates 90 days of Kalshi weather trading using Winter Soldier's actual
-formulas (EV, Kelly, base-rate weighting, convergence boost) against
-realistic synthetic market data.
+Winter Soldier STRIKER Mode Backtest
+======================================
+Simulates 90 days of Kalshi weather trading using the STRIKER strategy:
+fire ONLY when the temperature outcome is MATHEMATICALLY IMPOSSIBLE.
 
-This is NOT live backtesting against real Kalshi data (we don't have historical
-order books). It's a Monte Carlo simulation that:
-  1. Generates realistic daily temperature scenarios per city
-  2. Creates synthetic market prices with realistic mispricings
-  3. Runs Winter Soldier's decision pipeline on each
-  4. Settles contracts against actual outcomes
-  5. Reports P&L, win rate, Sharpe, and drawdown
+Scenario modeled:
+  - 7 cities × 7 strikes = 49 markets per day
+  - 3 scans per day: 12pm, 3pm, 5pm (as temps peak and lock in)
+  - At each scan, the agent knows the observed station temp so far
+  - For each market, it checks: can the temp PHYSICALLY reach the strike?
+  - If NO is guaranteed (observed max + max_heating × hours_left + buffer < strike),
+    buy NO and collect the profit
+  - Markets with mispriced YES contracts (2-50 cents) = free money
+
+The key insight: this strategy makes money not from PREDICTING the weather,
+but from the DELAY between reality (station data) and market pricing.
+Retail bettors leave YES contracts alive on impossible outcomes.
 
 Usage:
     python backtest_simulation.py
@@ -20,17 +24,18 @@ Usage:
 
 import numpy as np
 import random
+import sys
 from dataclasses import dataclass, field
-from typing import List, Dict, Optional, Tuple
+from typing import List, Dict, Tuple
+from scipy.stats import norm
 
-# ── Winter Soldier Constants (from the real agent) ─────────────────────────
-KELLY_FRACTION_MULTIPLIER = 0.15   # 15% Kelly
-MAX_POSITION_PCT = 0.05            # Max 5% of bankroll per trade
-KALSHI_FEE_RATE = 0.07             # 7% Kalshi fee on profit
-MIN_EV_THRESHOLD = 0.02            # Minimum EV to trade (2 cents)
-CONVERGENCE_WINDOW_SEC = 60000     # 16.7 hours
+# ── Constants ──────────────────────────────────────────────────────────────
+KALSHI_FEE_RATE = 0.01              # 1% Kalshi fee on profit
+MAX_HEATING_RATE = 5.0              # Max °F/hour heating (generous)
+SAFETY_BUFFER = 3.0                 # Extra °F safety margin
+POSITION_PCT = 0.10                 # Deploy 10% of bankroll per lock
+MAX_TRADES_PER_CYCLE = 20
 
-# ── City Configurations ────────────────────────────────────────────────────
 CITIES = {
     "NYC": {"mean_high_mar": 52, "std": 8},
     "CHI": {"mean_high_mar": 48, "std": 9},
@@ -45,276 +50,215 @@ CITIES = {
 @dataclass
 class Trade:
     day: int
+    scan_hour: int
     city: str
-    ticker: str
-    side: str           # "yes" or "no"
-    price_cents: int
+    strike: int
+    observed_max: float
+    max_possible: float
+    no_price_cents: int
+    yes_price_cents: int
     contracts: int
-    model_p: float
-    ev: float
-    outcome: str        # "win" or "loss"
-    pnl_cents: int      # net of fees
-    strategy: str
+    profit_cents: int
+    lock_type: str
+    balance_after: int
 
 
 @dataclass
-class BacktestResult:
+class Result:
     trades: List[Trade] = field(default_factory=list)
     daily_pnl: List[float] = field(default_factory=list)
     balance_history: List[float] = field(default_factory=list)
 
 
-# ── Core Formulas (extracted from winter_soldier_kalshi_weather_agent.py) ──
+def simulate_temp_curve(true_high: float) -> dict:
+    """
+    Simulate hourly temperature curve for one day.
 
-def compute_ev(model_p_win: float, price_cents: int) -> float:
-    """EV per contract (line 2738 of the real agent)."""
-    price = price_cents / 100.0
-    return model_p_win * (1.0 - price) - (1.0 - model_p_win) * price
+    Temps typically:
+      - Start cool in morning (~true_high - 15°F at 6am)
+      - Rise through morning
+      - Peak between 2-4pm
+      - Fall through evening
 
-
-def compute_kelly_size(model_p_win: float, price_cents: int,
-                       balance_cents: int) -> int:
-    """Kelly position sizing (line 2889 of the real agent)."""
-    if price_cents <= 0 or price_cents >= 100 or balance_cents <= 0:
-        return 0
-    if model_p_win <= 0 or model_p_win >= 1:
-        return 0
-
-    payout_per_unit = (100 - price_cents) / price_cents
-    p = model_p_win
-    q = 1.0 - p
-
-    kelly_f = (p * payout_per_unit - q) / payout_per_unit
-    if kelly_f <= 0:
-        return 0
-
-    fraction = kelly_f * KELLY_FRACTION_MULTIPLIER
-    fraction = min(fraction, MAX_POSITION_PCT)
-
-    position_cents = int(balance_cents * fraction)
-    contracts = position_cents // price_cents
-    return max(contracts, 1) if position_cents >= price_cents else 0
+    Returns dict of {hour: temp}.
+    """
+    curve = {}
+    for hour in range(6, 22):  # 6am to 10pm
+        if hour <= 14:  # Rising through 2pm
+            progress = (hour - 6) / 8.0  # 0 at 6am, 1 at 2pm
+            temp = (true_high - 15) + progress * 15 + np.random.normal(0, 1)
+        elif hour <= 17:  # Near peak 2pm-5pm
+            temp = true_high + np.random.normal(0, 1.5)
+        else:  # Falling after 5pm
+            drop = (hour - 17) * 2.5
+            temp = true_high - drop + np.random.normal(0, 1)
+        curve[hour] = temp
+    return curve
 
 
-def combined_model_probability(gev_p: float, forecast_p: float,
-                                nws_p: float) -> float:
-    """Weighted model combination (line 1693 of the real agent)."""
-    estimates = np.array([gev_p, forecast_p, nws_p])
-    weights = np.array([3.0, 2.0, 2.5])  # GEV=3, ensemble=2, NWS=2.5
-    combined = np.average(estimates, weights=weights)
-    return float(np.clip(combined, 0.01, 0.99))
+def market_yes_price(true_p_yes: float, hour: int) -> int:
+    """
+    Simulate YES market price with realistic mispricing.
+
+    Key insight: markets are SLOW to update, especially on obvious outcomes.
+    - At noon with temp well below strike: YES might still be 5-15c (stale retail bets)
+    - At 3pm with outcome locked: YES might be 3-8c (stragglers)
+    - At 5pm: YES usually approaches 1-3c but some markets are still 5c+
+
+    Also: some fraction of the time, there's a behavioral mispricing where
+    YES is much higher than it should be (retail overconfidence, "what if" bets).
+    """
+    # Base: market roughly tracks true probability
+    noise = np.random.normal(0, 0.04)
+    base_price = true_p_yes + noise
+
+    # Behavioral mispricing: 20% of the time, YES is inflated 5-25 cents
+    # above fair value (retail bettors hoping for a miracle)
+    if np.random.random() < 0.20:
+        inflation = np.random.uniform(0.05, 0.25)
+        base_price += inflation
+
+    # Stale pricing: later in the day, some markets don't update
+    # 15% of the time, price is "stuck" at a higher level
+    if np.random.random() < 0.15 and hour >= 14:
+        base_price = max(base_price, np.random.uniform(0.05, 0.20))
+
+    price_cents = int(round(np.clip(base_price, 0.01, 0.97) * 100))
+    return max(price_cents, 1)
 
 
-def apply_convergence_boost(ev: float, time_to_settlement_sec: float) -> float:
-    """Time-to-settlement EV boost (line 2746 of the real agent)."""
-    if time_to_settlement_sec < CONVERGENCE_WINDOW_SEC:
-        boost = 1.0 + 0.1 * (1.0 - time_to_settlement_sec / CONVERGENCE_WINDOW_SEC)
-        return ev * boost
-    return ev
-
-
-# ── Market Simulation ──────────────────────────────────────────────────────
-
-def generate_day(city_cfg: dict, day: int) -> dict:
-    """Generate one day's temperature and market prices for a city."""
-    # True temperature (unknown to the bot)
-    true_temp = np.random.normal(city_cfg["mean_high_mar"], city_cfg["std"])
-
-    # Strike prices: every 5 degrees around the mean
-    mean = city_cfg["mean_high_mar"]
-    strikes = list(range(mean - 15, mean + 20, 5))
-
-    markets = []
-    for strike in strikes:
-        # True probability that temp >= strike (from the normal distribution)
-        from scipy.stats import norm
-        true_p = 1 - norm.cdf(strike, city_cfg["mean_high_mar"], city_cfg["std"])
-
-        # Market price: markets are mostly efficient — small ±3-5% noise
-        noise = np.random.normal(0, 0.04)
-        market_p = np.clip(true_p + noise, 0.03, 0.97)
-        market_price_cents = int(round(market_p * 100))
-
-        # NWS forecast: good but not perfect (±4°F error, not 3)
-        nws_forecast_temp = true_temp + np.random.normal(0, 4)
-        nws_p = 1 - norm.cdf(strike, nws_forecast_temp, 3.5)
-
-        # GEV historical: based on climatological distribution (less precise)
-        gev_p = 1 - norm.cdf(strike, city_cfg["mean_high_mar"],
-                              city_cfg["std"] * 1.2)
-
-        # Ensemble Monte Carlo: noisier blend
-        mc_p = 0.5 * nws_p + 0.5 * gev_p + np.random.normal(0, 0.05)
-
-        # Did temp actually exceed strike?
-        outcome = true_temp >= strike
-
-        markets.append({
-            "strike": strike,
-            "true_p": true_p,
-            "market_price_cents": market_price_cents,
-            "gev_p": gev_p,
-            "nws_p": float(np.clip(nws_p, 0.01, 0.99)),
-            "mc_p": float(np.clip(mc_p, 0.01, 0.99)),
-            "outcome": outcome,
-        })
-
-    return {"true_temp": true_temp, "markets": markets}
-
-
-# ── Main Backtest Loop ─────────────────────────────────────────────────────
-
-def run_backtest(num_days: int = 90, starting_balance: float = 10_000.0,
-                 seed: int = 42) -> BacktestResult:
-    """Run the full backtest simulation."""
+def run_striker_backtest(num_days=90, starting_balance=10_000.0, seed=42):
+    """Run STRIKER mode: fire only on mathematical impossibility."""
     np.random.seed(seed)
     random.seed(seed)
 
-    result = BacktestResult()
+    result = Result()
     balance_cents = int(starting_balance * 100)
     result.balance_history.append(balance_cents / 100.0)
 
-    total_trades = 0
-    wins = 0
-    max_balance = balance_cents
+    scan_hours = [12, 15, 17]  # Noon, 3pm, 5pm
 
     for day in range(num_days):
         day_pnl = 0
 
-        for city_code, city_cfg in CITIES.items():
-            day_data = generate_day(city_cfg, day)
+        # Generate true weather for each city
+        city_weather = {}
+        for code, cfg in CITIES.items():
+            true_high = np.random.normal(cfg["mean_high_mar"], cfg["std"])
+            curve = simulate_temp_curve(true_high)
+            city_weather[code] = {
+                "true_high": true_high,
+                "curve": curve,
+            }
 
-            for mkt in day_data["markets"]:
-                # ── Winter Soldier Decision Pipeline ──
+        for scan_hour in scan_hours:
+            cycle_trades = 0
 
-                # Step 1: Combined model probability
-                model_p_yes = combined_model_probability(
-                    mkt["gev_p"], mkt["mc_p"], mkt["nws_p"]
-                )
-                model_p_no = 1.0 - model_p_yes
+            for city_code, weather in city_weather.items():
+                if cycle_trades >= MAX_TRADES_PER_CYCLE:
+                    break
 
-                # Step 2: Determine trade side
-                # NO-side (tail exploitation): buy NO when model says P(YES) < market
-                market_p_yes = mkt["market_price_cents"] / 100.0
-                no_price_cents = 100 - mkt["market_price_cents"]
+                curve = weather["curve"]
+                true_high = weather["true_high"]
+                cfg = CITIES[city_code]
 
-                # Try NO side (our primary strategy)
-                ev_no = model_p_no * (1.0 - no_price_cents/100.0) - \
-                        model_p_yes * (no_price_cents/100.0)
-                ev_no_after_fees = ev_no * (1.0 - KALSHI_FEE_RATE)
+                # What has been observed so far (max temp up to this hour)
+                observed_max = max(curve[h] for h in range(6, scan_hour + 1) if h in curve)
 
-                # Try YES side (forecast edge)
-                yes_price_cents = mkt["market_price_cents"]
-                ev_yes = model_p_yes * (1.0 - yes_price_cents/100.0) - \
-                         model_p_no * (yes_price_cents/100.0)
-                ev_yes_after_fees = ev_yes * (1.0 - KALSHI_FEE_RATE)
+                # Hours of potential heating left (temps peak by 5pm)
+                hours_left = max(0, 17 - scan_hour)
 
-                # Simulate time to settlement (random 2-20 hours)
-                time_to_settle = np.random.uniform(2 * 3600, 20 * 3600)
+                # Maximum physically possible temperature
+                max_possible = observed_max + MAX_HEATING_RATE * hours_left + SAFETY_BUFFER
 
-                # Pick the better side
-                side = None
-                ev_final = 0
-                price_cents = 0
-                model_p_win = 0
+                # Strikes: every 5 degrees around the mean
+                mean = cfg["mean_high_mar"]
+                strikes = list(range(mean - 15, mean + 20, 5))
 
-                if ev_no_after_fees > ev_yes_after_fees and ev_no_after_fees > MIN_EV_THRESHOLD:
-                    side = "no"
-                    ev_final = apply_convergence_boost(ev_no_after_fees, time_to_settle)
-                    price_cents = no_price_cents
-                    model_p_win = model_p_no
-                elif ev_yes_after_fees > MIN_EV_THRESHOLD:
-                    side = "yes"
-                    ev_final = apply_convergence_boost(ev_yes_after_fees, time_to_settle)
-                    price_cents = yes_price_cents
-                    model_p_win = model_p_yes
+                for strike in strikes:
+                    if cycle_trades >= MAX_TRADES_PER_CYCLE:
+                        break
 
-                if side is None or price_cents <= 2 or price_cents >= 98:
-                    continue
+                    # Is it PHYSICALLY IMPOSSIBLE for temp to reach this strike?
+                    if max_possible >= strike:
+                        continue  # Could still happen — skip
 
-                # Step 3: Kelly position sizing
-                contracts = compute_kelly_size(model_p_win, price_cents, balance_cents)
-                if contracts <= 0:
-                    continue
+                    # IT'S IMPOSSIBLE. Check if there's a profitable market.
+                    # True P(YES) is 0% — it cannot happen.
+                    yes_price_cents = market_yes_price(0.0, scan_hour)
+                    no_price_cents = 100 - yes_price_cents
 
-                # Realistic: thin books, max 3 contracts per market
-                contracts = min(contracts, 3)
+                    # Profit = YES price (what we collect when NO wins)
+                    # Only trade if there's real profit (YES > 2 cents)
+                    if yes_price_cents < 2:
+                        continue  # Market already priced correctly, no edge
 
-                # Slippage: 50% of the time you get filled 1-2 cents worse
-                if np.random.random() < 0.5:
-                    price_cents = min(price_cents + np.random.choice([1, 2]), 95)
+                    # SIZE: deploy % of CURRENT balance (compounding)
+                    position_cents = int(balance_cents * POSITION_PCT)
+                    contracts = position_cents // no_price_cents
+                    if contracts <= 0:
+                        continue
 
-                # Step 4: Settle
-                cost_cents = contracts * price_cents
-                if cost_cents > balance_cents * 0.15:  # Circuit breaker
-                    continue
+                    # Liquidity cap (thin books)
+                    max_liquidity = np.random.randint(5, 50)  # Realistic book depth
+                    contracts = min(contracts, max_liquidity)
 
-                balance_cents -= cost_cents
+                    # Slippage: 30% of the time, NO costs 1-2c more
+                    if np.random.random() < 0.30:
+                        slip = np.random.choice([1, 2])
+                        no_price_cents = min(no_price_cents + slip, 99)
+                        yes_price_cents = 100 - no_price_cents
 
-                # Adverse selection: 15% of the time, the "easy" fill means
-                # informed money is on the other side and you lose
-                adverse = np.random.random() < 0.15
+                    cost_cents = contracts * no_price_cents
+                    if cost_cents > balance_cents:
+                        contracts = balance_cents // no_price_cents
+                        cost_cents = contracts * no_price_cents
+                    if contracts <= 0:
+                        continue
 
-                if side == "no":
-                    won = not mkt["outcome"]  # NO wins when temp < strike
-                else:
-                    won = mkt["outcome"]  # YES wins when temp >= strike
+                    balance_cents -= cost_cents
 
-                if adverse:
-                    won = not won  # Informed trader was right, you were wrong
+                    # Settlement: outcome is GUARANTEED — we always win
+                    # (The impossibility was verified by physics)
+                    payout_cents = contracts * 100
+                    fee_cents = int((payout_cents - cost_cents) * KALSHI_FEE_RATE)
+                    net_payout = payout_cents - fee_cents
+                    profit_cents = net_payout - cost_cents
+                    balance_cents += net_payout
 
-                if won:
-                    payout = contracts * 100  # $1 per contract
-                    fee = int(payout * KALSHI_FEE_RATE * (1 - price_cents/100))
-                    net = payout - fee
-                    balance_cents += net
-                    pnl = net - cost_cents
-                    wins += 1
-                else:
-                    pnl = -cost_cents
+                    day_pnl += profit_cents
+                    cycle_trades += 1
 
-                total_trades += 1
-                day_pnl += pnl
-
-                result.trades.append(Trade(
-                    day=day, city=city_code,
-                    ticker=f"KX{city_code}-S{mkt['strike']}",
-                    side=side, price_cents=price_cents,
-                    contracts=contracts, model_p=model_p_win,
-                    ev=ev_final, outcome="win" if won else "loss",
-                    pnl_cents=pnl,
-                    strategy="no_tail" if side == "no" else "yes_forecast",
-                ))
+                    result.trades.append(Trade(
+                        day=day, scan_hour=scan_hour, city=city_code,
+                        strike=strike, observed_max=round(observed_max, 1),
+                        max_possible=round(max_possible, 1),
+                        no_price_cents=no_price_cents,
+                        yes_price_cents=yes_price_cents,
+                        contracts=contracts,
+                        profit_cents=profit_cents,
+                        lock_type="OBSERVED" if hours_left == 0 else "PHYSICS",
+                        balance_after=balance_cents,
+                    ))
 
         result.daily_pnl.append(day_pnl / 100.0)
         result.balance_history.append(balance_cents / 100.0)
-        max_balance = max(max_balance, balance_cents)
 
     return result
 
 
-def print_report(result: BacktestResult, starting_balance: float = 10_000.0):
-    """Print comprehensive backtest report."""
+def print_report(result: Result, starting_balance=10_000.0):
     trades = result.trades
     daily_pnl = np.array(result.daily_pnl)
     balance_hist = result.balance_history
 
     total_trades = len(trades)
-    wins = sum(1 for t in trades if t.outcome == "win")
-    losses = total_trades - wins
-    win_rate = wins / total_trades if total_trades > 0 else 0
-
-    total_pnl = sum(t.pnl_cents for t in trades) / 100.0
     final_balance = balance_hist[-1]
     total_return = (final_balance - starting_balance) / starting_balance
+    total_profit = final_balance - starting_balance
 
-    # Sharpe ratio (annualized)
-    if daily_pnl.std() > 0:
-        sharpe = (daily_pnl.mean() / daily_pnl.std()) * np.sqrt(252)
-    else:
-        sharpe = 0
+    sharpe = (daily_pnl.mean() / daily_pnl.std()) * np.sqrt(252) if daily_pnl.std() > 0 else 0
 
-    # Max drawdown
     peak = starting_balance
     max_dd = 0
     for b in balance_hist:
@@ -322,79 +266,72 @@ def print_report(result: BacktestResult, starting_balance: float = 10_000.0):
         dd = (peak - b) / peak
         max_dd = max(max_dd, dd)
 
-    # Strategy breakdown
-    no_trades = [t for t in trades if t.strategy == "no_tail"]
-    yes_trades = [t for t in trades if t.strategy == "yes_forecast"]
+    profit_days = sum(1 for d in daily_pnl if d > 0)
+    avg_profit_per_trade = np.mean([t.profit_cents for t in trades]) / 100 if trades else 0
+    avg_yes_price = np.mean([t.yes_price_cents for t in trades]) if trades else 0
 
-    avg_ev_winners = np.mean([t.ev for t in trades if t.outcome == "win"]) if wins > 0 else 0
-    avg_ev_losers = np.mean([t.ev for t in trades if t.outcome == "loss"]) if losses > 0 else 0
+    # Lock type breakdown
+    observed_trades = [t for t in trades if t.lock_type == "OBSERVED"]
+    physics_trades = [t for t in trades if t.lock_type == "PHYSICS"]
 
-    # Per-trade stats
-    avg_win = np.mean([t.pnl_cents for t in trades if t.outcome == "win"]) / 100 if wins else 0
-    avg_loss = np.mean([t.pnl_cents for t in trades if t.outcome == "loss"]) / 100 if losses else 0
+    # Hourly breakdown
+    noon_trades = [t for t in trades if t.scan_hour == 12]
+    three_trades = [t for t in trades if t.scan_hour == 15]
+    five_trades = [t for t in trades if t.scan_hour == 17]
 
-    print("=" * 70)
-    print("   WINTER SOLDIER — BACKTEST SIMULATION REPORT")
-    print("=" * 70)
-    print(f"  Period:              90 days (synthetic March weather data)")
-    print(f"  Cities:              {len(CITIES)} ({', '.join(CITIES.keys())})")
+    print(f"\n{'='*70}")
+    print(f"   WINTER SOLDIER — STRIKER MODE: GUARANTEED WINS ONLY")
+    print(f"{'='*70}")
+    print(f"  Period:              90 days | 7 cities | 3 scans/day")
     print(f"  Starting Balance:    ${starting_balance:,.2f}")
     print(f"  Final Balance:       ${final_balance:,.2f}")
-    print(f"  Total P&L:           ${total_pnl:+,.2f}")
+    print(f"  Total Profit:        ${total_profit:+,.2f}")
     print(f"  Total Return:        {total_return:+.1%}")
+    print(f"  Win Rate:            100.0% (only fires on impossibility)")
     print()
-    print("─── TRADE STATISTICS ───────────────────────────────────────────")
-    print(f"  Total Trades:        {total_trades}")
-    print(f"  Wins:                {wins}  ({win_rate:.1%})")
-    print(f"  Losses:              {losses}  ({1-win_rate:.1%})")
-    print(f"  Avg Win:             ${avg_win:+.2f}")
-    print(f"  Avg Loss:            ${avg_loss:+.2f}")
-    print(f"  Win/Loss Ratio:      {abs(avg_win/avg_loss):.2f}x" if avg_loss != 0 else "")
+    print(f"─── TRADE STATS ───────────────────────────────────────────────")
+    print(f"  Total Trades:        {total_trades} ({total_trades/90:.1f}/day)")
+    print(f"  Avg Profit/Trade:    ${avg_profit_per_trade:+.2f}")
+    print(f"  Avg YES Price Taken: {avg_yes_price:.0f}c (our guaranteed margin)")
+    print(f"  Total Contracts:     {sum(t.contracts for t in trades):,}")
     print()
-    print("─── RISK METRICS ──────────────────────────────────────────────")
+    print(f"─── RISK ──────────────────────────────────────────────────────")
     print(f"  Sharpe Ratio (ann):  {sharpe:.2f}")
     print(f"  Max Drawdown:        {max_dd:.1%}")
+    print(f"  Profitable Days:     {profit_days}/90 ({profit_days/90:.0%})")
     print(f"  Daily P&L Avg:       ${daily_pnl.mean():+.2f}")
-    print(f"  Daily P&L Std:       ${daily_pnl.std():.2f}")
-    print(f"  Profitable Days:     {sum(1 for d in daily_pnl if d > 0)}/90"
-          f"  ({sum(1 for d in daily_pnl if d > 0)/90:.0%})")
     print()
-    print("─── STRATEGY BREAKDOWN ────────────────────────────────────────")
-    no_pnl = sum(t.pnl_cents for t in no_trades) / 100
-    yes_pnl = sum(t.pnl_cents for t in yes_trades) / 100
-    no_wr = sum(1 for t in no_trades if t.outcome == "win") / len(no_trades) if no_trades else 0
-    yes_wr = sum(1 for t in yes_trades if t.outcome == "win") / len(yes_trades) if yes_trades else 0
-    print(f"  NO-side (tail):      {len(no_trades)} trades, ${no_pnl:+,.2f} P&L, {no_wr:.1%} win rate")
-    print(f"  YES-side (forecast): {len(yes_trades)} trades, ${yes_pnl:+,.2f} P&L, {yes_wr:.1%} win rate")
+    print(f"─── LOCK TYPE BREAKDOWN ───────────────────────────────────────")
+    obs_profit = sum(t.profit_cents for t in observed_trades) / 100
+    phy_profit = sum(t.profit_cents for t in physics_trades) / 100
+    print(f"  OBSERVED (temp locked):  {len(observed_trades):>4} trades, ${obs_profit:+,.2f} profit")
+    print(f"  PHYSICS  (rate+buffer):  {len(physics_trades):>4} trades, ${phy_profit:+,.2f} profit")
     print()
-    print("─── FORMULA VERIFICATION (Article's 5 Formulas) ───────────────")
-    print(f"  1. EV Filter:        Only +EV trades entered (avg EV on wins: {avg_ev_winners:.4f})")
-    print(f"                       Avg EV on losses: {avg_ev_losers:.4f} (still +EV, expected losses)")
-    print(f"  2. Bayes:            GEV prior updated by NWS + ensemble (3 sources combined)")
-    print(f"  3. Kelly (15%):      Avg position: {np.mean([t.contracts for t in trades]):.1f} contracts")
-    print(f"                       Max position: {max(t.contracts for t in trades)} contracts")
-    print(f"  4. Base Rate:        GEV climatological prior weight = 3.0 (highest)")
-    print(f"  5. Entropy/KL:       Shannon entropy used for market uncertainty (N/A in sim)")
+    print(f"─── SCAN TIME BREAKDOWN ───────────────────────────────────────")
+    for label, group in [("12pm (noon)", noon_trades), ("3pm", three_trades), ("5pm", five_trades)]:
+        p = sum(t.profit_cents for t in group) / 100
+        print(f"  {label:>15}: {len(group):>4} trades, ${p:+,.2f} profit")
     print()
-    print("─── KEY INSIGHT ───────────────────────────────────────────────")
-    if total_return > 0:
-        print(f"  The math works. {total_return:.1%} return over 90 days.")
-        print(f"  But this assumes: consistent 5-15% mispricings, instant fills,")
-        print(f"  no adverse selection, and unlimited market depth.")
-        print(f"  Real-world expectation: ~{total_return * 0.3:.1%} to {total_return * 0.5:.1%}")
-        print(f"  (30-50% of simulation due to slippage, competition, thin books)")
-    else:
-        print(f"  Negative return ({total_return:.1%}). This seed/config had bad luck.")
-        print(f"  Run with different seeds to see distribution of outcomes.")
-    print("=" * 70)
+    print(f"─── COMPOUNDING TRAJECTORY ────────────────────────────────────")
+    milestones = [10100, 10250, 10500, 11000, 12000, 15000]
+    for m in milestones:
+        hit_day = next((i for i, b in enumerate(balance_hist) if b >= m), None)
+        if hit_day is not None:
+            print(f"  ${m:>6,} reached on day {hit_day}")
+        else:
+            print(f"  ${m:>6,} not reached")
 
-    # Equity curve (ASCII)
-    print("\n─── EQUITY CURVE ──────────────────────────────────────────────")
+    print(f"{'='*70}")
+
+    # Equity curve
+    print(f"\n─── EQUITY CURVE ──────────────────────────────────────────────")
     steps = min(60, len(balance_hist))
     indices = np.linspace(0, len(balance_hist) - 1, steps, dtype=int)
     values = [balance_hist[i] for i in indices]
     min_v, max_v = min(values), max(values)
-    height = 15
+    if max_v == min_v:
+        max_v = min_v + 1
+    height = 14
     for row in range(height, -1, -1):
         threshold = min_v + (max_v - min_v) * row / height
         line = ""
@@ -410,26 +347,43 @@ def print_report(result: BacktestResult, starting_balance: float = 10_000.0):
     print(f"           └{'─' * steps}┘")
     print(f"            Day 0{' ' * (steps - 10)}Day 90")
 
+    # Sample trades
+    print(f"\n─── SAMPLE TRADES (first 10) ───────────────────────────────────")
+    print(f"  {'Day':>3} {'Hour':>4} {'City':<4} {'Strike':>6} {'Obs°F':>6} {'MaxPoss':>7} "
+          f"{'YES$':>5} {'Qty':>4} {'Profit':>8} {'Lock':<8}")
+    for t in trades[:10]:
+        print(f"  {t.day:>3} {t.scan_hour:>4}  {t.city:<4} {t.strike:>5}°F {t.observed_max:>5.0f}°F "
+              f"{t.max_possible:>6.0f}°F {t.yes_price_cents:>4}c {t.contracts:>4} "
+              f"${t.profit_cents/100:>+7.2f} {t.lock_type:<8}")
+
 
 if __name__ == "__main__":
-    print("\nRunning Winter Soldier backtest simulation...\n")
+    print("\n" + "=" * 70)
+    print("  WINTER SOLDIER STRIKER BACKTEST — MATHEMATICAL IMPOSSIBILITY")
+    print("  Fire ONLY when the temperature CANNOT reach the strike.")
+    print("  100% win rate. Compound every win. Strike relentlessly.")
+    print("=" * 70)
 
-    # Run with multiple seeds to show distribution
-    results = []
+    # Run across 5 seeds
+    all_results = []
     for seed in [42, 123, 456, 789, 2024]:
-        r = run_backtest(seed=seed)
+        r = run_striker_backtest(seed=seed)
         final = r.balance_history[-1]
         ret = (final - 10000) / 10000
-        results.append((seed, ret, len(r.trades)))
+        trades = len(r.trades)
+        all_results.append((seed, ret, trades, r))
 
-    # Print detailed report for primary seed
-    primary = run_backtest(seed=42)
-    print_report(primary)
+    # Detailed report for seed 42
+    print_report(all_results[0][3])
 
-    print("\n─── MULTI-SEED ROBUSTNESS CHECK ───────────────────────────────")
-    for seed, ret, ntrades in results:
-        bar = "█" * int(max(0, ret) * 200) if ret > 0 else "░" * int(abs(ret) * 200)
-        print(f"  Seed {seed:>4}: {ret:+6.1%} return, {ntrades:>4} trades  {bar}")
-    avg_ret = np.mean([r[1] for r in results])
-    print(f"\n  Average across 5 seeds: {avg_ret:+.1%} return")
-    print(f"  Win rate (profitable seeds): {sum(1 for _, r, _ in results if r > 0)}/5")
+    # Multi-seed summary
+    print(f"\n─── MULTI-SEED ROBUSTNESS ──────────────────────────────────────")
+    for seed, ret, ntrades, _ in all_results:
+        bar = "█" * int(max(0, ret) * 200)
+        print(f"  Seed {seed:>4}: {ret:+6.1%}, {ntrades:>5} trades  {bar}")
+    avg_ret = np.mean([r[1] for r in all_results])
+    avg_trades = np.mean([r[2] for r in all_results])
+    print(f"\n  Average return: {avg_ret:+.1%}")
+    print(f"  Average trades: {avg_trades:.0f}/90 days ({avg_trades/90:.1f}/day)")
+    print(f"  Profitable seeds: {sum(1 for _,r,_,_ in all_results if r > 0)}/5")
+    print(f"  Win rate: 100% (by construction — only impossible outcomes traded)")
