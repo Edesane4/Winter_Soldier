@@ -3171,11 +3171,20 @@ class TradeExecutor:
         # --- Fetch full NO orderbook ---
         try:
             ob = self.kalshi.get_market_orderbook(ticker, depth=20)
-            no_levels = ob.get("no", [])
+            raw_levels = ob.get("no", [])
+            # Validate format: must be list of [price, qty] pairs
+            no_levels = []
+            if isinstance(raw_levels, list):
+                for level in raw_levels:
+                    if isinstance(level, (list, tuple)) and len(level) >= 2:
+                        try:
+                            no_levels.append((int(level[0]), int(level[1])))
+                        except (ValueError, TypeError):
+                            continue
         except Exception as e:
             log.error(f"  Failed to fetch orderbook: {e}")
             # Fall back to single-level execution at the evaluated price
-            no_levels = [[analysis["no_price_cents"], analysis.get("orderbook_depth_no", 1)]]
+            no_levels = [(analysis["no_price_cents"], analysis.get("orderbook_depth_no", 1))]
 
         if not no_levels:
             log.warning("  ABORT: No NO contracts available in orderbook")
