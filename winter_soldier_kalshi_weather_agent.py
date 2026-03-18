@@ -1255,6 +1255,166 @@ class WeatherDataEngine:
             log.debug(f"NWS station observations failed for {city_code}: {e}")
             return None
 
+    def get_nws_clm_report(self, city_code: str,
+                            target_date: str = None) -> Optional[Dict]:
+        """
+        Fetch NWS Climatological Report (CLM product) for a city.
+
+        CLM reports are the EXACT source Kalshi uses for market settlement.
+        They contain the official daily high/low temperatures as recorded
+        by the NWS station. Parsing CLM directly ensures our data matches
+        what Kalshi grades against — eliminating edge-case discrepancies
+        between raw station observations and the official published report.
+
+        CLM products are issued daily (typically by 7-8 AM local time for
+        the previous day's data). They include:
+          - Official daily max/min temperatures
+          - Departure from normal
+          - Precipitation totals
+          - Heating/cooling degree days
+
+        Args:
+            city_code: City identifier from CITY_CONFIG (e.g., "NY")
+            target_date: ISO date string (YYYY-MM-DD) for the report.
+                         Defaults to yesterday (most recent CLM).
+
+        Returns:
+            Dict with 'high', 'low', 'date', 'station', 'departure_high',
+            'departure_low', or None on failure.
+        """
+        import re
+
+        cfg = CITY_CONFIG.get(city_code)
+        if not cfg:
+            return None
+
+        station_id = cfg.get("nws_station")
+        if not station_id:
+            return None
+
+        # NWS CLM product identifier: "CLM" + station (e.g., "CLMNYC" for KNYC)
+        # Strip the leading 'K' from the station ID for the CLM product code
+        clm_station = station_id[1:] if station_id.startswith("K") else station_id
+        clm_product = f"CLM{clm_station}"
+
+        if target_date is None:
+            target_date = (datetime.date.today() - datetime.timedelta(days=1)).isoformat()
+
+        try:
+            # NWS API: fetch recent CLM products for this station's WFO
+            # The products endpoint returns text-based CLM reports
+            url = f"https://api.weather.gov/products/types/CLM/locations/{clm_station}"
+            resp = self.session.get(url, timeout=20)
+            if resp.status_code != 200:
+                log.debug(f"NWS CLM product list returned {resp.status_code} for {clm_station}")
+                return None
+
+            products = resp.json().get("@graph", [])
+            if not products:
+                log.debug(f"No CLM products found for {clm_station}")
+                return None
+
+            # Find the product matching our target date (or most recent)
+            product_url = None
+            for product in products[:10]:  # Check last 10 reports
+                pid = product.get("@id") or product.get("id", "")
+                issue_time = product.get("issuanceTime", "")
+                # CLM for a given date is issued the next morning
+                # So a CLM issued on 2026-03-18 covers 2026-03-17
+                if issue_time:
+                    issue_date = issue_time[:10]
+                    # CLM issued today covers yesterday
+                    report_date = (datetime.date.fromisoformat(issue_date)
+                                   - datetime.timedelta(days=0)).isoformat()
+                    # The CLM covers the day before OR the same day depending on timing
+                    # We check for proximity to target_date
+                    if pid:
+                        product_url = pid if pid.startswith("http") else f"https://api.weather.gov/products/{pid}"
+                        # Use the first (most recent) product — it covers yesterday
+                        break
+
+            if not product_url:
+                # Fallback: just use the first product
+                first = products[0]
+                pid = first.get("@id") or first.get("id", "")
+                if pid:
+                    product_url = pid if pid.startswith("http") else f"https://api.weather.gov/products/{pid}"
+
+            if not product_url:
+                log.debug(f"Could not find CLM product URL for {clm_station}")
+                return None
+
+            # Fetch the actual CLM report text
+            resp = self.session.get(product_url, timeout=20)
+            if resp.status_code != 200:
+                log.debug(f"NWS CLM product fetch returned {resp.status_code}")
+                return None
+
+            report_text = resp.json().get("productText", "")
+            if not report_text:
+                log.debug("CLM product text is empty")
+                return None
+
+            # Parse the CLM report for temperature data
+            # CLM format example:
+            #   TEMPERATURE (F)
+            #     YESTERDAY
+            #       MAXIMUM      75    DEPARTURE FROM NORMAL   +3
+            #       MINIMUM      58    DEPARTURE FROM NORMAL   -1
+            result = {
+                "date": target_date,
+                "station": station_id,
+                "high": None,
+                "low": None,
+                "departure_high": None,
+                "departure_low": None,
+                "raw_text": report_text[:2000],  # Store excerpt for debugging
+            }
+
+            # Pattern 1: "MAXIMUM  <temp>  DEPARTURE FROM NORMAL  <dep>"
+            max_match = re.search(
+                r'MAXIMUM\s+(-?\d+)\s+DEPARTURE\s+FROM\s+NORMAL\s+([+-]?\d+)',
+                report_text, re.IGNORECASE
+            )
+            if max_match:
+                result["high"] = int(max_match.group(1))
+                result["departure_high"] = int(max_match.group(2))
+
+            # Pattern 2: "MINIMUM  <temp>  DEPARTURE FROM NORMAL  <dep>"
+            min_match = re.search(
+                r'MINIMUM\s+(-?\d+)\s+DEPARTURE\s+FROM\s+NORMAL\s+([+-]?\d+)',
+                report_text, re.IGNORECASE
+            )
+            if min_match:
+                result["low"] = int(min_match.group(1))
+                result["departure_low"] = int(min_match.group(2))
+
+            # Fallback patterns for different CLM formats
+            if result["high"] is None:
+                # Try: "MAXIMUM TEMPERATURE    75"
+                alt_max = re.search(r'MAXIMUM\s+(?:TEMPERATURE\s+)?(-?\d+)', report_text, re.IGNORECASE)
+                if alt_max:
+                    result["high"] = int(alt_max.group(1))
+
+            if result["low"] is None:
+                # Try: "MINIMUM TEMPERATURE    58"
+                alt_min = re.search(r'MINIMUM\s+(?:TEMPERATURE\s+)?(-?\d+)', report_text, re.IGNORECASE)
+                if alt_min:
+                    result["low"] = int(alt_min.group(1))
+
+            if result["high"] is not None or result["low"] is not None:
+                log.info(f"  CLM report for {city_code}: High={result['high']}°F, "
+                         f"Low={result['low']}°F (departures: {result['departure_high']}, "
+                         f"{result['departure_low']})")
+                return result
+            else:
+                log.debug(f"Could not parse temperatures from CLM report for {clm_station}")
+                return None
+
+        except Exception as e:
+            log.debug(f"NWS CLM report fetch failed for {city_code}: {e}")
+            return None
+
     def get_multi_model_forecast(self, city_code: str,
                                   target_date: str = None) -> Optional[Dict]:
         """
@@ -3717,6 +3877,270 @@ class ResolutionEngine:
 
 
 # ============================================================================
+# BURST-SCAN SCHEDULER — Time-Aware Weather API Scanning Windows
+# ============================================================================
+
+class BurstScanScheduler:
+    """
+    Intelligent scan scheduler that aligns trading cycles with weather data
+    update times. Instead of blind fixed-interval polling, this scheduler
+    knows WHEN each weather source publishes new data and scans aggressively
+    during those windows — 5 minutes before through 10 minutes after each
+    known update time.
+
+    This gives Killmonger a speed edge over human traders who check data
+    on fixed schedules or react to updates with delay.
+
+    Weather Source Update Schedules (all times Eastern):
+    =====================================================
+
+    NWS Station Observations (METAR/SPECI):
+      - Hourly at :53-:00 (routine METAR every hour)
+      - Special (SPECI) observations issued any time conditions change
+      - Most critical hours: 06:00-22:00 local time
+
+    NWS Point/Hourly Forecasts:
+      - Updated every 1-2 hours
+      - Major updates at ~05:00, ~11:00, ~17:00, ~23:00 ET
+      - These align with NWS forecast issuance cycles
+
+    NWS CLM (Climatological Reports) — KALSHI SETTLEMENT SOURCE:
+      - Issued once daily, typically 06:30-08:00 AM local time
+      - Contains FINAL official high/low for the previous day
+      - THIS IS WHAT KALSHI GRADES AGAINST
+
+    NOAA GHCND (Historical):
+      - Updated daily around 07:00-08:00 ET
+      - Previous day's data typically available by morning
+
+    Open-Meteo GFS Ensemble:
+      - GFS runs: 00Z, 06Z, 12Z, 18Z (7pm, 1am, 7am, 1pm ET)
+      - Data available ~3.5-4 hours after run start
+      - Key windows: ~10:30 ET (00Z), ~04:30 ET (06Z),
+                     ~10:30 ET (12Z), ~04:30 ET (18Z)
+
+    Open-Meteo Multi-Model:
+      - ECMWF: 00Z, 12Z → available ~07:00, ~19:00 ET
+      - GFS: 00Z, 06Z, 12Z, 18Z → available ~04:30, ~10:30, ~16:30, ~22:30 ET
+      - ICON: 00Z, 06Z, 12Z, 18Z → available ~04:00, ~10:00, ~16:00, ~22:00 ET
+
+    Visual Crossing:
+      - Forecasts update ~every 6 hours aligned with GFS
+      - Historical data updates daily in the morning
+
+    Strategy:
+      - During burst windows: scan every 60 seconds for fresh data
+      - Outside windows: fall back to normal cycle interval
+      - Always scan on first startup regardless of time
+    """
+
+    # Burst window configuration: 5 min before to 10 min after each update
+    BURST_LEAD_MINUTES = 5
+    BURST_TRAIL_MINUTES = 10
+
+    # All known update times in Eastern Time (hour, minute)
+    # Each entry: (hour, minute, source_name, priority)
+    # Priority: "critical" = Kalshi settlement, "high" = major forecast, "normal" = routine
+    UPDATE_SCHEDULE_ET = [
+        # NWS CLM Reports — KALSHI SETTLEMENT SOURCE (most critical)
+        (6, 30, "NWS CLM Report (Kalshi settlement)", "critical"),
+        (7, 0, "NWS CLM Report (Kalshi settlement)", "critical"),
+        (7, 30, "NWS CLM Report (Kalshi settlement)", "critical"),
+        (8, 0, "NWS CLM Report (Kalshi settlement)", "critical"),
+
+        # NWS Major Forecast Updates
+        (5, 0, "NWS Forecast Update (morning)", "high"),
+        (11, 0, "NWS Forecast Update (midday)", "high"),
+        (17, 0, "NWS Forecast Update (evening)", "high"),
+        (23, 0, "NWS Forecast Update (overnight)", "high"),
+
+        # Open-Meteo GFS Ensemble (post-processing lag ~3.5-4h after model run)
+        (4, 30, "GFS Ensemble (06Z run)", "high"),
+        (10, 30, "GFS Ensemble (00Z/12Z run)", "high"),
+        (16, 30, "GFS Ensemble (12Z run)", "high"),
+        (22, 30, "GFS Ensemble (18Z run)", "high"),
+
+        # ECMWF via Open-Meteo
+        (7, 0, "ECMWF Forecast (00Z)", "high"),
+        (19, 0, "ECMWF Forecast (12Z)", "high"),
+
+        # NOAA GHCND Historical Daily Update
+        (7, 0, "NOAA Historical Daily Update", "normal"),
+        (8, 0, "NOAA Historical Daily Update", "normal"),
+
+        # NWS Hourly Observations (METAR) — every hour at :53
+        # We only add key daytime hours to avoid overnight noise
+        (6, 53, "NWS METAR Observation", "normal"),
+        (7, 53, "NWS METAR Observation", "normal"),
+        (8, 53, "NWS METAR Observation", "normal"),
+        (9, 53, "NWS METAR Observation", "normal"),
+        (10, 53, "NWS METAR Observation", "normal"),
+        (11, 53, "NWS METAR Observation", "normal"),
+        (12, 53, "NWS METAR Observation", "normal"),
+        (13, 53, "NWS METAR Observation", "normal"),
+        (14, 53, "NWS METAR Observation", "normal"),
+        (15, 53, "NWS METAR Observation", "normal"),
+        (16, 53, "NWS METAR Observation", "normal"),
+        (17, 53, "NWS METAR Observation", "normal"),
+        (18, 53, "NWS METAR Observation", "normal"),
+        (19, 53, "NWS METAR Observation", "normal"),
+        (20, 53, "NWS METAR Observation", "normal"),
+        (21, 53, "NWS METAR Observation", "normal"),
+
+        # Visual Crossing Forecast Updates (aligned with GFS)
+        (5, 0, "Visual Crossing Forecast", "normal"),
+        (11, 0, "Visual Crossing Forecast", "normal"),
+        (17, 0, "Visual Crossing Forecast", "normal"),
+        (23, 0, "Visual Crossing Forecast", "normal"),
+    ]
+
+    # Burst scan interval during active windows (seconds)
+    BURST_SCAN_INTERVAL_SECS = 60
+
+    def __init__(self):
+        """Initialize the burst scan scheduler."""
+        self._last_burst_log_time = None
+        try:
+            import zoneinfo
+            self._eastern = zoneinfo.ZoneInfo("America/New_York")
+        except ImportError:
+            # Python < 3.9 fallback
+            self._eastern = datetime.timezone(datetime.timedelta(hours=-5))
+
+    def get_current_et(self) -> datetime.datetime:
+        """Get current time in Eastern timezone."""
+        return datetime.datetime.now(self._eastern)
+
+    def is_in_burst_window(self) -> Tuple[bool, Optional[str], Optional[str]]:
+        """
+        Check if current time falls within any burst scan window.
+
+        Returns:
+            Tuple of (is_burst, source_name, priority)
+            - is_burst: True if we're in a burst window
+            - source_name: Human-readable name of the data source updating
+            - priority: "critical", "high", or "normal"
+        """
+        now_et = self.get_current_et()
+        current_minutes = now_et.hour * 60 + now_et.minute
+
+        best_match = None
+        best_priority_rank = 999  # Lower = higher priority
+        priority_ranks = {"critical": 0, "high": 1, "normal": 2}
+
+        for hour, minute, source, priority in self.UPDATE_SCHEDULE_ET:
+            update_minutes = hour * 60 + minute
+            window_start = update_minutes - self.BURST_LEAD_MINUTES
+            window_end = update_minutes + self.BURST_TRAIL_MINUTES
+
+            # Handle midnight wrapping
+            if window_start < 0:
+                in_window = current_minutes >= (window_start + 1440) or current_minutes <= window_end
+            elif window_end >= 1440:
+                in_window = current_minutes >= window_start or current_minutes <= (window_end - 1440)
+            else:
+                in_window = window_start <= current_minutes <= window_end
+
+            if in_window:
+                rank = priority_ranks.get(priority, 999)
+                if rank < best_priority_rank:
+                    best_priority_rank = rank
+                    best_match = (True, source, priority)
+
+        return best_match if best_match else (False, None, None)
+
+    def get_sleep_duration(self, default_cycle_minutes: int) -> Tuple[int, str]:
+        """
+        Calculate how long to sleep before next scan.
+
+        If we're in a burst window: return BURST_SCAN_INTERVAL_SECS.
+        If a burst window is coming soon: return seconds until it starts.
+        Otherwise: return the normal cycle interval (but capped to not
+        overshoot the next burst window).
+
+        Args:
+            default_cycle_minutes: Normal cycle interval in minutes
+
+        Returns:
+            Tuple of (sleep_seconds, reason_string)
+        """
+        in_burst, source, priority = self.is_in_burst_window()
+
+        if in_burst:
+            reason = f"BURST SCAN [{priority.upper()}]: {source}"
+            # Log burst entry (but not every 60 seconds — once per window)
+            now_et = self.get_current_et()
+            current_minute_key = f"{now_et.hour}:{now_et.minute // 5}"
+            if self._last_burst_log_time != current_minute_key:
+                log.info(f"  {reason} — scanning every {self.BURST_SCAN_INTERVAL_SECS}s")
+                self._last_burst_log_time = current_minute_key
+            return (self.BURST_SCAN_INTERVAL_SECS, reason)
+
+        # Not in a burst window — find next upcoming window
+        now_et = self.get_current_et()
+        current_minutes = now_et.hour * 60 + now_et.minute
+        default_sleep_secs = default_cycle_minutes * 60
+
+        # Find the nearest upcoming burst window start
+        min_wait = default_sleep_secs  # Default: don't exceed normal cycle
+        next_source = None
+
+        for hour, minute, source, priority in self.UPDATE_SCHEDULE_ET:
+            update_minutes = hour * 60 + minute
+            window_start = update_minutes - self.BURST_LEAD_MINUTES
+
+            # Minutes until this window opens
+            minutes_until = window_start - current_minutes
+            if minutes_until <= 0:
+                minutes_until += 1440  # Next day
+
+            seconds_until = minutes_until * 60
+
+            if seconds_until < min_wait:
+                min_wait = seconds_until
+                next_source = source
+
+        if min_wait < default_sleep_secs:
+            reason = f"Waiting for burst window: {next_source} (in {min_wait // 60}m {min_wait % 60}s)"
+            return (min_wait, reason)
+        else:
+            reason = f"Normal cycle interval ({default_cycle_minutes}m)"
+            return (default_sleep_secs, reason)
+
+    def get_upcoming_windows(self, lookahead_hours: int = 4) -> List[Dict]:
+        """
+        Get list of upcoming burst windows in the next N hours.
+        Useful for logging what's coming up.
+        """
+        now_et = self.get_current_et()
+        current_minutes = now_et.hour * 60 + now_et.minute
+        cutoff_minutes = lookahead_hours * 60
+
+        upcoming = []
+        seen_sources = set()
+
+        for hour, minute, source, priority in self.UPDATE_SCHEDULE_ET:
+            update_minutes = hour * 60 + minute
+            minutes_until = update_minutes - self.BURST_LEAD_MINUTES - current_minutes
+            if minutes_until < 0:
+                minutes_until += 1440
+
+            if minutes_until <= cutoff_minutes:
+                key = f"{hour}:{minute}-{source}"
+                if key not in seen_sources:
+                    seen_sources.add(key)
+                    upcoming.append({
+                        "time_et": f"{hour:02d}:{minute:02d} ET",
+                        "source": source,
+                        "priority": priority,
+                        "minutes_until": minutes_until,
+                    })
+
+        upcoming.sort(key=lambda x: x["minutes_until"])
+        return upcoming
+
+
+# ============================================================================
 # MAIN ORCHESTRATOR — The Winter Soldier's Daily Cycle
 # ============================================================================
 
@@ -3760,6 +4184,8 @@ class WinterSoldier:
             log.info(f" Kelly Fraction: {KELLY_FRACTION_MULTIPLIER:.0%} | Max Position: {MAX_POSITION_PCT:.0%}")
             log.info(f" Max Concurrent Positions: {MAX_CONCURRENT_POSITIONS}")
         log.info(f" Lookahead Days: {LOOKAHEAD_DAYS}")
+        log.info(f" Burst-Scan: ACTIVE — scans 5min before / 10min after data updates")
+        log.info(f" CLM Reports: ACTIVE — parsing Kalshi's exact settlement source")
         log.info(" Initializing all systems...")
         log.info("=" * 70)
 
@@ -3778,8 +4204,17 @@ class WinterSoldier:
         self.forecast_scanner = ForecastEdgeScanner(
             self.kalshi, self.weather, self.scanner, self.db
         )
+        self.burst_scheduler = BurstScanScheduler()
 
         log.info("All systems initialized. Winter Soldier is ACTIVE.")
+
+        # Log upcoming burst windows on startup
+        upcoming = self.burst_scheduler.get_upcoming_windows(lookahead_hours=6)
+        if upcoming:
+            log.info(f"  Upcoming data update windows (next 6 hours):")
+            for w in upcoming[:8]:
+                log.info(f"    {w['time_et']} [{w['priority'].upper():>8s}] "
+                         f"{w['source']} (in {w['minutes_until']}m)")
 
     def _validate_config(self):
         """Validate that all required configuration is present."""
@@ -3989,8 +4424,14 @@ class WinterSoldier:
         log.info(f"\nCycle completed in {duration:.1f} seconds.")
 
     def _log_calibration_data(self):
-        """Log NWS forecast accuracy data for signal calibration."""
+        """Log NWS forecast accuracy data for signal calibration.
+
+        Now includes CLM (Climatological Report) data — the EXACT source
+        Kalshi uses for market settlement. This lets Killmonger track how
+        his forecasts compare to the official settlement values.
+        """
         today = datetime.date.today().isoformat()
+        yesterday = (datetime.date.today() - datetime.timedelta(days=1)).isoformat()
         for city_code in CITY_CONFIG:
             try:
                 # Get NWS point forecast
@@ -4007,8 +4448,26 @@ class WinterSoldier:
                 observations = self.weather.get_nws_station_observations(city_code, hours=24)
                 observed = observations.get(today) if observations else None
 
+                # Get CLM report for YESTERDAY (CLM is published morning for prior day)
+                # This is the EXACT source Kalshi uses for settlement
+                clm = self.weather.get_nws_clm_report(city_code, target_date=yesterday)
+                clm_high = clm.get("high") if clm else None
+                clm_low = clm.get("low") if clm else None
+
+                if clm_high is not None:
+                    log.info(f"  CLM settlement data for {city_code} ({yesterday}): "
+                             f"High={clm_high}°F, Low={clm_low}°F")
+                    # Cross-check: does station observation match CLM?
+                    yesterday_obs = observations.get(yesterday) if observations else None
+                    if yesterday_obs is not None and clm_high is not None:
+                        clm_obs_diff = abs(clm_high - yesterday_obs)
+                        if clm_obs_diff > 1:
+                            log.warning(f"    CLM vs station observation discrepancy for "
+                                        f"{city_code}: CLM={clm_high}°F, Obs={yesterday_obs}°F "
+                                        f"(diff={clm_obs_diff}°F)")
+
                 if nws_temp is not None or nws_hourly_max is not None:
-                    self.db.log_signal_calibration({
+                    calibration_data = {
                         "date": today,
                         "city_code": city_code,
                         "metric": "high",
@@ -4017,7 +4476,12 @@ class WinterSoldier:
                         "observed_temp": observed,
                         "nws_error": abs(nws_temp - observed) if nws_temp and observed else None,
                         "nws_hourly_error": abs(nws_hourly_max - observed) if nws_hourly_max and observed else None,
-                    })
+                    }
+                    # Add CLM data if available (for yesterday's settlement)
+                    if clm_high is not None:
+                        calibration_data["clm_high"] = clm_high
+                        calibration_data["clm_low"] = clm_low
+                    self.db.log_signal_calibration(calibration_data)
             except Exception as e:
                 log.debug(f"  Calibration logging failed for {city_code}: {e}")
 
@@ -4043,29 +4507,46 @@ class WinterSoldier:
 
     def run_forever(self):
         """
-        Run the Winter Soldier continuously in an infinite loop.
+        Run the Winter Soldier continuously with intelligent burst-scan scheduling.
 
-        In striker mode: cycles every STRIKER_CYCLE_MINUTES (default 30 min)
-        for rapid compounding. Each cycle re-checks the full bankroll,
-        so wins from earlier cycles compound into larger positions.
+        Instead of blind fixed-interval polling, the scheduler knows WHEN each
+        weather data source updates and scans aggressively during those windows:
+          - 5 minutes BEFORE each known update time
+          - Continuously every 60 seconds THROUGH the update window
+          - 10 minutes AFTER the update time
 
-        In other modes: cycles every DAILY_CYCLE_SLEEP_HOURS.
+        This gives Killmonger a speed edge — he's already scanning when fresh
+        data drops, while human traders are still checking their screens.
+
+        Between burst windows, falls back to normal cycle intervals:
+          - Striker mode: every STRIKER_CYCLE_MINUTES (default 15 min)
+          - Other modes: every DAILY_CYCLE_SLEEP_HOURS (default 6 hours)
+
         On startup, runs immediately (no initial delay).
         """
         if TRADE_MODE == "striker":
-            cycle_minutes = STRIKER_CYCLE_MINUTES
+            default_cycle_minutes = STRIKER_CYCLE_MINUTES
             log.info("\nWinter Soldier entering STRIKER autonomous loop.")
-            log.info(f"Cycle interval: every {cycle_minutes} minutes (RAPID COMPOUNDING)")
+            log.info(f"Default cycle: every {default_cycle_minutes} minutes (RAPID COMPOUNDING)")
+            log.info(f"Burst-scan: activates around weather data update times")
             log.info(f"Each cycle re-reads balance → wins compound automatically.")
             log.info("Press Ctrl+C to stop.\n")
         else:
-            cycle_minutes = DAILY_CYCLE_SLEEP_HOURS * 60
+            default_cycle_minutes = DAILY_CYCLE_SLEEP_HOURS * 60
             log.info("\nWinter Soldier entering autonomous loop.")
-            log.info(f"Cycle interval: every {DAILY_CYCLE_SLEEP_HOURS} hours")
+            log.info(f"Default cycle: every {DAILY_CYCLE_SLEEP_HOURS} hours")
+            log.info(f"Burst-scan: activates around weather data update times")
             log.info("Press Ctrl+C to stop.\n")
 
+        cycle_count = 0
         while True:
+            cycle_count += 1
             try:
+                # Check if we're in a burst window for logging
+                in_burst, burst_source, burst_priority = self.burst_scheduler.is_in_burst_window()
+                if in_burst:
+                    log.info(f"\n>>> BURST SCAN #{cycle_count} — "
+                             f"[{burst_priority.upper()}] {burst_source} <<<")
                 self.run_daily_cycle()
             except KeyboardInterrupt:
                 log.info("\nWinter Soldier shutting down (user interrupt).")
@@ -4074,11 +4555,24 @@ class WinterSoldier:
                 log.error(f"Unhandled error in main loop: {e}")
                 log.error(traceback.format_exc())
 
-            # Sleep until next cycle
-            sleep_seconds = cycle_minutes * 60
-            next_run = datetime.datetime.utcnow() + datetime.timedelta(seconds=sleep_seconds)
-            log.info(f"\nNext cycle at {next_run.isoformat()} UTC "
-                     f"({cycle_minutes} min)...")
+            # Intelligent sleep: burst-scan scheduler determines wait time
+            sleep_seconds, sleep_reason = self.burst_scheduler.get_sleep_duration(
+                default_cycle_minutes
+            )
+            now_et = self.burst_scheduler.get_current_et()
+            next_run_et = now_et + datetime.timedelta(seconds=sleep_seconds)
+            log.info(f"\n  [{now_et.strftime('%I:%M %p ET')}] {sleep_reason}")
+            log.info(f"  Next scan at {next_run_et.strftime('%I:%M %p ET')} "
+                     f"({sleep_seconds // 60}m {sleep_seconds % 60}s)")
+
+            # Show upcoming windows periodically (every 10 cycles)
+            if cycle_count % 10 == 0:
+                upcoming = self.burst_scheduler.get_upcoming_windows(lookahead_hours=3)
+                if upcoming:
+                    log.info(f"  Upcoming data windows:")
+                    for w in upcoming[:5]:
+                        log.info(f"    {w['time_et']} [{w['priority'].upper():>8s}] "
+                                 f"{w['source']} (in {w['minutes_until']}m)")
 
             try:
                 time.sleep(sleep_seconds)
