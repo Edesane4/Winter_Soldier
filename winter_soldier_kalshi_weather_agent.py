@@ -1255,20 +1255,27 @@ class WeatherDataEngine:
             log.debug(f"NWS station observations failed for {city_code}: {e}")
             return None
 
-    def get_nws_clm_report(self, city_code: str,
+    def get_nws_cli_report(self, city_code: str,
                             target_date: str = None) -> Optional[Dict]:
         """
-        Fetch NWS Climatological Report (CLM product) for a city.
+        Fetch NWS Daily Climate Report (CLI product) for a city.
 
-        CLM reports are the EXACT source Kalshi uses for market settlement.
-        They contain the official daily high/low temperatures as recorded
-        by the NWS station. Parsing CLM directly ensures our data matches
-        what Kalshi grades against — eliminating edge-case discrepancies
-        between raw station observations and the official published report.
+        Per Kalshi's CFTC filing (Rule 100.19), the EXACT settlement source is:
+          "The maximum temperature recorded on the specified <date> published
+           in the National Weather Service's ('NWS') Daily Climate Report"
+          Located in: "Temperature" > "Today" > "Observed Value" > "Maximum"
 
-        CLM products are issued daily (typically by 7-8 AM local time for
-        the previous day's data). They include:
-          - Official daily max/min temperatures
+        IMPORTANT: CLI (Daily) != CLM (Monthly). Kalshi uses CLI.
+
+        CLI reports are issued daily — timing varies by station:
+          - Some stations: ~1-2 AM local time (e.g., Chicago MDW at ~1:48 AM CDT)
+          - Some stations: ~4-6 PM local time (e.g., Boston at ~5:20 PM EDT)
+          - A preliminary CLI may be issued mid-day, with a final next morning
+          - Kalshi expiration is 10:59 PM ET the day after observation
+
+        The CLI contains:
+          - Official daily max/min temperatures ("Observed Value" column)
+          - Record temps for the date
           - Departure from normal
           - Precipitation totals
           - Heating/cooling degree days
@@ -1276,7 +1283,7 @@ class WeatherDataEngine:
         Args:
             city_code: City identifier from CITY_CONFIG (e.g., "NY")
             target_date: ISO date string (YYYY-MM-DD) for the report.
-                         Defaults to yesterday (most recent CLM).
+                         Defaults to yesterday (most recent CLI).
 
         Returns:
             Dict with 'high', 'low', 'date', 'station', 'departure_high',
@@ -1292,75 +1299,64 @@ class WeatherDataEngine:
         if not station_id:
             return None
 
-        # NWS CLM product identifier: "CLM" + station (e.g., "CLMNYC" for KNYC)
-        # Strip the leading 'K' from the station ID for the CLM product code
-        clm_station = station_id[1:] if station_id.startswith("K") else station_id
-        clm_product = f"CLM{clm_station}"
+        # NWS CLI product uses station ID without the leading 'K'
+        # e.g., KNYC -> NYC, KORD -> ORD, KMIA -> MIA
+        cli_station = station_id[1:] if station_id.startswith("K") else station_id
 
         if target_date is None:
             target_date = (datetime.date.today() - datetime.timedelta(days=1)).isoformat()
 
         try:
-            # NWS API: fetch recent CLM products for this station's WFO
-            # The products endpoint returns text-based CLM reports
-            url = f"https://api.weather.gov/products/types/CLM/locations/{clm_station}"
+            # NWS API: fetch recent CLI (Daily Climate Report) products
+            # CLI is the daily report; CLM is the monthly report
+            url = f"https://api.weather.gov/products/types/CLI/locations/{cli_station}"
             resp = self.session.get(url, timeout=20)
             if resp.status_code != 200:
-                log.debug(f"NWS CLM product list returned {resp.status_code} for {clm_station}")
+                log.debug(f"NWS CLI product list returned {resp.status_code} for {cli_station}")
                 return None
 
             products = resp.json().get("@graph", [])
             if not products:
-                log.debug(f"No CLM products found for {clm_station}")
+                log.debug(f"No CLI products found for {cli_station}")
                 return None
 
             # Find the product matching our target date (or most recent)
+            # CLI for a given date may be issued same day (preliminary) or next morning (final)
             product_url = None
             for product in products[:10]:  # Check last 10 reports
                 pid = product.get("@id") or product.get("id", "")
-                issue_time = product.get("issuanceTime", "")
-                # CLM for a given date is issued the next morning
-                # So a CLM issued on 2026-03-18 covers 2026-03-17
-                if issue_time:
-                    issue_date = issue_time[:10]
-                    # CLM issued today covers yesterday
-                    report_date = (datetime.date.fromisoformat(issue_date)
-                                   - datetime.timedelta(days=0)).isoformat()
-                    # The CLM covers the day before OR the same day depending on timing
-                    # We check for proximity to target_date
-                    if pid:
-                        product_url = pid if pid.startswith("http") else f"https://api.weather.gov/products/{pid}"
-                        # Use the first (most recent) product — it covers yesterday
-                        break
-
-            if not product_url:
-                # Fallback: just use the first product
-                first = products[0]
-                pid = first.get("@id") or first.get("id", "")
                 if pid:
                     product_url = pid if pid.startswith("http") else f"https://api.weather.gov/products/{pid}"
+                    # Use the most recent CLI — it's the latest/final version
+                    break
 
             if not product_url:
-                log.debug(f"Could not find CLM product URL for {clm_station}")
+                log.debug(f"Could not find CLI product URL for {cli_station}")
                 return None
 
-            # Fetch the actual CLM report text
+            # Fetch the actual CLI report text
             resp = self.session.get(product_url, timeout=20)
             if resp.status_code != 200:
-                log.debug(f"NWS CLM product fetch returned {resp.status_code}")
+                log.debug(f"NWS CLI product fetch returned {resp.status_code}")
                 return None
 
             report_text = resp.json().get("productText", "")
             if not report_text:
-                log.debug("CLM product text is empty")
+                log.debug("CLI product text is empty")
                 return None
 
-            # Parse the CLM report for temperature data
-            # CLM format example:
+            # Parse the CLI report for temperature data
+            # CLI format (per Kalshi CFTC filing):
+            #   WEATHER ITEM   OBSERVED VALUE   NORMAL   DEPARTURE   LAST YEAR
             #   TEMPERATURE (F)
-            #     YESTERDAY
-            #       MAXIMUM      75    DEPARTURE FROM NORMAL   +3
-            #       MINIMUM      58    DEPARTURE FROM NORMAL   -1
+            #    YESTERDAY
+            #     MAXIMUM         75             72        +3           70
+            #     MINIMUM         58             55        +3           52
+            #    TODAY
+            #     MAXIMUM         78             73        +5           71
+            #     MINIMUM         60             56        +4           54
+            #
+            # Kalshi specifically uses: "Observed Value" column, "Maximum" row
             result = {
                 "date": target_date,
                 "station": station_id,
@@ -1371,48 +1367,49 @@ class WeatherDataEngine:
                 "raw_text": report_text[:2000],  # Store excerpt for debugging
             }
 
-            # Pattern 1: "MAXIMUM  <temp>  DEPARTURE FROM NORMAL  <dep>"
+            # Pattern 1: "MAXIMUM  <temp>" with optional departure
+            # This matches the CLI tabular format where MAXIMUM is followed by the observed value
             max_match = re.search(
-                r'MAXIMUM\s+(-?\d+)\s+DEPARTURE\s+FROM\s+NORMAL\s+([+-]?\d+)',
+                r'MAXIMUM\s+(-?\d+)\s+(-?\d+)?\s*([+-]?\d+)?',
                 report_text, re.IGNORECASE
             )
             if max_match:
                 result["high"] = int(max_match.group(1))
-                result["departure_high"] = int(max_match.group(2))
+                if max_match.group(3):
+                    result["departure_high"] = int(max_match.group(3))
 
-            # Pattern 2: "MINIMUM  <temp>  DEPARTURE FROM NORMAL  <dep>"
+            # Pattern 2: "MINIMUM  <temp>" with optional departure
             min_match = re.search(
-                r'MINIMUM\s+(-?\d+)\s+DEPARTURE\s+FROM\s+NORMAL\s+([+-]?\d+)',
+                r'MINIMUM\s+(-?\d+)\s+(-?\d+)?\s*([+-]?\d+)?',
                 report_text, re.IGNORECASE
             )
             if min_match:
                 result["low"] = int(min_match.group(1))
-                result["departure_low"] = int(min_match.group(2))
+                if min_match.group(3):
+                    result["departure_low"] = int(min_match.group(3))
 
-            # Fallback patterns for different CLM formats
+            # Fallback: look for "MAXIMUM" followed by any number on the same line
             if result["high"] is None:
-                # Try: "MAXIMUM TEMPERATURE    75"
                 alt_max = re.search(r'MAXIMUM\s+(?:TEMPERATURE\s+)?(-?\d+)', report_text, re.IGNORECASE)
                 if alt_max:
                     result["high"] = int(alt_max.group(1))
 
             if result["low"] is None:
-                # Try: "MINIMUM TEMPERATURE    58"
                 alt_min = re.search(r'MINIMUM\s+(?:TEMPERATURE\s+)?(-?\d+)', report_text, re.IGNORECASE)
                 if alt_min:
                     result["low"] = int(alt_min.group(1))
 
             if result["high"] is not None or result["low"] is not None:
-                log.info(f"  CLM report for {city_code}: High={result['high']}°F, "
+                log.info(f"  CLI report for {city_code}: High={result['high']}°F, "
                          f"Low={result['low']}°F (departures: {result['departure_high']}, "
                          f"{result['departure_low']})")
                 return result
             else:
-                log.debug(f"Could not parse temperatures from CLM report for {clm_station}")
+                log.debug(f"Could not parse temperatures from CLI report for {cli_station}")
                 return None
 
         except Exception as e:
-            log.debug(f"NWS CLM report fetch failed for {city_code}: {e}")
+            log.debug(f"NWS CLI report fetch failed for {city_code}: {e}")
             return None
 
     def get_multi_model_forecast(self, city_code: str,
@@ -3904,10 +3901,12 @@ class BurstScanScheduler:
       - Major updates at ~05:00, ~11:00, ~17:00, ~23:00 ET
       - These align with NWS forecast issuance cycles
 
-    NWS CLM (Climatological Reports) — KALSHI SETTLEMENT SOURCE:
-      - Issued once daily, typically 06:30-08:00 AM local time
+    NWS CLI (Daily Climate Reports) — KALSHI SETTLEMENT SOURCE:
+      - Per CFTC filing: "Observed Value" > "Maximum" in NWS Daily Climate Report
+      - Issuance varies by station: some ~1-2 AM local, others ~4-6 PM local
+        (e.g., Chicago MDW ~1:48 AM CDT, Boston ~5:20 PM EDT)
       - Contains FINAL official high/low for the previous day
-      - THIS IS WHAT KALSHI GRADES AGAINST
+      - THIS IS WHAT KALSHI GRADES AGAINST (Kalshi expiration: 10:59 PM ET)
 
     NOAA GHCND (Historical):
       - Updated daily around 07:00-08:00 ET
@@ -3942,11 +3941,18 @@ class BurstScanScheduler:
     # Each entry: (hour, minute, source_name, priority)
     # Priority: "critical" = Kalshi settlement, "high" = major forecast, "normal" = routine
     UPDATE_SCHEDULE_ET = [
-        # NWS CLM Reports — KALSHI SETTLEMENT SOURCE (most critical)
-        (6, 30, "NWS CLM Report (Kalshi settlement)", "critical"),
-        (7, 0, "NWS CLM Report (Kalshi settlement)", "critical"),
-        (7, 30, "NWS CLM Report (Kalshi settlement)", "critical"),
-        (8, 0, "NWS CLM Report (Kalshi settlement)", "critical"),
+        # NWS CLI (Daily Climate Reports) — KALSHI SETTLEMENT SOURCE (most critical)
+        # CLI issuance varies by station: some ~1-2 AM local, others ~4-6 PM local
+        # Kalshi expiration: 10:59 PM ET day after observation. Settlement by next morning.
+        # We cover the common issuance windows:
+        (1, 30, "NWS CLI Report (Kalshi settlement)", "critical"),
+        (2, 0, "NWS CLI Report (Kalshi settlement)", "critical"),
+        (5, 0, "NWS CLI Report (Kalshi settlement)", "critical"),
+        (5, 30, "NWS CLI Report (Kalshi settlement)", "critical"),
+        (6, 0, "NWS CLI Report (Kalshi settlement)", "critical"),
+        (6, 30, "NWS CLI Report (Kalshi settlement)", "critical"),
+        (7, 0, "NWS CLI Report (Kalshi settlement)", "critical"),
+        (7, 30, "NWS CLI Report (Kalshi settlement)", "critical"),
 
         # NWS Major Forecast Updates
         (5, 0, "NWS Forecast Update (morning)", "high"),
@@ -4185,7 +4191,7 @@ class WinterSoldier:
             log.info(f" Max Concurrent Positions: {MAX_CONCURRENT_POSITIONS}")
         log.info(f" Lookahead Days: {LOOKAHEAD_DAYS}")
         log.info(f" Burst-Scan: ACTIVE — scans 5min before / 10min after data updates")
-        log.info(f" CLM Reports: ACTIVE — parsing Kalshi's exact settlement source")
+        log.info(f" CLI Reports: ACTIVE — parsing Kalshi's exact settlement source (NWS Daily Climate Report)")
         log.info(" Initializing all systems...")
         log.info("=" * 70)
 
@@ -4426,9 +4432,10 @@ class WinterSoldier:
     def _log_calibration_data(self):
         """Log NWS forecast accuracy data for signal calibration.
 
-        Now includes CLM (Climatological Report) data — the EXACT source
-        Kalshi uses for market settlement. This lets Killmonger track how
-        his forecasts compare to the official settlement values.
+        Now includes CLI (Daily Climate Report) data — the EXACT source
+        Kalshi uses for market settlement (per CFTC filing Rule 100.19).
+        This lets Killmonger track how his forecasts compare to the
+        official settlement values.
         """
         today = datetime.date.today().isoformat()
         yesterday = (datetime.date.today() - datetime.timedelta(days=1)).isoformat()
@@ -4448,23 +4455,23 @@ class WinterSoldier:
                 observations = self.weather.get_nws_station_observations(city_code, hours=24)
                 observed = observations.get(today) if observations else None
 
-                # Get CLM report for YESTERDAY (CLM is published morning for prior day)
-                # This is the EXACT source Kalshi uses for settlement
-                clm = self.weather.get_nws_clm_report(city_code, target_date=yesterday)
-                clm_high = clm.get("high") if clm else None
-                clm_low = clm.get("low") if clm else None
+                # Get CLI report for YESTERDAY (CLI is the NWS Daily Climate Report)
+                # This is the EXACT source Kalshi uses for settlement per CFTC filing
+                cli = self.weather.get_nws_cli_report(city_code, target_date=yesterday)
+                cli_high = cli.get("high") if cli else None
+                cli_low = cli.get("low") if cli else None
 
-                if clm_high is not None:
-                    log.info(f"  CLM settlement data for {city_code} ({yesterday}): "
-                             f"High={clm_high}°F, Low={clm_low}°F")
-                    # Cross-check: does station observation match CLM?
+                if cli_high is not None:
+                    log.info(f"  CLI settlement data for {city_code} ({yesterday}): "
+                             f"High={cli_high}°F, Low={cli_low}°F")
+                    # Cross-check: does station observation match CLI?
                     yesterday_obs = observations.get(yesterday) if observations else None
-                    if yesterday_obs is not None and clm_high is not None:
-                        clm_obs_diff = abs(clm_high - yesterday_obs)
-                        if clm_obs_diff > 1:
-                            log.warning(f"    CLM vs station observation discrepancy for "
-                                        f"{city_code}: CLM={clm_high}°F, Obs={yesterday_obs}°F "
-                                        f"(diff={clm_obs_diff}°F)")
+                    if yesterday_obs is not None and cli_high is not None:
+                        cli_obs_diff = abs(cli_high - yesterday_obs)
+                        if cli_obs_diff > 1:
+                            log.warning(f"    CLI vs station observation discrepancy for "
+                                        f"{city_code}: CLI={cli_high}°F, Obs={yesterday_obs}°F "
+                                        f"(diff={cli_obs_diff}°F)")
 
                 if nws_temp is not None or nws_hourly_max is not None:
                     calibration_data = {
@@ -4477,10 +4484,10 @@ class WinterSoldier:
                         "nws_error": abs(nws_temp - observed) if nws_temp and observed else None,
                         "nws_hourly_error": abs(nws_hourly_max - observed) if nws_hourly_max and observed else None,
                     }
-                    # Add CLM data if available (for yesterday's settlement)
-                    if clm_high is not None:
-                        calibration_data["clm_high"] = clm_high
-                        calibration_data["clm_low"] = clm_low
+                    # Add CLI data if available (for yesterday's settlement)
+                    if cli_high is not None:
+                        calibration_data["cli_high"] = cli_high
+                        calibration_data["cli_low"] = cli_low
                     self.db.log_signal_calibration(calibration_data)
             except Exception as e:
                 log.debug(f"  Calibration logging failed for {city_code}: {e}")
