@@ -2144,6 +2144,134 @@ class ForecastEdgeScanner:
 
         return candidates
 
+    def scan_balanced_spread_opportunities(self) -> List[Dict]:
+        """
+        Scan for balanced spread opportunities across temperature markets.
+
+        Inspired by cpratim's BalanceTrader strategy: buy YES on the 2 buckets
+        nearest to the forecast fair value, creating a concentrated bet that the
+        temperature will land near the model's estimate.
+
+        Unlike the forecast edge approach (which targets a single underpriced bucket),
+        this strategy spreads across 2 adjacent buckets for higher hit rate but lower
+        per-contract profit. Best used in 'aggressive' mode.
+
+        Returns:
+            List of spread candidate dicts.
+        """
+        if TRADE_MODE != "aggressive":
+            return []
+
+        candidates = []
+        log.info("BALANCED SPREAD SCANNER — Scanning for spread opportunities...")
+        today = datetime.date.today()
+
+        for city_code, cfg in CITY_CONFIG.items():
+            try:
+                hourly = self.weather.get_nws_hourly_forecast(city_code)
+                if not hourly or "daily_max" not in hourly:
+                    continue
+
+                daily_max = hourly["daily_max"]
+                target_date = today
+                date_str = target_date.isoformat()
+                forecast_max = daily_max.get(date_str)
+                if forecast_max is None:
+                    continue
+
+                # Get all markets for this city/date
+                series_ticker = cfg["series_high"]
+                try:
+                    markets = self.kalshi.get_markets(series_ticker=series_ticker, status="open")
+                except Exception:
+                    continue
+
+                date_suffix = target_date.strftime("%y") + \
+                              calendar.month_abbr[target_date.month].upper() + \
+                              target_date.strftime("%d")
+
+                # Collect all buckets for this date
+                day_markets = []
+                for market in markets:
+                    ticker = market.get("ticker", "").upper()
+                    if date_suffix not in ticker:
+                        continue
+
+                    title = market.get("title", "")
+                    subtitle = market.get("subtitle", market.get("yes_sub_title", ""))
+                    temp_range = self._parse_temp_range(ticker, title, subtitle)
+                    if not temp_range:
+                        continue
+
+                    yes_price = market.get("yes_bid", market.get("yes_price",
+                                market.get("last_price", 0)))
+                    if isinstance(yes_price, float) and yes_price < 1.0:
+                        yes_price_cents = int(yes_price * 100)
+                    else:
+                        yes_price_cents = int(yes_price) if yes_price else 0
+
+                    day_markets.append({
+                        "ticker": market.get("ticker", ""),
+                        "temp_range": temp_range,
+                        "yes_price_cents": yes_price_cents,
+                        "midpoint": (temp_range[0] + temp_range[1]) / 2,
+                        "market": market,
+                    })
+
+                if len(day_markets) < 3:
+                    continue
+
+                # Sort by distance from forecast to bucket midpoint
+                day_markets.sort(key=lambda m: abs(forecast_max - m["midpoint"]))
+
+                # Take the 2 closest buckets
+                nearest = day_markets[:2]
+                combined_yes_cost = sum(m["yes_price_cents"] for m in nearest)
+
+                # The spread is profitable if combined cost < ~85 cents
+                # (since NWS forecast is ~85% accurate, one of these 2 buckets
+                # should hit, paying $1 per winning contract)
+                if combined_yes_cost < 85:
+                    spread_edge = 85 - combined_yes_cost
+                    for m in nearest:
+                        candidates.append({
+                            "ticker": m["ticker"],
+                            "series_ticker": series_ticker,
+                            "title": m["market"].get("title", ""),
+                            "yes_price_cents": m["yes_price_cents"],
+                            "no_price_cents": 100 - m["yes_price_cents"],
+                            "market_p_yes": m["yes_price_cents"] / 100.0,
+                            "volume": m["market"].get("volume", 0),
+                            "city_code": city_code,
+                            "metric": "high",
+                            "direction": "above",
+                            "target_date": date_str,
+                            "forecast_max": forecast_max,
+                            "nws_accuracy": 0.85,
+                            "forecast_edge_pct": spread_edge / 100.0 * 100,
+                            "trade_side": "yes",
+                            "trade_strategy": "balanced_spread",
+                            "model_p_yes": 0.85,
+                            "model_p_no": 0.15,
+                            "model_p_yes_forecast": 0.85,
+                            "edge_pct": spread_edge / 100.0,
+                            "recommendation": "EXECUTE",
+                            "open_time": m["market"].get("open_time"),
+                            "close_time": m["market"].get("close_time"),
+                            "status": m["market"].get("status"),
+                        })
+
+                    log.info(f"  SPREAD: {city_code} {date_str} — 2 buckets near "
+                             f"{forecast_max}°F, combined cost={combined_yes_cost}c, "
+                             f"edge={spread_edge}c")
+
+            except Exception as e:
+                log.debug(f"  {city_code}: Spread scan failed — {e}")
+                continue
+
+        log.info(f"Found {len(candidates)} balanced spread candidates")
+        return candidates
+
     def _parse_temp_range(self, ticker: str, title: str, subtitle: str) -> Optional[Tuple[float, float]]:
         """
         Parse temperature range from market ticker, title, or subtitle.
@@ -3402,6 +3530,14 @@ class WinterSoldier:
                 log.info(f"  {len(forecast_candidates)} forecast edge candidates found")
             else:
                 log.info("\n[PHASE 4] Forecast edge scanning skipped (conservative mode)")
+
+            # --- Phase 4b: Scan Balanced Spread Opportunities (aggressive only) ---
+            spread_candidates = []
+            if TRADE_MODE == "aggressive":
+                log.info("\n[PHASE 4b] Scanning balanced spread opportunities...")
+                spread_candidates = self.forecast_scanner.scan_balanced_spread_opportunities()
+                forecast_candidates.extend(spread_candidates)
+                log.info(f"  {len(spread_candidates)} spread candidates found")
 
             if not candidates and not forecast_candidates:
                 log.info("  No candidates found on either side. Standing down.")
