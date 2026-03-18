@@ -61,6 +61,7 @@ class Trade:
     profit_cents: int
     lock_type: str
     balance_after: int
+    sold_at_99: bool = False  # Did the limit sell at 99c fill?
 
 
 @dataclass
@@ -171,9 +172,19 @@ def run_striker_backtest(num_days=90, starting_balance=500.0, seed=42):
                 # Maximum physically possible temperature
                 max_possible = observed_max + MAX_HEATING_RATE * hours_left + SAFETY_BUFFER
 
-                # Strikes: every 5 degrees around the mean
+                # --- REALISTIC STRIKES ---
+                # Kalshi posts strikes within ~10°F of forecast, tightening as day goes on.
+                # At noon: strikes at -5, 0, +5, +10 from forecast mean
+                # At 3pm:  strikes at -3, 0, +3, +5, +8
+                # At 5pm:  strikes at -2, 0, +2, +5
                 mean = cfg["mean_high_mar"]
-                strikes = list(range(mean - 15, mean + 20, 5))
+                if scan_hour <= 12:
+                    offsets = [-5, 0, 5, 10]
+                elif scan_hour <= 15:
+                    offsets = [-3, 0, 3, 5, 8]
+                else:
+                    offsets = [-2, 0, 2, 5]
+                strikes = [mean + o for o in offsets]
 
                 for strike in strikes:
                     if cycle_trades >= MAX_TRADES_PER_CYCLE:
@@ -188,7 +199,6 @@ def run_striker_backtest(num_days=90, starting_balance=500.0, seed=42):
                     yes_price_cents = market_yes_price(0.0, scan_hour)
                     no_price_cents = 100 - yes_price_cents
 
-                    # Profit = YES price (what we collect when NO wins)
                     # Only trade if there's real profit (YES > 2 cents)
                     if yes_price_cents < 2:
                         continue  # Market already priced correctly, no edge
@@ -199,8 +209,8 @@ def run_striker_backtest(num_days=90, starting_balance=500.0, seed=42):
                     if contracts <= 0:
                         continue
 
-                    # Liquidity cap (thin books)
-                    max_liquidity = np.random.randint(5, 50)  # Realistic book depth
+                    # Liquidity cap (thin books on tight strikes)
+                    max_liquidity = np.random.randint(3, 30)
                     contracts = min(contracts, max_liquidity)
 
                     # Slippage: 30% of the time, NO costs 1-2c more
@@ -218,13 +228,38 @@ def run_striker_backtest(num_days=90, starting_balance=500.0, seed=42):
 
                     balance_cents -= cost_cents
 
-                    # Settlement: outcome is GUARANTEED — we always win
-                    # (The impossibility was verified by physics)
-                    payout_cents = contracts * 100
-                    fee_cents = int((payout_cents - cost_cents) * KALSHI_FEE_RATE)
-                    net_payout = payout_cents - fee_cents
-                    profit_cents = net_payout - cost_cents
-                    balance_cents += net_payout
+                    # --- LIMIT SELL AT 99c ---
+                    # Instead of waiting for settlement (100c), post a limit sell
+                    # at 99c. If it fills, we get capital back immediately and can
+                    # compound into the next lock. We lose 1c/contract vs settlement
+                    # but gain SPEED — capital is redeployed same cycle.
+                    #
+                    # Fill probability depends on time: later = higher chance the
+                    # market realizes NO is a lock and bids up to 99c.
+                    if scan_hour >= 17:
+                        fill_prob = 0.85  # Late day, obvious lock — high fill
+                    elif scan_hour >= 15:
+                        fill_prob = 0.65  # Afternoon, market catching up
+                    else:
+                        fill_prob = 0.40  # Noon, slower price discovery
+
+                    sold_at_99 = np.random.random() < fill_prob
+
+                    if sold_at_99:
+                        # Limit sell filled at 99c — capital back immediately
+                        sell_revenue_cents = contracts * 99
+                        fee_cents = int((sell_revenue_cents - cost_cents) * KALSHI_FEE_RATE)
+                        net_revenue = sell_revenue_cents - fee_cents
+                        profit_cents = net_revenue - cost_cents
+                    else:
+                        # Limit sell didn't fill — hold to settlement at 100c
+                        payout_cents = contracts * 100
+                        fee_cents = int((payout_cents - cost_cents) * KALSHI_FEE_RATE)
+                        net_payout = payout_cents - fee_cents
+                        profit_cents = net_payout - cost_cents
+                        net_revenue = net_payout
+
+                    balance_cents += net_revenue
 
                     day_pnl += profit_cents
                     cycle_trades += 1
@@ -239,6 +274,7 @@ def run_striker_backtest(num_days=90, starting_balance=500.0, seed=42):
                         profit_cents=profit_cents,
                         lock_type="OBSERVED" if hours_left == 0 else "PHYSICS",
                         balance_after=balance_cents,
+                        sold_at_99=sold_at_99,
                     ))
 
         result.daily_pnl.append(day_pnl / 100.0)
@@ -294,6 +330,10 @@ def print_report(result: Result, starting_balance=500.0):
     print(f"  Avg Profit/Trade:    ${avg_profit_per_trade:+.2f}")
     print(f"  Avg YES Price Taken: {avg_yes_price:.0f}c (our guaranteed margin)")
     print(f"  Total Contracts:     {sum(t.contracts for t in trades):,}")
+    sold_99 = [t for t in trades if t.sold_at_99]
+    held_settle = [t for t in trades if not t.sold_at_99]
+    print(f"  Sold at 99c:         {len(sold_99)} ({len(sold_99)/max(total_trades,1):.0%}) — capital recycled")
+    print(f"  Held to settlement:  {len(held_settle)} ({len(held_settle)/max(total_trades,1):.0%})")
     print()
     print(f"─── RISK ──────────────────────────────────────────────────────")
     print(f"  Sharpe Ratio (ann):  {sharpe:.2f}")
@@ -350,11 +390,12 @@ def print_report(result: Result, starting_balance=500.0):
     # Sample trades
     print(f"\n─── SAMPLE TRADES (first 10) ───────────────────────────────────")
     print(f"  {'Day':>3} {'Hour':>4} {'City':<4} {'Strike':>6} {'Obs°F':>6} {'MaxPoss':>7} "
-          f"{'YES$':>5} {'Qty':>4} {'Profit':>8} {'Lock':<8}")
+          f"{'YES$':>5} {'Qty':>4} {'Profit':>8} {'Lock':<8} {'Exit':<6}")
     for t in trades[:10]:
+        exit_label = "99c" if t.sold_at_99 else "settle"
         print(f"  {t.day:>3} {t.scan_hour:>4}  {t.city:<4} {t.strike:>5}°F {t.observed_max:>5.0f}°F "
               f"{t.max_possible:>6.0f}°F {t.yes_price_cents:>4}c {t.contracts:>4} "
-              f"${t.profit_cents/100:>+7.2f} {t.lock_type:<8}")
+              f"${t.profit_cents/100:>+7.2f} {t.lock_type:<8} {exit_label:<6}")
 
 
 if __name__ == "__main__":

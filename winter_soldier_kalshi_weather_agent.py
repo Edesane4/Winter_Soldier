@@ -3357,6 +3357,33 @@ class TradeExecutor:
             })
             return None
 
+        # --- Immediately place limit sell at 99c ---
+        # Don't wait for settlement. Post a sell order so the market can
+        # fill it as soon as price converges to reality. We give up 1c/contract
+        # but get capital back IMMEDIATELY to redeploy into the next lock.
+        sell_order_id = None
+        try:
+            sell_client_id = str(uuid.uuid4())
+            sell_response = self.kalshi.create_order(
+                ticker=ticker,
+                side=side,       # Sell the same side we bought (NO)
+                action="sell",
+                order_type="limit",
+                count=contracts,
+                price_cents=99,  # Sell NO at 99c (give up 1c vs settlement)
+                client_order_id=sell_client_id,
+            )
+            sell_order_id = sell_response.get("order", {}).get("order_id",
+                            sell_response.get("order_id", "unknown"))
+
+            log.info(f"  *** LIMIT SELL POSTED: {contracts}x {side.upper()} @ 99c ***")
+            log.info(f"  *** Sell Order ID: {sell_order_id} ***")
+            log.info(f"  *** Capital freed on fill — ready for next lock ***")
+
+        except Exception as e:
+            log.warning(f"  Limit sell placement failed (will hold to settlement): {e}")
+            # Not fatal — we still hold the position and win at settlement
+
         # --- Log successful trade ---
         trade_id = self.db.log_trade({
             "timestamp": datetime.datetime.utcnow().isoformat(),
@@ -3381,6 +3408,8 @@ class TradeExecutor:
             "notes": json.dumps({
                 "trade_mode": TRADE_MODE,
                 "sizing": "kelly" if TRADE_MODE != "conservative" else "full_account",
+                "limit_sell_order_id": sell_order_id,
+                "limit_sell_price": 99,
                 "gev_p_yes": analysis.get("gev_p_yes"),
                 "mc_p_yes": analysis.get("mc_p_yes"),
                 "nws_p_yes": analysis.get("nws_p_yes"),
@@ -3391,6 +3420,8 @@ class TradeExecutor:
                 "hist_n_obs": analysis.get("hist_n_obs"),
                 "orderbook_depth_no": analysis.get("orderbook_depth_no"),
                 "forecast_edge_pct": analysis.get("forecast_edge_pct"),
+                "striker_lock_type": analysis.get("striker_lock_type"),
+                "striker_lock_reason": analysis.get("striker_lock_reason"),
             }),
         })
 
