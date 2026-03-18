@@ -2072,26 +2072,27 @@ class MarketScanner:
         log.info(f"Series to scan: {len(TEMPERATURE_SERIES_TICKERS)} tickers")
         log.info("=" * 60)
 
-        for series_ticker in TEMPERATURE_SERIES_TICKERS:
+        def _scan_series(series_ticker):
             try:
-                # Fetch only open markets for this specific temperature series
-                # This is the KEY optimization — avoids scanning all Kalshi markets!
                 markets = self.kalshi.get_markets(
                     series_ticker=series_ticker, status="open"
                 )
                 log.info(f"  {series_ticker}: {len(markets)} open markets")
-
+                results = []
                 for market in markets:
                     candidate = self._evaluate_market(market, series_ticker)
                     if candidate:
-                        candidates.append(candidate)
-
-                # Small delay between series to respect rate limits
-                time.sleep(0.2)
-
+                        results.append(candidate)
+                return results
             except Exception as e:
                 log.warning(f"  {series_ticker}: scan failed — {e}")
-                continue
+                return []
+
+        # Scan all series in parallel (20 API calls → ~2-3s instead of ~5s)
+        with concurrent.futures.ThreadPoolExecutor(max_workers=10) as pool:
+            futures = {pool.submit(_scan_series, st): st for st in TEMPERATURE_SERIES_TICKERS}
+            for f in concurrent.futures.as_completed(futures):
+                candidates.extend(f.result())
 
         log.info(f"Found {len(candidates)} candidates with YES <= {MAX_YES_PRICE_CENTS}c")
         return candidates
@@ -2686,6 +2687,9 @@ class DeepAnalysisEngine:
         self.stats = stats_engine
         self.scanner = scanner
         self.db = db
+        # Cache GEV fit parameters per city/metric/month to avoid re-fitting
+        # for multiple candidates in the same city on the same date
+        self._gev_cache: Dict[str, Dict] = {}
 
     # --- Market Microstructure Analysis (inspired by cpratim/Kalshi-Weather-Trading) ---
 
@@ -2841,6 +2845,14 @@ class DeepAnalysisEngine:
         target_date_str = candidate.get("target_date")
         today_str = datetime.date.today().isoformat()
 
+        # ── FAST REJECT 1: Price makes positive EV impossible ──
+        # If YES <= 3c, NO costs >= 97c. Max profit = 3c - fees = ~2c.
+        # After 1% Kalshi fee on the $1 payout, NO at 97c+ is always negative EV.
+        yes_price_cents = candidate.get("yes_price_cents", 50)
+        no_price_cents = candidate.get("no_price_cents", 50)
+        if yes_price_cents <= 3 or no_price_cents >= 97:
+            return None  # NO price too high for any profit margin
+
         nws_result = city_forecasts.get("nws")
         hourly_result = city_forecasts.get("hourly")
         obs_result = city_forecasts.get("observations")
@@ -2866,9 +2878,10 @@ class DeepAnalysisEngine:
         # For striker mode: check if any lock could trigger
         if TRADE_MODE == "striker" and direction == "above":
             could_lock = False
+            is_today = (target_date_str == today_str)
 
-            # Check OBSERVED LOCK potential
-            if target_date_str == today_str and observed_max is not None:
+            # Check OBSERVED LOCK potential (today only)
+            if is_today and observed_max is not None:
                 current_hour = get_city_local_hour(city_code)
                 peak_hour = get_peak_heating_hour(city_code)
                 hours_left = max(0, peak_hour - current_hour)
@@ -2878,8 +2891,8 @@ class DeepAnalysisEngine:
                 if max_possible < threshold:
                     could_lock = True
 
-            # Check PHYSICS LOCK potential
-            if not could_lock and target_date_str == today_str and nws_hourly_max is not None:
+            # Check PHYSICS LOCK potential (today only)
+            if not could_lock and is_today and nws_hourly_max is not None:
                 current_hour = get_city_local_hour(city_code)
                 peak_hour = get_peak_heating_hour(city_code)
                 hours_left = max(0, peak_hour - current_hour)
@@ -2890,6 +2903,8 @@ class DeepAnalysisEngine:
                     could_lock = True
 
             # Check SETTLEMENT LOCK potential: need forecast temp 20°F+ below threshold
+            # For future dates, require even stronger signal (3+ sources) since we
+            # don't have observations to confirm
             if not could_lock:
                 gap_sources = 0
                 if nws_temp is not None and (threshold - nws_temp) > 20:
@@ -2900,8 +2915,9 @@ class DeepAnalysisEngine:
                     model_temps = [f.get(metric) for f in multi_result.values() if f.get(metric) is not None]
                     if model_temps and (threshold - np.mean(model_temps)) > 20:
                         gap_sources += 1
-                # Need at least 2 sources showing huge gap to justify full analysis
-                if gap_sources >= 2:
+                # Today: 2+ sources needed. Future: 3+ sources needed.
+                min_sources = 2 if is_today else 3
+                if gap_sources >= min_sources:
                     could_lock = True
 
             if not could_lock:
@@ -2924,8 +2940,8 @@ class DeepAnalysisEngine:
         """
         Perform deep analysis on a single market candidate.
 
-        This is the most critical function — it must be BULLETPROOF.
-        Any error in probability estimation could lead to catastrophic losses.
+        In STRIKER mode: checks lock feasibility FIRST using prefetched data
+        before running expensive GEV/bootstrap (saves ~12s per candidate).
 
         Args:
             candidate: Market candidate dict from MarketScanner.
@@ -2941,15 +2957,120 @@ class DeepAnalysisEngine:
         threshold = candidate["threshold"]
         market_p_yes = candidate["market_p_yes"]
 
+        analysis = dict(candidate)  # Copy all candidate data
+        analysis["recommendation"] = "REJECT"
+        analysis["rejection_reason"] = None
+
+        target_date_str = candidate.get("target_date")
+        today_str = datetime.date.today().isoformat()
+
+        # ╔══════════════════════════════════════════════════════════════╗
+        # ║  STRIKER FAST PATH: Check lock feasibility BEFORE GEV      ║
+        # ║  This saves ~12s per candidate by skipping expensive       ║
+        # ║  GEV/bootstrap/Monte Carlo when no lock is possible.       ║
+        # ╚══════════════════════════════════════════════════════════════╝
+        if TRADE_MODE == "striker" and prefetched:
+            observed_max = prefetched.get("observed_max")
+            nws_hourly_max = prefetched.get("nws_hourly_max")
+
+            # Quick EV check: can this price ever be profitable?
+            no_price = candidate["no_price_cents"] / 100.0
+            # Best case: model says P(NO)=100%, EV = (1 - no_price) - fees
+            max_possible_ev = (1.0 - no_price) * (1.0 - KALSHI_FEE_RATE)
+            if max_possible_ev <= 0:
+                analysis["rejection_reason"] = (
+                    f"STRIKER: NO price {no_price:.2f} too high — "
+                    f"even with P(NO)=100%, max EV={max_possible_ev:.4f}"
+                )
+                log.debug(f"  FAST-REJECT {ticker}: {analysis['rejection_reason']}")
+                return analysis
+
+            # Check OBSERVED LOCK (today only, direction=above)
+            if target_date_str == today_str and observed_max is not None and direction == "above":
+                if observed_max >= threshold:
+                    analysis["rejection_reason"] = (
+                        f"Observed temp {observed_max}°F already >= threshold {threshold}°F"
+                    )
+                    return analysis
+
+                current_hour = get_city_local_hour(city_code)
+                peak_hour = get_peak_heating_hour(city_code)
+                hours_left = max(0, peak_hour - current_hour)
+                max_possible_temp = (observed_max +
+                                     STRIKER_MAX_HEATING_RATE_F_PER_HR * hours_left +
+                                     STRIKER_SAFETY_BUFFER_F)
+                if max_possible_temp < threshold:
+                    # OBSERVED LOCK confirmed! Proceed to full analysis.
+                    log.info(f"\n  FAST-LOCK {ticker}: OBSERVED max={observed_max}°F, "
+                             f"max_possible={max_possible_temp:.0f}°F < strike={threshold}°F")
+                    return self._full_analysis(candidate, prefetched, analysis)
+
+            # Check PHYSICS LOCK (today only, direction=above)
+            if target_date_str == today_str and nws_hourly_max is not None and direction == "above":
+                current_hour = get_city_local_hour(city_code)
+                peak_hour = get_peak_heating_hour(city_code)
+                hours_left = max(0, peak_hour - current_hour)
+                max_possible_temp = (nws_hourly_max +
+                                     STRIKER_MAX_HEATING_RATE_F_PER_HR * hours_left +
+                                     STRIKER_SAFETY_BUFFER_F)
+                if max_possible_temp < threshold:
+                    log.info(f"\n  FAST-LOCK {ticker}: PHYSICS hourly_max={nws_hourly_max}°F, "
+                             f"max_possible={max_possible_temp:.0f}°F < strike={threshold}°F")
+                    return self._full_analysis(candidate, prefetched, analysis)
+
+            # Check SETTLEMENT LOCK potential: quick check using prefetched data
+            # Only run full analysis if settlement lock looks plausible
+            nws_temp = prefetched.get("nws_temp")
+            multi_result = prefetched.get("multi_model")
+            vc = prefetched.get("vc")
+
+            settlement_sources = 0
+            if nws_temp is not None and (threshold - nws_temp) > 20:
+                settlement_sources += 1
+            if nws_hourly_max is not None and (threshold - nws_hourly_max) > 20:
+                settlement_sources += 1
+            if multi_result:
+                model_temps = [f.get(metric) for f in multi_result.values()
+                              if f.get(metric) is not None]
+                if model_temps and (threshold - np.mean(model_temps)) > 20:
+                    settlement_sources += 1
+            if vc:
+                vc_temp = vc.get("high") if metric == "high" else vc.get("low")
+                if vc_temp is not None and (threshold - vc_temp) > 20:
+                    settlement_sources += 1
+
+            if settlement_sources >= 3:
+                log.info(f"\n  SETTLEMENT-CHECK {ticker}: {settlement_sources} sources show 20°F+ gap")
+                return self._full_analysis(candidate, prefetched, analysis)
+
+            # No lock possible — fast reject
+            analysis["rejection_reason"] = (
+                f"STRIKER: No lock feasible. observed={observed_max}, hourly={nws_hourly_max}, "
+                f"threshold={threshold}°F, settlement_sources={settlement_sources}"
+            )
+            log.debug(f"  FAST-REJECT {ticker}: {analysis['rejection_reason']}")
+            return analysis
+
+        # Non-striker mode or no prefetched data: run full analysis
+        return self._full_analysis(candidate, prefetched, analysis)
+
+    def _full_analysis(self, candidate: Dict, prefetched: Dict, analysis: Dict) -> Dict:
+        """
+        Full deep analysis pipeline: GEV, bootstrap, Monte Carlo, cross-checks.
+        Only called when a lock is plausible or in non-striker mode.
+        """
+        ticker = candidate["ticker"]
+        city_code = candidate["city_code"]
+        metric = candidate["metric"]
+        direction = candidate["direction"]
+        threshold = candidate["threshold"]
+        market_p_yes = candidate["market_p_yes"]
+
         log.info(f"\n{'='*60}")
         log.info(f"DEEP ANALYSIS: {ticker}")
         log.info(f"  City: {CITY_CONFIG[city_code]['name']} | Metric: {metric}")
         log.info(f"  Threshold: {threshold}°F ({direction}) | Market P(YES): {market_p_yes:.1%}")
         log.info(f"{'='*60}")
-
-        analysis = dict(candidate)  # Copy all candidate data
-        analysis["recommendation"] = "REJECT"
-        analysis["rejection_reason"] = None
 
         # --- Step 1: Historical GEV Analysis ---
         target_date_str = candidate.get("target_date")
@@ -2961,39 +3082,51 @@ class DeepAnalysisEngine:
             target_month = datetime.date.today().month
             target_doy = datetime.date.today().timetuple().tm_yday
 
-        hist_df = self.weather.get_historical_temps(city_code, metric, years_back=30)
-        if hist_df.empty:
-            analysis["rejection_reason"] = "No historical data available"
-            log.warning(f"  REJECTED: {analysis['rejection_reason']}")
-            return analysis
+        # Check if we have a cached GEV fit for this city/metric/month
+        gev_cache_key = f"{city_code}_{metric}_{target_month}"
+        cached_gev = self._gev_cache.get(gev_cache_key)
 
-        # Filter historical data to same time of year (±15 days window)
-        hist_df["doy"] = hist_df["date"].dt.dayofyear
-        doy_window = 15
-        if target_doy <= doy_window:
-            mask = (hist_df["doy"] <= target_doy + doy_window) | \
-                   (hist_df["doy"] >= 365 + target_doy - doy_window)
-        elif target_doy >= 365 - doy_window:
-            mask = (hist_df["doy"] >= target_doy - doy_window) | \
-                   (hist_df["doy"] <= target_doy + doy_window - 365)
+        if cached_gev:
+            seasonal_temps = cached_gev["seasonal_temps"]
+            shape, loc, scale = cached_gev["shape"], cached_gev["loc"], cached_gev["scale"]
         else:
-            mask = (hist_df["doy"] >= target_doy - doy_window) & \
-                   (hist_df["doy"] <= target_doy + doy_window)
+            hist_df = self.weather.get_historical_temps(city_code, metric, years_back=30)
+            if hist_df.empty:
+                analysis["rejection_reason"] = "No historical data available"
+                log.warning(f"  REJECTED: {analysis['rejection_reason']}")
+                return analysis
 
-        seasonal_temps = hist_df.loc[mask, "temp"].dropna().values
+            # Filter historical data to same time of year (±15 days window)
+            hist_df["doy"] = hist_df["date"].dt.dayofyear
+            doy_window = 15
+            if target_doy <= doy_window:
+                mask = (hist_df["doy"] <= target_doy + doy_window) | \
+                       (hist_df["doy"] >= 365 + target_doy - doy_window)
+            elif target_doy >= 365 - doy_window:
+                mask = (hist_df["doy"] >= target_doy - doy_window) | \
+                       (hist_df["doy"] <= target_doy + doy_window - 365)
+            else:
+                mask = (hist_df["doy"] >= target_doy - doy_window) & \
+                       (hist_df["doy"] <= target_doy + doy_window)
 
-        if len(seasonal_temps) < 30:
-            # Widen window if not enough data
-            mask_wide = (hist_df["date"].dt.month == target_month)
-            seasonal_temps = hist_df.loc[mask_wide, "temp"].dropna().values
+            seasonal_temps = hist_df.loc[mask, "temp"].dropna().values
 
-        if len(seasonal_temps) < 20:
-            analysis["rejection_reason"] = f"Insufficient historical data ({len(seasonal_temps)} obs)"
-            log.warning(f"  REJECTED: {analysis['rejection_reason']}")
-            return analysis
+            if len(seasonal_temps) < 30:
+                mask_wide = (hist_df["date"].dt.month == target_month)
+                seasonal_temps = hist_df.loc[mask_wide, "temp"].dropna().values
 
-        # Fit GEV and compute tail probability
-        shape, loc, scale = self.stats.fit_gev(seasonal_temps, city_code, target_month, metric)
+            if len(seasonal_temps) < 20:
+                analysis["rejection_reason"] = f"Insufficient historical data ({len(seasonal_temps)} obs)"
+                log.warning(f"  REJECTED: {analysis['rejection_reason']}")
+                return analysis
+
+            # Fit GEV and cache it
+            shape, loc, scale = self.stats.fit_gev(seasonal_temps, city_code, target_month, metric)
+            self._gev_cache[gev_cache_key] = {
+                "seasonal_temps": seasonal_temps,
+                "shape": shape, "loc": loc, "scale": scale,
+            }
+
         gev_p_yes = self.stats.compute_tail_probability(
             threshold, shape, loc, scale, metric, direction
         )
@@ -4690,14 +4823,29 @@ class WinterSoldier:
 
                 prescreened = []
                 fast_rejected = 0
-                for city_code, city_candidates in city_groups.items():
+
+                # Fetch ALL city forecasts in parallel (10 cities × 2s each → ~2-3s total)
+                city_forecast_cache = {}
+
+                def _fetch_city(city_code):
                     city_name = CITY_CONFIG.get(city_code, {}).get("name", city_code)
-                    log.info(f"  Fetching forecasts for {city_name} ({len(city_candidates)} markets)...")
+                    log.info(f"  Fetching forecasts for {city_name} ({len(city_groups[city_code])} markets)...")
                     try:
-                        city_forecasts = self.analyzer._fetch_city_forecasts(city_code)
+                        return city_code, self.analyzer._fetch_city_forecasts(city_code)
                     except Exception as e:
                         log.warning(f"  Forecast fetch failed for {city_name}: {e}")
-                        # Fall back to full analysis for this city's candidates
+                        return city_code, None
+
+                with concurrent.futures.ThreadPoolExecutor(max_workers=10) as pool:
+                    futures = [pool.submit(_fetch_city, cc) for cc in city_groups]
+                    for f in concurrent.futures.as_completed(futures):
+                        cc, forecasts = f.result()
+                        city_forecast_cache[cc] = forecasts
+
+                # Now pre-screen all candidates using cached forecasts
+                for city_code, city_candidates in city_groups.items():
+                    city_forecasts = city_forecast_cache.get(city_code)
+                    if city_forecasts is None:
                         for c in city_candidates:
                             prescreened.append((c, None))
                         continue
@@ -4722,13 +4870,20 @@ class WinterSoldier:
 
             log.info(f"\n[PHASE 5b] Deep analysis of {len(candidates_to_analyze)} NO-side candidates...")
             analyses = []
-            for candidate, prefetched in candidates_to_analyze:
+
+            def _analyze_one(args):
+                candidate, prefetched = args
                 try:
-                    analysis = self.analyzer.analyze_candidate(candidate, prefetched=prefetched)
-                    analyses.append(analysis)
+                    return self.analyzer.analyze_candidate(candidate, prefetched=prefetched)
                 except Exception as e:
                     log.error(f"  Analysis failed for {candidate['ticker']}: {e}")
-                    continue
+                    return None
+
+            # Parallelize across candidates — most time is spent in API calls
+            # and GEV fitting, both of which release the GIL
+            with concurrent.futures.ThreadPoolExecutor(max_workers=6) as pool:
+                results = pool.map(_analyze_one, candidates_to_analyze)
+                analyses = [r for r in results if r is not None]
 
             # --- Phase 6: Rank ALL candidates (NO + YES) ---
             log.info("\n[PHASE 6] Ranking all candidates across strategies...")
