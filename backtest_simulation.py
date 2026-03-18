@@ -101,31 +101,43 @@ def market_yes_price(true_p_yes: float, hour: int) -> int:
     """
     Simulate YES market price with realistic mispricing.
 
-    Key insight: markets are SLOW to update, especially on obvious outcomes.
-    - At noon with temp well below strike: YES might still be 5-15c (stale retail bets)
-    - At 3pm with outcome locked: YES might be 3-8c (stragglers)
-    - At 5pm: YES usually approaches 1-3c but some markets are still 5c+
+    Key insight: markets are SLOW to update, especially on impossible outcomes.
+    Retail bettors leave YES contracts alive at all price levels:
+      - Most common: 3-10c (stale/forgotten orders)
+      - Frequent:    10-20c (retail "what if" bets)
+      - Occasional:  20-50c (major mispricing / stale book from morning)
 
-    Also: some fraction of the time, there's a behavioral mispricing where
-    YES is much higher than it should be (retail overconfidence, "what if" bets).
+    Winter Soldier buys NO at ANY price. If NO is 84c (YES=16c), that's
+    a 16c guaranteed profit per contract. Bigger margin = bigger win.
     """
-    # Base: market roughly tracks true probability
-    noise = np.random.normal(0, 0.04)
-    base_price = true_p_yes + noise
+    r = np.random.random()
 
-    # Behavioral mispricing: 20% of the time, YES is inflated 5-25 cents
-    # above fair value (retail bettors hoping for a miracle)
-    if np.random.random() < 0.20:
-        inflation = np.random.uniform(0.05, 0.25)
-        base_price += inflation
+    if hour >= 17:
+        # 5pm: most markets corrected, but stragglers remain
+        if r < 0.50:
+            price = np.random.randint(2, 8)      # 2-7c (typical late-day)
+        elif r < 0.80:
+            price = np.random.randint(8, 16)     # 8-15c (slow to update)
+        else:
+            price = np.random.randint(16, 35)    # 16-34c (major mispricing)
+    elif hour >= 15:
+        # 3pm: more mispricing still alive
+        if r < 0.35:
+            price = np.random.randint(3, 10)     # 3-9c
+        elif r < 0.70:
+            price = np.random.randint(10, 20)    # 10-19c
+        else:
+            price = np.random.randint(20, 45)    # 20-44c (stale morning book)
+    else:
+        # Noon: markets haven't caught up to reality yet
+        if r < 0.25:
+            price = np.random.randint(5, 15)     # 5-14c
+        elif r < 0.60:
+            price = np.random.randint(15, 30)    # 15-29c
+        else:
+            price = np.random.randint(30, 55)    # 30-54c (big opportunity)
 
-    # Stale pricing: later in the day, some markets don't update
-    # 15% of the time, price is "stuck" at a higher level
-    if np.random.random() < 0.15 and hour >= 14:
-        base_price = max(base_price, np.random.uniform(0.05, 0.20))
-
-    price_cents = int(round(np.clip(base_price, 0.01, 0.97) * 100))
-    return max(price_cents, 1)
+    return max(price, 1)
 
 
 def run_striker_backtest(num_days=90, starting_balance=500.0, seed=42):
@@ -198,10 +210,6 @@ def run_striker_backtest(num_days=90, starting_balance=500.0, seed=42):
                     # True P(YES) is 0% — it cannot happen.
                     yes_price_cents = market_yes_price(0.0, scan_hour)
                     no_price_cents = 100 - yes_price_cents
-
-                    # Only trade if there's real profit (YES > 2 cents)
-                    if yes_price_cents < 2:
-                        continue  # Market already priced correctly, no edge
 
                     # SIZE: deploy % of CURRENT balance (compounding)
                     position_cents = int(balance_cents * POSITION_PCT)

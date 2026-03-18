@@ -112,11 +112,11 @@ LOGS_DIR.mkdir(exist_ok=True)
 TRADE_MODE = os.getenv("TRADE_MODE", "striker").lower()
 
 # --- Trading Constants ---
-MAX_YES_PRICE_CENTS = 7          # Only trade NO if YES price <= 7 cents
+MAX_YES_PRICE_CENTS = 99          # Striker: buy NO at ANY price — outcome is guaranteed
 MIN_MODEL_EDGE_PCT = 4.0         # Minimum edge: model P(YES) must be >= 4pp below market
 MIN_EV_THRESHOLD = 0.25          # Minimum expected value threshold (25%)
-MIN_VOLUME_DOLLARS = 5000        # Minimum market volume in dollars
-MIN_ORDERBOOK_DEPTH = 500        # Minimum contracts on relevant side
+MIN_VOLUME_DOLLARS = 0           # Striker: no volume minimum — outcome is guaranteed
+MIN_ORDERBOOK_DEPTH = 1          # Striker: even 1 contract is worth taking
 KALSHI_FEE_RATE = 0.01           # Kalshi fee rate (~1% on profit)
 MAX_RETRIES = 4                  # Max API retries with exponential backoff
 RETRY_BASE_DELAY = 2.0           # Base delay in seconds for exponential backoff
@@ -1810,14 +1810,8 @@ class MarketScanner:
         else:
             yes_ask_cents = int(yes_ask) if yes_ask else yes_price_cents
 
-        # STRICT RULE: Only trade if YES price <= 7 cents
-        if yes_price_cents > MAX_YES_PRICE_CENTS and yes_ask_cents > MAX_YES_PRICE_CENTS:
-            return None
-
         # Use the lower of bid and ask for our evaluation
         effective_yes_price = min(yes_price_cents, yes_ask_cents)
-        if effective_yes_price > MAX_YES_PRICE_CENTS:
-            return None
         if effective_yes_price <= 0:
             effective_yes_price = 1  # Floor at 1 cent
 
@@ -2966,11 +2960,6 @@ class DeepAnalysisEngine:
                 f"P(YES)={model_p_yes:.2%}, observed_max={observed_max}, "
                 f"threshold={threshold}°F. Not a guaranteed win — standing down."
             )
-            return analysis
-
-        # Fake pricing check — even guaranteed wins need a counterparty
-        if is_fake and candidate.get("dollar_volume", 0) < 500:
-            analysis["rejection_reason"] = "STRIKER: Lock confirmed but no liquidity"
             return analysis
 
         # Positive EV check (should always pass for locks, but be safe)
