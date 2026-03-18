@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""
+r"""
 ================================================================================
  __        _____ _   _ _____ _____ ____    ____   ___  _     ____ ___ _____ ____
  \ \      / /_ _| \ | |_   _| ____|  _ \  / ___| / _ \| |   |  _ \_ _| ____|  _   \ \ /\ / / | ||  \| | | | |  _| | |_) | \___ \| | | | |   | | | | ||  _| | |_) |
@@ -55,6 +55,7 @@ import hashlib
 import datetime
 import calendar
 import traceback
+import concurrent.futures
 from pathlib import Path
 from typing import Dict, List, Optional, Tuple, Any
 
@@ -551,7 +552,7 @@ class WinterSoldierDB:
                 shape=excluded.shape, loc=excluded.loc, scale=excluded.scale,
                 n_observations=excluded.n_observations, last_updated=excluded.last_updated
         """, (city_code, month, metric, shape, loc, scale, n_obs,
-              datetime.datetime.utcnow().isoformat()))
+              datetime.datetime.now(datetime.timezone.utc).isoformat()))
         self.conn.commit()
 
     def get_gev_params(self, city_code: str, month: int, metric: str) -> Optional[Dict]:
@@ -846,7 +847,8 @@ class KalshiAPIClient:
             Dict with 'yes' and 'no' arrays, each containing [price, quantity] pairs.
         """
         params = {"depth": depth}
-        return self._request("GET", f"/markets/{ticker}/orderbook", params=params)
+        result = self._request("GET", f"/markets/{ticker}/orderbook", params=params)
+        return result.get("orderbook", result)
 
     def get_event(self, event_ticker: str) -> Dict:
         """Fetch event details by event ticker."""
@@ -1862,7 +1864,7 @@ class StatisticalEngine:
 
     def bootstrap_confidence(self, temps: np.ndarray, threshold: float,
                               metric: str, direction: str = "above",
-                              n_bootstrap: int = 500) -> Tuple[float, float, float]:
+                              n_bootstrap: int = 100) -> Tuple[float, float, float]:
         """
         Compute bootstrap confidence interval on the tail probability estimate.
 
@@ -2597,7 +2599,7 @@ class ForecastEdgeScanner:
             # Handle ISO format with timezone
             close_time_str = close_time_str.replace("Z", "+00:00")
             close_time = datetime.datetime.fromisoformat(close_time_str)
-            now = datetime.datetime.now(close_time.tzinfo) if close_time.tzinfo else datetime.datetime.utcnow()
+            now = datetime.datetime.now(close_time.tzinfo) if close_time.tzinfo else datetime.datetime.now(datetime.timezone.utc)
             delta = (close_time - now).total_seconds() / 3600
             return max(0, delta)
         except Exception:
@@ -2715,12 +2717,144 @@ class DeepAnalysisEngine:
             close_time_str = close_time_str.replace("Z", "+00:00")
             close_time = datetime.datetime.fromisoformat(close_time_str)
             now = datetime.datetime.now(close_time.tzinfo) if close_time.tzinfo \
-                else datetime.datetime.utcnow()
+                else datetime.datetime.now(datetime.timezone.utc)
             return (close_time - now).total_seconds()
         except Exception:
             return 86400.0  # Default: 24 hours
 
-    def analyze_candidate(self, candidate: Dict) -> Dict:
+    def _quick_forecast_prescreen(self, candidate: Dict) -> Optional[Dict]:
+        """
+        Fast pre-screen for striker mode: fetch only cheap forecasts and check
+        if any impossibility lock could possibly trigger. If not, fast-reject
+        without doing expensive GEV/bootstrap/Monte Carlo.
+
+        Returns:
+            Dict with quick forecast data if a lock MIGHT be possible, or None to fast-reject.
+        """
+        city_code = candidate["city_code"]
+        metric = candidate["metric"]
+        direction = candidate["direction"]
+        threshold = candidate["threshold"]
+        target_date_str = candidate.get("target_date")
+        today_str = datetime.date.today().isoformat()
+
+        # Fetch NWS forecast and hourly in parallel (cheap, ~2-3s total)
+        nws_result = {}
+        hourly_result = {}
+        obs_result = {}
+        vc_result = {}
+        multi_result = {}
+
+        def fetch_nws():
+            return self.weather.get_nws_forecast(city_code)
+
+        def fetch_hourly():
+            return self.weather.get_nws_hourly_forecast(city_code)
+
+        def fetch_obs():
+            if target_date_str == today_str:
+                return self.weather.get_nws_station_observations(city_code, hours=24)
+            return None
+
+        def fetch_vc():
+            return self.weather.get_visual_crossing_forecast(city_code)
+
+        def fetch_multi():
+            return self.weather.get_multi_model_forecast(city_code, target_date_str)
+
+        def fetch_ensemble():
+            return self.weather.get_ensemble_forecast(city_code)
+
+        with concurrent.futures.ThreadPoolExecutor(max_workers=6) as pool:
+            f_nws = pool.submit(fetch_nws)
+            f_hourly = pool.submit(fetch_hourly)
+            f_obs = pool.submit(fetch_obs)
+            f_vc = pool.submit(fetch_vc)
+            f_multi = pool.submit(fetch_multi)
+            f_ensemble = pool.submit(fetch_ensemble)
+
+            nws_result = f_nws.result()
+            hourly_result = f_hourly.result()
+            obs_result = f_obs.result()
+            vc_result = f_vc.result()
+            multi_result = f_multi.result()
+            ensemble_result = f_ensemble.result()
+
+        # Extract forecast temps
+        nws_temp = None
+        if nws_result:
+            nws_temp = nws_result.get("high") if metric == "high" else nws_result.get("low")
+
+        nws_hourly_max = None
+        if hourly_result and "daily_max" in hourly_result and target_date_str:
+            nws_hourly_max = hourly_result["daily_max"].get(target_date_str)
+
+        observed_max = None
+        if obs_result and target_date_str:
+            observed_max = obs_result.get(target_date_str)
+
+        # Check if observed temp already exceeds threshold (can't sell NO)
+        if direction == "above" and observed_max is not None and observed_max >= threshold:
+            return None  # Observed already exceeded — NO loses
+
+        # For striker mode: check if any lock could trigger
+        if TRADE_MODE == "striker" and direction == "above":
+            could_lock = False
+
+            # Check OBSERVED LOCK potential
+            if target_date_str == today_str and observed_max is not None:
+                current_hour = get_city_local_hour(city_code)
+                peak_hour = get_peak_heating_hour(city_code)
+                hours_left = max(0, peak_hour - current_hour)
+                max_possible = (observed_max +
+                                STRIKER_MAX_HEATING_RATE_F_PER_HR * hours_left +
+                                STRIKER_SAFETY_BUFFER_F)
+                if max_possible < threshold:
+                    could_lock = True
+
+            # Check PHYSICS LOCK potential
+            if not could_lock and target_date_str == today_str and nws_hourly_max is not None:
+                current_hour = get_city_local_hour(city_code)
+                peak_hour = get_peak_heating_hour(city_code)
+                hours_left = max(0, peak_hour - current_hour)
+                max_possible = (nws_hourly_max +
+                                STRIKER_MAX_HEATING_RATE_F_PER_HR * hours_left +
+                                STRIKER_SAFETY_BUFFER_F)
+                if max_possible < threshold:
+                    could_lock = True
+
+            # Check SETTLEMENT LOCK potential: need forecast temp 20°F+ below threshold
+            if not could_lock:
+                gap_sources = 0
+                if nws_temp is not None and (threshold - nws_temp) > 20:
+                    gap_sources += 1
+                if nws_hourly_max is not None and (threshold - nws_hourly_max) > 20:
+                    gap_sources += 1
+                if multi_result:
+                    model_temps = [f.get(metric) for f in multi_result.values() if f.get(metric) is not None]
+                    if model_temps and (threshold - np.mean(model_temps)) > 20:
+                        gap_sources += 1
+                # Need at least 2 sources showing huge gap to justify full analysis
+                if gap_sources >= 2:
+                    could_lock = True
+
+            if not could_lock:
+                return None  # Fast reject — no lock possible
+
+        # Return all fetched data so analyze_candidate can reuse it
+        return {
+            "nws": nws_result,
+            "hourly": hourly_result,
+            "observations": obs_result,
+            "vc": vc_result,
+            "multi_model": multi_result,
+            "ensemble": ensemble_result,
+            "nws_temp": nws_temp,
+            "nws_hourly_max": nws_hourly_max,
+            "observed_max": observed_max,
+        }
+
+    def analyze_candidate(self, candidate: Dict, prefetched: Dict = None) -> Dict:
         """
         Perform deep analysis on a single market candidate.
 
@@ -2729,6 +2863,7 @@ class DeepAnalysisEngine:
 
         Args:
             candidate: Market candidate dict from MarketScanner.
+            prefetched: Optional dict of pre-fetched forecast data from quick prescreen.
 
         Returns:
             Enriched candidate dict with model probabilities, edge, and recommendation.
@@ -2820,8 +2955,8 @@ class DeepAnalysisEngine:
         log.info(f"  Historical: mean={analysis['hist_mean']:.1f}, std={analysis['hist_std']:.1f}, "
                  f"range=[{analysis['hist_min']:.0f}, {analysis['hist_max']:.0f}]")
 
-        # --- Step 2: Ensemble Monte Carlo ---
-        ensemble = self.weather.get_ensemble_forecast(city_code)
+        # --- Step 2: Ensemble Monte Carlo (reuse prefetched data if available) ---
+        ensemble = prefetched["ensemble"] if prefetched else self.weather.get_ensemble_forecast(city_code)
         mc_p_yes = 0.5  # Default if ensemble unavailable
 
         if ensemble:
@@ -2857,8 +2992,8 @@ class DeepAnalysisEngine:
         analysis["mc_p_yes"] = mc_p_yes
         log.info(f"  Monte Carlo P(YES) = {mc_p_yes:.4%}")
 
-        # --- Step 3: NWS Forecast Cross-Check (standard + hourly + observations) ---
-        nws = self.weather.get_nws_forecast(city_code)
+        # --- Step 3: NWS Forecast Cross-Check (reuse prefetched data) ---
+        nws = prefetched["nws"] if prefetched else self.weather.get_nws_forecast(city_code)
         nws_p_yes = None
         nws_temp = None
 
@@ -2874,8 +3009,8 @@ class DeepAnalysisEngine:
 
         analysis["nws_p_yes"] = nws_p_yes
 
-        # --- Step 3b: NWS Hourly Gridpoint Forecast (more granular) ---
-        hourly = self.weather.get_nws_hourly_forecast(city_code)
+        # --- Step 3b: NWS Hourly Gridpoint Forecast (reuse prefetched data) ---
+        hourly = prefetched["hourly"] if prefetched else self.weather.get_nws_hourly_forecast(city_code)
         nws_hourly_max = None
         nws_hourly_p_yes = None
 
@@ -2892,27 +3027,28 @@ class DeepAnalysisEngine:
         analysis["nws_hourly_max"] = nws_hourly_max
         analysis["nws_hourly_p_yes"] = nws_hourly_p_yes
 
-        # --- Step 3c: Station Observations (ground truth for today) ---
-        observed_max = None
-        if target_date_str == datetime.date.today().isoformat():
+        # --- Step 3c: Station Observations (reuse prefetched data) ---
+        observed_max = prefetched.get("observed_max") if prefetched else None
+        if not prefetched and target_date_str == datetime.date.today().isoformat():
             observations = self.weather.get_nws_station_observations(city_code, hours=24)
             if observations:
                 observed_max = observations.get(target_date_str)
-                if observed_max is not None:
-                    log.info(f"  Station observed max so far: {observed_max}°F")
-                    # If observed temp already exceeds threshold, P(YES) = 1.0 for "above"
-                    if direction == "above" and observed_max >= threshold:
-                        log.warning(f"  OBSERVED TEMP ALREADY EXCEEDS THRESHOLD! P(YES) = 100%")
-                        analysis["observed_max"] = observed_max
-                        analysis["rejection_reason"] = (
-                            f"Observed temp {observed_max}°F already >= threshold {threshold}°F"
-                        )
-                        return analysis
+
+        if observed_max is not None:
+            log.info(f"  Station observed max so far: {observed_max}°F")
+            # If observed temp already exceeds threshold, P(YES) = 1.0 for "above"
+            if direction == "above" and observed_max >= threshold:
+                log.warning(f"  OBSERVED TEMP ALREADY EXCEEDS THRESHOLD! P(YES) = 100%")
+                analysis["observed_max"] = observed_max
+                analysis["rejection_reason"] = (
+                    f"Observed temp {observed_max}°F already >= threshold {threshold}°F"
+                )
+                return analysis
 
         analysis["observed_max"] = observed_max
 
-        # --- Step 4: Visual Crossing Cross-Check ---
-        vc = self.weather.get_visual_crossing_forecast(city_code)
+        # --- Step 4: Visual Crossing Cross-Check (reuse prefetched data) ---
+        vc = prefetched["vc"] if prefetched else self.weather.get_visual_crossing_forecast(city_code)
         vc_p_yes = None
 
         if vc:
@@ -2940,9 +3076,8 @@ class DeepAnalysisEngine:
         log.info(f"  COMBINED MODEL P(YES) = {model_p_yes:.4%}")
         log.info(f"  COMBINED MODEL P(NO)  = {model_p_no:.4%}")
 
-        # --- Step 5b: Multi-Model Forecast Cross-Check ---
-        # Query 7 weather models and check consensus (cpratim technique)
-        multi_model = self.weather.get_multi_model_forecast(city_code, target_date_str)
+        # --- Step 5b: Multi-Model Forecast Cross-Check (reuse prefetched data) ---
+        multi_model = prefetched["multi_model"] if prefetched else self.weather.get_multi_model_forecast(city_code, target_date_str)
         if multi_model:
             model_temps = [f.get(metric) for f in multi_model.values() if f.get(metric) is not None]
             if model_temps:
@@ -3629,7 +3764,7 @@ class TradeExecutor:
             log.error(traceback.format_exc())
 
             trade_id = self.db.log_trade({
-                "timestamp": datetime.datetime.utcnow().isoformat(),
+                "timestamp": datetime.datetime.now(datetime.timezone.utc).isoformat(),
                 "ticker": ticker,
                 "series_ticker": analysis.get("series_ticker"),
                 "city": analysis.get("city_code"),
@@ -3680,7 +3815,7 @@ class TradeExecutor:
 
         # --- Log successful trade ---
         trade_id = self.db.log_trade({
-            "timestamp": datetime.datetime.utcnow().isoformat(),
+            "timestamp": datetime.datetime.now(datetime.timezone.utc).isoformat(),
             "ticker": ticker,
             "series_ticker": analysis.get("series_ticker"),
             "city": analysis.get("city_code"),
@@ -4367,7 +4502,7 @@ class WinterSoldier:
         Enhanced with circuit breakers, multi-position support, forecast edge
         scanning, and Kelly criterion sizing.
         """
-        cycle_start = datetime.datetime.utcnow()
+        cycle_start = datetime.datetime.now(datetime.timezone.utc)
         log.info(f"\n{'#'*70}")
         log.info(f"# WINTER SOLDIER v2.0 — CYCLE START: {cycle_start.isoformat()}")
         log.info(f"# Mode: {TRADE_MODE.upper()} | Kelly: {KELLY_FRACTION_MULTIPLIER:.0%}")
@@ -4477,11 +4612,32 @@ class WinterSoldier:
                 return
 
             # --- Phase 5: Deep Analysis of NO-side candidates ---
-            log.info(f"\n[PHASE 5] Deep analysis of {len(candidates)} NO-side candidates...")
+            # In striker mode, fast pre-screen candidates before expensive analysis
+            if TRADE_MODE == "striker":
+                log.info(f"\n[PHASE 5a] Fast pre-screening {len(candidates)} NO-side candidates...")
+                prescreened = []
+                fast_rejected = 0
+                for candidate in candidates:
+                    try:
+                        prefetched = self.analyzer._quick_forecast_prescreen(candidate)
+                        if prefetched is None:
+                            fast_rejected += 1
+                        else:
+                            prescreened.append((candidate, prefetched))
+                    except Exception as e:
+                        log.debug(f"  Pre-screen failed for {candidate['ticker']}: {e}")
+                        prescreened.append((candidate, None))  # Fall back to full analysis
+                log.info(f"  Fast-rejected {fast_rejected}/{len(candidates)} (no lock possible)")
+                log.info(f"  {len(prescreened)} candidates proceed to deep analysis")
+                candidates_to_analyze = prescreened
+            else:
+                candidates_to_analyze = [(c, None) for c in candidates]
+
+            log.info(f"\n[PHASE 5b] Deep analysis of {len(candidates_to_analyze)} NO-side candidates...")
             analyses = []
-            for candidate in candidates:
+            for candidate, prefetched in candidates_to_analyze:
                 try:
-                    analysis = self.analyzer.analyze_candidate(candidate)
+                    analysis = self.analyzer.analyze_candidate(candidate, prefetched=prefetched)
                     analyses.append(analysis)
                 except Exception as e:
                     log.error(f"  Analysis failed for {candidate['ticker']}: {e}")
@@ -4536,7 +4692,7 @@ class WinterSoldier:
             log.error(f"CRITICAL ERROR in daily cycle: {e}")
             log.error(traceback.format_exc())
 
-        cycle_end = datetime.datetime.utcnow()
+        cycle_end = datetime.datetime.now(datetime.timezone.utc)
         duration = (cycle_end - cycle_start).total_seconds()
         log.info(f"\nCycle completed in {duration:.1f} seconds.")
 
