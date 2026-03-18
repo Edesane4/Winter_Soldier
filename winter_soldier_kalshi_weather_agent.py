@@ -146,7 +146,7 @@ MAX_CONCURRENT_POSITIONS = int(os.getenv("MAX_CONCURRENT_POSITIONS", "3"))  # Ma
 #
 # When triggered: deploy up to STRIKER_MAX_POSITION_PCT of bankroll per trade.
 # Since outcome is guaranteed, Kelly = irrelevant. Just size for liquidity.
-STRIKER_MAX_POSITION_PCT = float(os.getenv("STRIKER_MAX_POSITION_PCT", "0.10"))  # 10% of bankroll per lock
+STRIKER_MAX_POSITION_PCT = float(os.getenv("STRIKER_MAX_POSITION_PCT", "0.50"))  # 50% of bankroll per lock
 STRIKER_MAX_CONCURRENT = int(os.getenv("STRIKER_MAX_CONCURRENT", "10"))   # 10 simultaneous guaranteed positions
 STRIKER_MAX_TRADES_PER_CYCLE = int(os.getenv("STRIKER_MAX_TRADES_PER_CYCLE", "20"))  # 20 trades per scan
 STRIKER_CYCLE_MINUTES = int(os.getenv("STRIKER_CYCLE_MINUTES", "15"))     # Scan every 15 minutes

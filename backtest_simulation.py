@@ -33,7 +33,7 @@ from scipy.stats import norm
 KALSHI_FEE_RATE = 0.01              # 1% Kalshi fee on profit
 MAX_HEATING_RATE = 5.0              # Max °F/hour heating (generous)
 SAFETY_BUFFER = 3.0                 # Extra °F safety margin
-POSITION_PCT = 0.10                 # Deploy 10% of bankroll per lock
+POSITION_PCT = 0.50                 # Deploy 50% of bankroll per lock
 MAX_TRADES_PER_CYCLE = 20
 
 CITIES = {
@@ -127,7 +127,7 @@ def market_yes_price(true_p_yes: float, hour: int) -> int:
     return max(price_cents, 1)
 
 
-def run_striker_backtest(num_days=90, starting_balance=10_000.0, seed=42):
+def run_striker_backtest(num_days=90, starting_balance=500.0, seed=42):
     """Run STRIKER mode: fire only on mathematical impossibility."""
     np.random.seed(seed)
     random.seed(seed)
@@ -247,7 +247,7 @@ def run_striker_backtest(num_days=90, starting_balance=10_000.0, seed=42):
     return result
 
 
-def print_report(result: Result, starting_balance=10_000.0):
+def print_report(result: Result, starting_balance=500.0):
     trades = result.trades
     daily_pnl = np.array(result.daily_pnl)
     balance_hist = result.balance_history
@@ -313,7 +313,7 @@ def print_report(result: Result, starting_balance=10_000.0):
         print(f"  {label:>15}: {len(group):>4} trades, ${p:+,.2f} profit")
     print()
     print(f"─── COMPOUNDING TRAJECTORY ────────────────────────────────────")
-    milestones = [10100, 10250, 10500, 11000, 12000, 15000]
+    milestones = [600, 750, 1000, 1500, 2000, 5000]
     for m in milestones:
         hit_day = next((i for i, b in enumerate(balance_hist) if b >= m), None)
         if hit_day is not None:
@@ -369,7 +369,7 @@ if __name__ == "__main__":
     for seed in [42, 123, 456, 789, 2024]:
         r = run_striker_backtest(seed=seed)
         final = r.balance_history[-1]
-        ret = (final - 10000) / 10000
+        ret = (final - 500) / 500
         trades = len(r.trades)
         all_results.append((seed, ret, trades, r))
 
