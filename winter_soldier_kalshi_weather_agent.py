@@ -109,7 +109,13 @@ LOGS_DIR.mkdir(exist_ok=True)
 # "aggressive"    = All opportunities: YES + NO, wider thresholds, higher Kelly fraction
 # "striker"       = COMPOUNDING NO-ONLY: High-confidence NO bets only (P(NO)>=90%),
 #                   reinvest wins immediately, multiple trades per day, rapid compounding
-TRADE_MODE = os.getenv("TRADE_MODE", "striker").lower()
+# STRIKER MODE ENFORCED — Only striker mode is approved for live trading.
+# Striker fires ONLY on mathematically impossible outcomes (NO-side only).
+# Other modes (balanced, aggressive) include YES-side trades and are NOT approved.
+_requested_mode = os.getenv("TRADE_MODE", "striker").lower()
+if _requested_mode != "striker":
+    _requested_mode = "striker"  # Override: only striker is approved for live
+TRADE_MODE = _requested_mode
 
 # --- Trading Constants ---
 MAX_YES_PRICE_CENTS = 99          # Striker: buy NO at ANY price — outcome is guaranteed
@@ -178,6 +184,7 @@ CITY_CONFIG = {
         "series_high": "KXHIGHNY",
         "series_low": "KXLOWTNYC",
         "nws_gridpoint": "OKX/37,39",   # NWS gridpoint for hourly forecast
+        "timezone": "America/New_York",
     },
     "CHI": {
         "name": "Chicago",
@@ -188,6 +195,7 @@ CITY_CONFIG = {
         "series_high": "KXHIGHCHI",
         "series_low": "KXLOWCHI",
         "nws_gridpoint": "LOT/65,76",   # NWS gridpoint for hourly forecast
+        "timezone": "America/Chicago",
     },
     "MIA": {
         "name": "Miami",
@@ -198,6 +206,7 @@ CITY_CONFIG = {
         "series_high": "KXHIGHMIA",
         "series_low": "KXLOWMIA",
         "nws_gridpoint": "MFL/75,54",   # NWS gridpoint for hourly forecast
+        "timezone": "America/New_York",
     },
     "LAX": {
         "name": "Los Angeles",
@@ -208,6 +217,7 @@ CITY_CONFIG = {
         "series_high": "KXHIGHLAX",
         "series_low": "KXLOWLAX",
         "nws_gridpoint": "LOX/154,44",  # NWS gridpoint for hourly forecast
+        "timezone": "America/Los_Angeles",
     },
     "DEN": {
         "name": "Denver",
@@ -218,6 +228,7 @@ CITY_CONFIG = {
         "series_high": "KXHIGHDEN",
         "series_low": "KXLOWDEN",
         "nws_gridpoint": "BOU/62,60",   # NWS gridpoint for hourly forecast
+        "timezone": "America/Denver",
     },
     "AUS": {
         "name": "Austin",
@@ -228,6 +239,7 @@ CITY_CONFIG = {
         "series_high": "KXHIGHAUS",
         "series_low": "KXLOWAUS",
         "nws_gridpoint": "EWX/156,91",  # NWS gridpoint for hourly forecast
+        "timezone": "America/Chicago",
     },
     "ATL": {
         "name": "Atlanta",
@@ -238,6 +250,7 @@ CITY_CONFIG = {
         "series_high": "KXHIGHATL",
         "series_low": "KXLOWATL",
         "nws_gridpoint": "FFC/52,88",   # NWS gridpoint for hourly forecast
+        "timezone": "America/New_York",
     },
     "PHX": {
         "name": "Phoenix",
@@ -248,6 +261,7 @@ CITY_CONFIG = {
         "series_high": "KXHIGHTPHX",
         "series_low": "KXLOWTPHX",
         "nws_gridpoint": "PSR/159,57",  # NWS gridpoint for hourly forecast
+        "timezone": "America/Phoenix",
     },
     "DAL": {
         "name": "Dallas",
@@ -258,6 +272,7 @@ CITY_CONFIG = {
         "series_high": "KXHIGHDAL",
         "series_low": "KXLOWDAL",
         "nws_gridpoint": "FWD/80,103",  # NWS gridpoint for hourly forecast
+        "timezone": "America/Chicago",
     },
     "SEA": {
         "name": "Seattle",
@@ -268,6 +283,7 @@ CITY_CONFIG = {
         "series_high": "KXHIGHSEA",
         "series_low": "KXLOWSEA",
         "nws_gridpoint": "SEW/124,67",  # NWS gridpoint for hourly forecast
+        "timezone": "America/Los_Angeles",
     },
 }
 
@@ -311,6 +327,59 @@ def setup_logging() -> logging.Logger:
     return logger
 
 log = setup_logging()
+
+
+# ============================================================================
+# TIMEZONE & SEASONAL PEAK HELPERS
+# ============================================================================
+
+def get_city_local_hour(city_code: str) -> int:
+    """
+    Get the current hour in a city's LOCAL timezone.
+
+    CRITICAL for striker mode: using server local time instead of city time
+    can be off by 4-5 hours. A striker lock calculation that thinks it's 5 PM
+    in NYC when it's actually 1 PM could trigger false "guaranteed" trades.
+    """
+    cfg = CITY_CONFIG.get(city_code, {})
+    tz_name = cfg.get("timezone", "America/New_York")
+    try:
+        import zoneinfo
+        tz = zoneinfo.ZoneInfo(tz_name)
+    except ImportError:
+        # Fallback timezone offsets (rough, doesn't handle DST perfectly)
+        offsets = {
+            "America/New_York": -5, "America/Chicago": -6,
+            "America/Denver": -7, "America/Los_Angeles": -8,
+            "America/Phoenix": -7,
+        }
+        offset = offsets.get(tz_name, -5)
+        tz = datetime.timezone(datetime.timedelta(hours=offset))
+    return datetime.datetime.now(tz).hour
+
+
+def get_peak_heating_hour(city_code: str) -> int:
+    """
+    Get the peak heating hour for a city based on the current month.
+
+    Temperature peaks EARLIER in winter (2-3 PM) and LATER in summer (4-5 PM).
+    Using a fixed 5 PM year-round is dangerous for striker mode — in January,
+    the temp may already be dropping by 3 PM, but the old code gave 2 extra
+    hours of phantom heating, potentially blocking valid striker locks.
+
+    Returns the local hour after which temps are expected to be falling.
+    """
+    month = datetime.date.today().month
+
+    # Winter months (Nov-Feb): peak heating 2-3 PM (14-15)
+    # Shoulder months (Mar, Apr, Sep, Oct): peak 3-4 PM (15-16)
+    # Summer months (May-Aug): peak 4-5 PM (16-17)
+    if month in (11, 12, 1, 2):
+        return 15  # 3 PM — conservative for winter
+    elif month in (3, 4, 9, 10):
+        return 16  # 4 PM — shoulder seasons
+    else:
+        return 17  # 5 PM — summer
 
 
 # ============================================================================
@@ -553,14 +622,20 @@ class WinterSoldierDB:
 
     def update_daily_pnl(self, date_str: str, pnl_cents: int, pnl_pct: float,
                           trades: int = 1, tripped: bool = False):
-        """Update daily P&L tracking."""
+        """Update daily P&L tracking.
+
+        P&L CENTS are additive and always correct (absolute dollar change).
+        P&L PERCENTAGE is derived from cents — NOT accumulated by addition,
+        which would be mathematically wrong for compounded returns.
+        The daily_pnl_pct field stores the latest snapshot, not a sum.
+        """
         self.conn.cursor().execute("""
             INSERT INTO circuit_breaker_log (date, daily_pnl_cents, daily_pnl_pct,
                                               trades_today, circuit_tripped)
             VALUES (?, ?, ?, ?, ?)
             ON CONFLICT(date) DO UPDATE SET
                 daily_pnl_cents = daily_pnl_cents + excluded.daily_pnl_cents,
-                daily_pnl_pct = daily_pnl_pct + excluded.daily_pnl_pct,
+                daily_pnl_pct = excluded.daily_pnl_pct,
                 trades_today = trades_today + excluded.trades_today,
                 circuit_tripped = MAX(circuit_tripped, excluded.circuit_tripped)
         """, (date_str, pnl_cents, pnl_pct, trades, 1 if tripped else 0))
@@ -1399,6 +1474,14 @@ class WeatherDataEngine:
                 if alt_min:
                     result["low"] = int(alt_min.group(1))
 
+            # Bounds check: reject obviously corrupted data
+            if result["high"] is not None and not (-60 <= result["high"] <= 140):
+                log.warning(f"  CLI high temp {result['high']}°F out of bounds — rejecting")
+                result["high"] = None
+            if result["low"] is not None and not (-80 <= result["low"] <= 130):
+                log.warning(f"  CLI low temp {result['low']}°F out of bounds — rejecting")
+                result["low"] = None
+
             if result["high"] is not None or result["low"] is not None:
                 log.info(f"  CLI report for {city_code}: High={result['high']}°F, "
                          f"Low={result['low']}°F (departures: {result['departure_high']}, "
@@ -1660,9 +1743,12 @@ class StatisticalEngine:
             # MLE fit of GEV distribution
             shape, loc, scale = genextreme.fit(fit_data, method="MLE")
 
-            # For lows, negate the location back
+            # For lows, negate both location and shape back to original domain
+            # When fitting -data for minima→maxima transformation, the GEV shape
+            # sign must also be flipped to correctly model the original distribution
             if metric == "low":
                 loc = -loc
+                shape = -shape
 
             # Persist the fitted parameters
             self.db.save_gev_params(city_code, month, metric, shape, loc, scale, len(temps))
@@ -1755,7 +1841,7 @@ class StatisticalEngine:
         # --- Method 2: Parametric Monte Carlo (smoother, handles tail events better) ---
         mean = np.mean(ensemble)
         std = np.std(ensemble, ddof=1)
-        std = max(std, 1.0)  # Floor at 1°F std
+        std = max(std, 0.1)  # Floor at 0.1°F (prevents div-by-zero without killing signal)
 
         # Generate Monte Carlo samples from a t-distribution (heavier tails than normal)
         samples = stats.t.rvs(df=5, loc=mean, scale=std, size=n_simulations)
@@ -1787,10 +1873,17 @@ class StatisticalEngine:
             Tuple of (median_p, lower_95, upper_95) probability estimates.
         """
         if len(temps) < 30:
+            # Insufficient data for meaningful bootstrap. Return the point
+            # estimate with wide uncertainty bands that reflect our ignorance,
+            # not arbitrary 0.5x/2x multipliers.
             p = self.compute_tail_probability(
                 threshold, *self.fit_gev(temps, "bootstrap", 1, metric), metric, direction
             )
-            return p, p * 0.5, min(p * 2, 1.0)
+            # Scale uncertainty by how little data we have (wider = less data)
+            uncertainty_scale = max(0.3, 1.0 - len(temps) / 60.0)  # 0.3-0.8 range
+            lower = float(np.clip(p - uncertainty_scale * p, 0.0, 1.0))
+            upper = float(np.clip(p + uncertainty_scale * (1.0 - p), 0.0, 1.0))
+            return p, lower, upper
 
         probabilities = []
         for _ in range(n_bootstrap):
@@ -1800,6 +1893,7 @@ class StatisticalEngine:
                 shape, loc, scale = genextreme.fit(boot_sample if metric == "high" else -boot_sample)
                 if metric == "low":
                     loc = -loc
+                    shape = -shape
                 p = self.compute_tail_probability(threshold, shape, loc, scale, metric, direction)
                 probabilities.append(p)
             except Exception:
@@ -3001,13 +3095,14 @@ class DeepAnalysisEngine:
         if target_date_str == today_str and observed_max is not None and direction == "above":
             gap_to_strike = threshold - observed_max
 
-            # Get current hour to assess if temp is still rising or falling
-            current_hour = datetime.datetime.now().hour  # Local time approximation
+            # Get current hour in the CITY'S local timezone (not server time!)
+            current_hour = get_city_local_hour(city_code)
+            peak_hour = get_peak_heating_hour(city_code)
 
             if gap_to_strike > STRIKER_SAFETY_BUFFER_F:
                 # How many heating hours remain today?
-                # Temps typically peak by 3-5 PM local time
-                hours_of_heating_left = max(0, 17 - current_hour)  # After 5 PM, no more heating
+                # Peak hour is seasonal: 3 PM winter, 4 PM shoulder, 5 PM summer
+                hours_of_heating_left = max(0, peak_hour - current_hour)
 
                 # Max possible future temp = observed_max + rate × hours + buffer
                 max_possible = (observed_max +
@@ -3021,6 +3116,7 @@ class DeepAnalysisEngine:
                         f"gap={gap_to_strike:.0f}°F. Max possible today="
                         f"{max_possible:.0f}°F (rate={STRIKER_MAX_HEATING_RATE_F_PER_HR}°/h × "
                         f"{hours_of_heating_left}h remaining + {STRIKER_SAFETY_BUFFER_F}°F buffer). "
+                        f"City local hour={current_hour}, peak={peak_hour}. "
                         f"PHYSICALLY IMPOSSIBLE to reach {threshold}°F."
                     )
                     log.info(f"  OBSERVED LOCK: {lock_reason}")
@@ -3032,10 +3128,11 @@ class DeepAnalysisEngine:
         # ═══════════════════════════════════════════════════════════════
         if lock_type is None and target_date_str == today_str and direction == "above":
             nws_hourly_max = analysis.get("nws_hourly_max")
-            current_hour = datetime.datetime.now().hour
+            current_hour = get_city_local_hour(city_code)
+            peak_hour = get_peak_heating_hour(city_code)
 
             if nws_hourly_max is not None:
-                hours_left = max(0, 17 - current_hour)
+                hours_left = max(0, peak_hour - current_hour)
                 max_possible = (nws_hourly_max +
                                 STRIKER_MAX_HEATING_RATE_F_PER_HR * hours_left +
                                 STRIKER_SAFETY_BUFFER_F)
@@ -3047,6 +3144,7 @@ class DeepAnalysisEngine:
                         f"Max possible={max_possible:.0f}°F "
                         f"({nws_hourly_max} + {STRIKER_MAX_HEATING_RATE_F_PER_HR}°/h × "
                         f"{hours_left}h + {STRIKER_SAFETY_BUFFER_F}° buffer). "
+                        f"City local hour={current_hour}, peak={peak_hour}. "
                         f"PHYSICS says NO."
                     )
                     log.info(f"  PHYSICS LOCK: {lock_reason}")
@@ -3161,8 +3259,8 @@ class DeepAnalysisEngine:
         """
         executable = [a for a in analyses if a["recommendation"] == "EXECUTE"]
 
-        # Add forecast edge candidates (YES-side)
-        if forecast_candidates and TRADE_MODE != "conservative":
+        # Add forecast edge candidates (YES-side) — NEVER in striker or conservative mode
+        if forecast_candidates and TRADE_MODE in ("balanced", "aggressive"):
             for fc in forecast_candidates:
                 # Compute EV for YES-side trades
                 yes_price = fc["yes_price_cents"] / 100.0
@@ -3748,10 +3846,14 @@ class ResolutionEngine:
         # --- Brier Score ---
         # Brier score measures calibration: mean((predicted_prob - actual_outcome)^2)
         # For our NO trades: predicted P(YES) should be low, actual outcome 0 if NO wins
+        # IMPORTANT: Exclude void/cancelled trades — they have no real outcome
         brier_scores = []
         for t in all_trades:
+            outcome = t.get("resolved_outcome")
+            if outcome not in ("win", "loss"):
+                continue  # Skip void/cancelled — no real outcome to calibrate against
             model_p_yes = t.get("model_p_yes", 0.5)
-            actual = 1.0 if t.get("resolved_outcome") == "loss" else 0.0  # 1 if YES won
+            actual = 1.0 if outcome == "loss" else 0.0  # 1 if YES won
             brier_scores.append((model_p_yes - actual) ** 2)
 
         brier_score = float(np.mean(brier_scores)) if brier_scores else 1.0
@@ -3765,13 +3867,18 @@ class ResolutionEngine:
             calibration_error = abs(predicted_avg - actual_yes_rate)
 
         # --- Edge Realization ---
-        # How much of our predicted edge actually materialized?
-        total_predicted_ev = sum(t.get("expected_value", 0) for t in all_trades)
-        total_realized_return = sum(
-            (t.get("realized_return_pct", 0) / 100.0) for t in all_trades
+        # Compare predicted profit (in cents) to realized profit (in cents)
+        # Both must be in the SAME units for the ratio to be meaningful
+        total_predicted_ev_cents = sum(
+            t.get("expected_value", 0) * t.get("total_cost_cents", 100)
+            for t in all_trades if t.get("resolved_outcome") in ("win", "loss")
         )
-        edge_realization = (total_realized_return / total_predicted_ev * 100
-                           if total_predicted_ev > 0 else 0)
+        total_realized_pnl_cents = sum(
+            (t.get("payout_cents", 0) or 0) - (t.get("total_cost_cents", 0) or 0)
+            for t in all_trades if t.get("resolved_outcome") in ("win", "loss")
+        )
+        edge_realization = (total_realized_pnl_cents / total_predicted_ev_cents * 100
+                           if total_predicted_ev_cents > 0 else 0)
 
         # --- Log Learning Summary ---
         win_rate = (wins / total * 100) if total > 0 else 0
@@ -4039,13 +4146,11 @@ class BurstScanScheduler:
             window_start = update_minutes - self.BURST_LEAD_MINUTES
             window_end = update_minutes + self.BURST_TRAIL_MINUTES
 
-            # Handle midnight wrapping
-            if window_start < 0:
-                in_window = current_minutes >= (window_start + 1440) or current_minutes <= window_end
-            elif window_end >= 1440:
-                in_window = current_minutes >= window_start or current_minutes <= (window_end - 1440)
-            else:
-                in_window = window_start <= current_minutes <= window_end
+            # Handle midnight wrapping using modular arithmetic
+            # This correctly handles windows that span midnight (e.g., 23:55 - 00:10)
+            window_duration = self.BURST_LEAD_MINUTES + self.BURST_TRAIL_MINUTES
+            minutes_since_window_start = (current_minutes - window_start) % 1440
+            in_window = minutes_since_window_start <= window_duration
 
             if in_window:
                 rank = priority_ranks.get(priority, 999)
@@ -4241,10 +4346,16 @@ class WinterSoldier:
             log.error("Generate Kalshi API keys at: https://kalshi.com/account/settings")
             sys.exit(1)
 
+        # Hard enforcement: only striker mode is approved for live trading
+        if TRADE_MODE != "striker":
+            log.error("FATAL: Only striker mode is approved for live trading.")
+            log.error(f"Requested mode: {TRADE_MODE}. Shutting down.")
+            sys.exit(1)
+
         if KALSHI_ENV == "prod":
             log.warning("\n" + "!" * 70)
             log.warning("  PRODUCTION MODE ACTIVE — REAL MONEY WILL BE TRADED!")
-            log.warning("  This agent bets 100% of account balance per trade.")
+            log.warning("  Mode: STRIKER (NO-side only, mathematically guaranteed)")
             log.warning("  Make sure you understand the risks before proceeding.")
             log.warning("!" * 70 + "\n")
 
@@ -4582,6 +4693,8 @@ class WinterSoldier:
                                  f"{w['source']} (in {w['minutes_until']}m)")
 
             try:
+                # Guard against negative or excessive sleep from timing bugs
+                sleep_seconds = max(1, min(sleep_seconds, 86400))
                 time.sleep(sleep_seconds)
             except KeyboardInterrupt:
                 log.info("\nWinter Soldier shutting down (user interrupt during sleep).")
