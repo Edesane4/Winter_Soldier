@@ -170,8 +170,8 @@ STRIKER_MAX_POSITION_PCT = float(os.getenv("STRIKER_MAX_POSITION_PCT", "1.00")) 
 STRIKER_MAX_CONCURRENT = int(os.getenv("STRIKER_MAX_CONCURRENT", "10"))   # 10 simultaneous guaranteed positions
 STRIKER_MAX_TRADES_PER_CYCLE = int(os.getenv("STRIKER_MAX_TRADES_PER_CYCLE", "20"))  # 20 trades per scan
 STRIKER_CYCLE_MINUTES = int(os.getenv("STRIKER_CYCLE_MINUTES", "3"))      # Scan every 3 minutes — speed is edge
-STRIKER_MAX_HEATING_RATE_F_PER_HR = float(os.getenv("STRIKER_MAX_HEATING_RATE", "5.0"))  # Max °F/hour heating
-STRIKER_SAFETY_BUFFER_F = float(os.getenv("STRIKER_SAFETY_BUFFER", "3.0"))  # Extra °F safety margin
+STRIKER_MAX_HEATING_RATE_F_PER_HR = float(os.getenv("STRIKER_MAX_HEATING_RATE", "6.0"))  # Max °F/hour heating (record events can hit 6-7°F/hr)
+STRIKER_SAFETY_BUFFER_F = float(os.getenv("STRIKER_SAFETY_BUFFER", "5.0"))  # Extra °F safety margin (covers unusual weather patterns)
 
 # --- Forecast-vs-Market Edge (YES-side) Strategy ---
 # When NWS forecasts a temperature bucket but the market underprices it, buy YES.
@@ -361,13 +361,26 @@ def get_city_local_hour(city_code: str) -> int:
         import zoneinfo
         tz = zoneinfo.ZoneInfo(tz_name)
     except ImportError:
-        # Fallback timezone offsets (rough, doesn't handle DST perfectly)
-        offsets = {
+        # Fallback: DST-aware offsets for US timezones.
+        # US DST: 2nd Sunday of March at 2am → 1st Sunday of November at 2am.
+        now_utc = datetime.datetime.now(datetime.timezone.utc)
+        year = now_utc.year
+        # 2nd Sunday of March
+        mar1 = datetime.date(year, 3, 1)
+        dst_start = mar1 + datetime.timedelta(days=(6 - mar1.weekday()) % 7 + 7)
+        # 1st Sunday of November
+        nov1 = datetime.date(year, 11, 1)
+        dst_end = nov1 + datetime.timedelta(days=(6 - nov1.weekday()) % 7)
+        is_dst = dst_start <= now_utc.date() < dst_end
+        # Standard offsets (non-DST); add 1 hour during DST
+        std_offsets = {
             "America/New_York": -5, "America/Chicago": -6,
             "America/Denver": -7, "America/Los_Angeles": -8,
-            "America/Phoenix": -7,
+            "America/Phoenix": -7,  # Arizona does NOT observe DST
         }
-        offset = offsets.get(tz_name, -5)
+        no_dst_zones = {"America/Phoenix"}
+        std = std_offsets.get(tz_name, -5)
+        offset = std + (1 if is_dst and tz_name not in no_dst_zones else 0)
         tz = datetime.timezone(datetime.timedelta(hours=offset))
     return datetime.datetime.now(tz).hour
 
@@ -405,11 +418,18 @@ class WinterSoldierDB:
 
     def __init__(self, db_path: Path = DB_PATH):
         self.db_path = db_path
-        self.conn = sqlite3.connect(str(db_path), check_same_thread=False)
-        self.conn.row_factory = sqlite3.Row
+        self._local = threading.local()
         self._lock = threading.Lock()
         self._create_tables()
         log.info(f"Database initialized at {db_path}")
+
+    @property
+    def conn(self) -> sqlite3.Connection:
+        """Thread-local SQLite connection — each thread gets its own connection."""
+        if not hasattr(self._local, 'conn') or self._local.conn is None:
+            self._local.conn = sqlite3.connect(str(self.db_path))
+            self._local.conn.row_factory = sqlite3.Row
+        return self._local.conn
 
     def _create_tables(self):
         """Create all required tables if they don't exist."""
@@ -666,7 +686,10 @@ class WinterSoldierDB:
         return cursor.fetchone()[0]
 
     def close(self):
-        self.conn.close()
+        """Close the current thread's connection."""
+        if hasattr(self._local, 'conn') and self._local.conn is not None:
+            self._local.conn.close()
+            self._local.conn = None
 
 
 
@@ -1789,12 +1812,13 @@ class StatisticalEngine:
             # MLE fit of GEV distribution
             shape, loc, scale = genextreme.fit(fit_data, method="MLE")
 
-            # For lows, negate both location and shape back to original domain
-            # When fitting -data for minima→maxima transformation, the GEV shape
-            # sign must also be flipped to correctly model the original distribution
+            # For lows, negate location back to original domain.
+            # When fitting -data for minima→maxima transformation, only the location
+            # parameter is negated. The shape parameter governs tail heaviness and
+            # retains its sign — negating it would invert the tail behavior and
+            # underestimate extreme cold probabilities.
             if metric == "low":
                 loc = -loc
-                shape = -shape
 
             # Persist the fitted parameters
             self.db.save_gev_params(city_code, month, metric, shape, loc, scale, len(temps))
@@ -3610,8 +3634,11 @@ class DeepAnalysisEngine:
             if observed_max is not None and (threshold - observed_max) > 20:
                 source_gaps.append(f"OBS(gap={threshold - observed_max:.0f}°F)")
 
-            # Need at least 4 sources ALL saying it's impossible (< 0.1% or 20°F+ gap)
-            if len(source_gaps) >= 4:
+            # Need at least 3 sources ALL saying it's impossible (< 0.1% or 20°F+ gap)
+            # Lowered from 4: with 7 possible sources, requiring 4 misses legitimate
+            # locks when 1-2 APIs are down. The model_p_yes + bootstrap gate below
+            # still provides a strong safety check.
+            if len(source_gaps) >= 3:
                 # Final check: model probability must be essentially zero
                 if model_p_yes < 0.005 and p_upper < 0.02:
                     lock_type = "SETTLEMENT"
@@ -4606,8 +4633,16 @@ class BurstScanScheduler:
             import zoneinfo
             self._eastern = zoneinfo.ZoneInfo("America/New_York")
         except ImportError:
-            # Python < 3.9 fallback
-            self._eastern = datetime.timezone(datetime.timedelta(hours=-5))
+            # Python < 3.9 fallback — DST-aware for US Eastern
+            now_utc = datetime.datetime.now(datetime.timezone.utc)
+            year = now_utc.year
+            mar1 = datetime.date(year, 3, 1)
+            dst_start = mar1 + datetime.timedelta(days=(6 - mar1.weekday()) % 7 + 7)
+            nov1 = datetime.date(year, 11, 1)
+            dst_end = nov1 + datetime.timedelta(days=(6 - nov1.weekday()) % 7)
+            is_dst = dst_start <= now_utc.date() < dst_end
+            offset = -4 if is_dst else -5
+            self._eastern = datetime.timezone(datetime.timedelta(hours=offset))
 
     def get_current_et(self) -> datetime.datetime:
         """Get current time in Eastern timezone."""
