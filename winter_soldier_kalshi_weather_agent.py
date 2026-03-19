@@ -3058,6 +3058,35 @@ class DeepAnalysisEngine:
                 return self._full_analysis(candidate, prefetched, analysis)
 
             # No lock possible — fast reject
+            # Compute quick winning probability estimate from available forecast data
+            # so every candidate has a projected_win_pct for the intelligence brief
+            quick_p_yes_sources = []
+            if nws_temp is not None:
+                if direction == "above":
+                    quick_p_yes_sources.append(float(norm.sf(threshold, loc=nws_temp, scale=3.0)))
+                else:
+                    quick_p_yes_sources.append(float(norm.cdf(threshold, loc=nws_temp, scale=3.0)))
+            if nws_hourly_max is not None:
+                if direction == "above":
+                    quick_p_yes_sources.append(float(norm.sf(threshold, loc=nws_hourly_max, scale=2.0)))
+                else:
+                    quick_p_yes_sources.append(float(norm.cdf(threshold, loc=nws_hourly_max, scale=2.0)))
+            if vc:
+                vc_temp = vc.get("high") if metric == "high" else vc.get("low")
+                if vc_temp is not None:
+                    if direction == "above":
+                        quick_p_yes_sources.append(float(norm.sf(threshold, loc=vc_temp, scale=3.0)))
+                    else:
+                        quick_p_yes_sources.append(float(norm.cdf(threshold, loc=vc_temp, scale=3.0)))
+            if quick_p_yes_sources:
+                quick_p_yes = sum(quick_p_yes_sources) / len(quick_p_yes_sources)
+            else:
+                quick_p_yes = market_p_yes  # Fallback to market price
+            analysis["model_p_yes"] = quick_p_yes
+            analysis["model_p_no"] = 1.0 - quick_p_yes
+            analysis["projected_win_pct"] = (1.0 - quick_p_yes) * 100.0
+            analysis["quick_estimate"] = True  # Flag that this is a quick estimate
+
             analysis["rejection_reason"] = (
                 f"STRIKER: No lock feasible. observed={observed_max}, hourly={nws_hourly_max}, "
                 f"threshold={threshold}°F, settlement_sources={settlement_sources}"
@@ -5056,6 +5085,41 @@ class WinterSoldier:
             with concurrent.futures.ThreadPoolExecutor(max_workers=6) as pool:
                 results = pool.map(_analyze_one, candidates_to_analyze)
                 analyses = [r for r in results if r is not None]
+
+            # --- INTELLIGENCE BRIEF: Top 5 Candidates by Agent Analysis ---
+            # Show ALL analyzed candidates ranked by the agent's winning probability
+            # alongside the current Kalshi NO price — regardless of lock qualification.
+            brief_candidates = [a for a in analyses if a.get("projected_win_pct") is not None]
+            brief_candidates.sort(key=lambda x: -x.get("projected_win_pct", 0))
+            top5 = brief_candidates[:5]
+
+            if top5:
+                log.info(f"\n{'='*70}")
+                log.info(f"  WINTER SOLDIER INTELLIGENCE BRIEF — TOP {len(top5)} CANDIDATES")
+                log.info(f"{'='*70}")
+                log.info(f"  {'#':<4} {'TICKER':<28} {'AGENT WIN %':>12}  {'NO PRICE':>10}  {'STATUS'}")
+                log.info(f"  {'—'*4} {'—'*28} {'—'*12}  {'—'*10}  {'—'*20}")
+                for i, cand in enumerate(top5):
+                    ticker = cand.get("ticker", "???")
+                    win_pct = cand.get("projected_win_pct", 0)
+                    no_price = cand.get("no_price_cents", 0)
+                    is_quick = cand.get("quick_estimate", False)
+                    rec = cand.get("recommendation", "REJECT")
+                    lock_type = cand.get("striker_lock_type", "")
+                    if rec == "EXECUTE" and lock_type:
+                        status = f"LOCK [{lock_type}]"
+                    elif rec == "EXECUTE":
+                        status = "EXECUTE"
+                    elif is_quick:
+                        status = "NO LOCK"
+                    else:
+                        reason = cand.get("rejection_reason", "")
+                        # Truncate long reasons
+                        status = reason[:20] if reason else "REJECT"
+                    log.info(f"  {i+1:<4} {ticker:<28} {win_pct:>11.2f}%  {no_price:>8}c  {status}")
+                log.info(f"{'='*70}")
+            else:
+                log.info(f"\n  INTELLIGENCE BRIEF: No candidates had analyzable forecast data.")
 
             # --- Phase 6: Rank ALL candidates (NO + YES) ---
             log.info("\n[PHASE 6] Ranking all candidates across strategies...")
