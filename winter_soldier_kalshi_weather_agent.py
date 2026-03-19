@@ -1599,7 +1599,8 @@ class WeatherDataEngine:
             target_date = datetime.date.today().isoformat()
 
         results = {}
-        for model_name in models:
+
+        def _fetch_model(model_name):
             try:
                 url = "https://api.open-meteo.com/v1/forecast"
                 params = {
@@ -1620,20 +1621,21 @@ class WeatherDataEngine:
                     highs = daily.get("temperature_2m_max", [])
                     lows = daily.get("temperature_2m_min", [])
 
-                    # Find the target date's forecast
                     for i, d in enumerate(dates):
                         if d == target_date and i < len(highs):
-                            results[model_name] = {
+                            return model_name, {
                                 "high": highs[i],
                                 "low": lows[i] if i < len(lows) else None,
                                 "model": model_name,
                             }
-                            break
-
-                time.sleep(0.1)  # Rate limit courtesy
             except Exception as e:
                 log.debug(f"Multi-model forecast failed for {model_name}: {e}")
-                continue
+            return model_name, None
+
+        with concurrent.futures.ThreadPoolExecutor(max_workers=7) as pool:
+            for model_name, result in pool.map(_fetch_model, models):
+                if result is not None:
+                    results[model_name] = result
 
         if results:
             log.debug(f"  Multi-model forecasts for {city_code} on {target_date}: "
@@ -5203,29 +5205,40 @@ class WinterSoldier:
             if quick_count > 0:
                 log.info(f"\n  Running full deep analysis on {quick_count} of top 10 brief candidates "
                          f"for verification transparency...")
+
+                def _reanalyze_one(cand):
+                    try:
+                        clean_candidate = {k: v for k, v in cand.items()
+                                           if k not in ("quick_estimate", "model_p_yes",
+                                                        "model_p_no", "projected_win_pct",
+                                                        "recommendation", "rejection_reason")}
+                        # Reuse cached city forecasts from Phase 5a instead of re-fetching
+                        cc = cand.get("city_code", "")
+                        cached = city_forecast_cache.get(cc)
+                        full_result = self.analyzer._full_analysis(
+                            clean_candidate, cached,
+                            dict(clean_candidate, recommendation="REJECT", rejection_reason=None))
+                        if full_result and full_result.get("projected_win_pct") is not None:
+                            full_result["brief_reanalyzed"] = True
+                            return full_result
+                    except Exception as e:
+                        log.warning(f"  Re-analysis failed for {cand.get('ticker')}: {e}")
+                    return cand
+
                 reanalyzed = []
-                for cand in top10:
-                    if cand.get("quick_estimate", False):
-                        try:
-                            # Build a clean analysis dict from the original candidate data
-                            # and run full analysis (bypassing STRIKER fast-reject)
-                            clean_candidate = {k: v for k, v in cand.items()
-                                               if k not in ("quick_estimate", "model_p_yes",
-                                                            "model_p_no", "projected_win_pct",
-                                                            "recommendation", "rejection_reason")}
-                            full_result = self.analyzer._full_analysis(
-                                clean_candidate, None,
-                                dict(clean_candidate, recommendation="REJECT", rejection_reason=None))
-                            if full_result and full_result.get("projected_win_pct") is not None:
-                                full_result["brief_reanalyzed"] = True
-                                reanalyzed.append(full_result)
-                            else:
-                                reanalyzed.append(cand)
-                        except Exception as e:
-                            log.warning(f"  Re-analysis failed for {cand.get('ticker')}: {e}")
-                            reanalyzed.append(cand)
-                    else:
-                        reanalyzed.append(cand)
+                quick_cands = [c for c in top10 if c.get("quick_estimate", False)]
+                non_quick = [c for c in top10 if not c.get("quick_estimate", False)]
+
+                with concurrent.futures.ThreadPoolExecutor(max_workers=6) as pool:
+                    futures = {pool.submit(_reanalyze_one, c): i
+                               for i, c in enumerate(quick_cands)}
+                    reanalyzed_quick = [None] * len(quick_cands)
+                    for f in concurrent.futures.as_completed(futures):
+                        idx = futures[f]
+                        reanalyzed_quick[idx] = f.result()
+
+                # Merge back: non-quick stay as-is, quick get replaced
+                reanalyzed = non_quick + [r for r in reanalyzed_quick if r is not None]
                 top10 = reanalyzed
 
             # Re-sort all 10 by win % after full analysis, then take top 5
@@ -5234,242 +5247,7 @@ class WinterSoldier:
 
             # --- INTELLIGENCE BRIEF: Top 5 Candidates by Agent Analysis ---
             if top5:
-                log.info(f"\n{'='*70}")
-                log.info(f"  WINTER SOLDIER INTELLIGENCE BRIEF -- TOP {len(top5)} CANDIDATES")
-                log.info(f"{'='*70}")
-                log.info(f"  {'#':<4} {'TICKER':<28} {'AGENT WIN %':>12}  {'NO PRICE':>10}  {'STATUS'}")
-                log.info(f"  {'---':<4} {'---':<28} {'---':>12}  {'---':>10}  {'---':<20}")
-                for i, cand in enumerate(top5):
-                    ticker = cand.get("ticker", "???")
-                    win_pct = cand.get("projected_win_pct", 0)
-                    no_price = cand.get("no_price_cents", 0)
-                    rec = cand.get("recommendation", "REJECT")
-                    lock_type = cand.get("striker_lock_type", "")
-                    is_reanalyzed = cand.get("brief_reanalyzed", False)
-                    is_quick = cand.get("quick_estimate", False)
-                    if rec == "EXECUTE" and lock_type:
-                        status = f"LOCK [{lock_type}]"
-                    elif rec == "EXECUTE":
-                        status = "EXECUTE"
-                    elif is_quick or is_reanalyzed:
-                        status = "NOT A LOCK"
-                    else:
-                        reason = cand.get("rejection_reason", "")
-                        status = reason[:20] if reason else "NOT A LOCK"
-                    log.info(f"  {i+1:<4} {ticker:<28} {win_pct:>11.2f}%  {no_price:>8}c  {status}")
-                log.info(f"{'='*70}")
-
-                # === NEW: VERIFICATION REPORT BLOCK ===
-                for i, cand in enumerate(top5):
-                    ticker = cand.get("ticker", "???")
-                    win_pct = cand.get("projected_win_pct", 0)
-                    no_price = cand.get("no_price_cents", 0)
-                    is_quick = cand.get("quick_estimate", False)
-                    city_code = cand.get("city_code", "")
-                    city_name = CITY_CONFIG.get(city_code, {}).get("name", city_code)
-                    metric = cand.get("metric", "high")
-                    threshold = cand.get("threshold", 0)
-                    direction = cand.get("direction", "above")
-
-                    log.info(f"\n  VERIFICATION REPORT -- TICKER: {ticker}")
-                    log.info(f"  Agent Win % = {win_pct:.1f}  |  Kalshi NO = {no_price}c")
-                    log.info(f"  City: {city_name}  |  Metric: {metric}  |  "
-                             f"Threshold: {threshold}F ({direction})")
-                    log.info(f"  {'-'*60}")
-
-                    # Collect all data points and whether they were consumed
-                    data_points = []
-                    total_points = 0
-                    used_points = 0
-
-                    if is_quick:
-                        # Quick estimate path — only 3 data sources available
-                        log.info(f"  Analysis Type: QUICK ESTIMATE (no lock feasible)")
-                        nws_p = cand.get("model_p_yes")
-                        if nws_p is not None:
-                            # Quick estimate used NWS, hourly, VC — report what we can
-                            data_points.append(("NWS point forecast P(YES)", nws_p, True))
-                        log.info(f"  Note: Full GEV/bootstrap/MC not run (STRIKER fast-reject)")
-                    else:
-                        # Full analysis path — report every data source
-                        log.info(f"  Analysis Type: FULL DEEP ANALYSIS")
-
-                        # 1. GEV Historical
-                        gev_p = cand.get("gev_p_yes")
-                        if gev_p is not None:
-                            n_obs = cand.get("hist_n_obs", 0)
-                            h_mean = cand.get("hist_mean", 0)
-                            h_std = cand.get("hist_std", 0)
-                            h_min = cand.get("hist_min", 0)
-                            h_max = cand.get("hist_max", 0)
-                            data_points.append((
-                                f"GEV historical ({n_obs} obs, mean={h_mean:.1f}F, "
-                                f"std={h_std:.1f}F, range=[{h_min:.0f},{h_max:.0f}])",
-                                f"P(YES)={gev_p:.4%}", True, 3.0))
-                            total_points += 1
-                            used_points += 1
-                        else:
-                            data_points.append(("GEV historical", "N/A", False, 3.0))
-                            total_points += 1
-
-                        # 2. Bootstrap confidence
-                        bs_med = cand.get("bootstrap_p_median")
-                        bs_lo = cand.get("bootstrap_p_lower")
-                        bs_hi = cand.get("bootstrap_p_upper")
-                        if bs_med is not None:
-                            data_points.append((
-                                f"Bootstrap CI (1000 resamples)",
-                                f"median={bs_med:.4%}, 95%CI=[{bs_lo:.4%}, {bs_hi:.4%}]",
-                                True, None))
-                            total_points += 1
-                            used_points += 1
-                        else:
-                            data_points.append(("Bootstrap CI", "N/A", False, None))
-                            total_points += 1
-
-                        # 3. Ensemble Monte Carlo
-                        mc_p = cand.get("mc_p_yes")
-                        if mc_p is not None:
-                            data_points.append((
-                                "GFS 31-member ensemble MC",
-                                f"P(YES)={mc_p:.4%}", True, 2.0))
-                            total_points += 1
-                            used_points += 1
-                        else:
-                            data_points.append(("GFS ensemble MC", "N/A", False, 2.0))
-                            total_points += 1
-
-                        # 4. NWS hourly gridpoint
-                        nws_hr_p = cand.get("nws_hourly_p_yes")
-                        nws_hr_max = cand.get("nws_hourly_max")
-                        if nws_hr_p is not None:
-                            data_points.append((
-                                f"NWS hourly gridpoint (max={nws_hr_max:.1f}F)",
-                                f"P(YES)={nws_hr_p:.4%}", True, 2.5))
-                            total_points += 1
-                            used_points += 1
-                        else:
-                            data_points.append(("NWS hourly gridpoint", "N/A", False, 2.5))
-                            total_points += 1
-
-                        # 5. NWS point forecast
-                        nws_p = cand.get("nws_p_yes")
-                        if nws_p is not None:
-                            data_points.append((
-                                "NWS point forecast",
-                                f"P(YES)={nws_p:.4%}", True, 1.5))
-                            total_points += 1
-                            used_points += 1
-                        else:
-                            data_points.append(("NWS point forecast", "N/A", False, 1.5))
-                            total_points += 1
-
-                        # 6. Visual Crossing
-                        vc_p = cand.get("vc_p_yes")
-                        if vc_p is not None:
-                            data_points.append((
-                                "Visual Crossing forecast",
-                                f"P(YES)={vc_p:.4%}", True, 1.0))
-                            total_points += 1
-                            used_points += 1
-                        else:
-                            data_points.append(("Visual Crossing", "N/A", False, 1.0))
-                            total_points += 1
-
-                        # 7. Multi-model cross-check
-                        mm_count = cand.get("multi_model_count")
-                        mm_mean = cand.get("multi_model_mean")
-                        mm_spread = cand.get("multi_model_spread")
-                        if mm_count is not None:
-                            data_points.append((
-                                f"Multi-model ({mm_count} models, spread={mm_spread:.1f}F)",
-                                f"mean={mm_mean:.1f}F", True, None))
-                            total_points += 1
-                            used_points += 1
-                        else:
-                            data_points.append(("Multi-model consensus", "N/A", False, None))
-                            total_points += 1
-
-                        # 8. Station observations
-                        obs_max = cand.get("observed_max")
-                        if obs_max is not None:
-                            data_points.append((
-                                f"Station observed max",
-                                f"{obs_max:.1f}F", True, None))
-                            total_points += 1
-                            used_points += 1
-                        else:
-                            data_points.append(("Station observations", "N/A", False, None))
-                            total_points += 1
-
-                        # 9. Orderbook depth
-                        ob_depth = cand.get("orderbook_depth_no")
-                        if ob_depth is not None:
-                            data_points.append((
-                                "Orderbook depth (NO side)",
-                                f"{ob_depth} contracts", True, None))
-                            total_points += 1
-                            used_points += 1
-
-                        # 10. Time-to-settlement
-                        tts = cand.get("time_to_settlement_hours")
-                        if tts is not None:
-                            inside = "INSIDE" if tts < 16.7 else "outside"
-                            data_points.append((
-                                f"Time to settlement ({inside} convergence)",
-                                f"{tts:.1f}h", True, None))
-                            total_points += 1
-                            used_points += 1
-
-                    # Print data points
-                    log.info(f"  Data Points Analyzed ({used_points}/{total_points} used):")
-                    for dp in data_points:
-                        source = dp[0]
-                        value = dp[1]
-                        consumed = dp[2]
-                        weight = dp[3] if len(dp) > 3 else None
-                        mark = "[x]" if consumed else "[ ]"
-                        w_str = f"  (weight {weight:.1f})" if weight else ""
-                        log.info(f"    {mark} {source:<45} : {value}{w_str}")
-
-                    # Step-by-step win % calc (only for full analysis)
-                    if not is_quick:
-                        model_p_yes = cand.get("model_p_yes", 0)
-                        model_p_no = cand.get("model_p_no", 0)
-                        ev = cand.get("ev_after_fees")
-                        edge = cand.get("edge_pct")
-                        lock_type = cand.get("striker_lock_type", "")
-
-                        log.info(f"  Step-by-step Win % calc:")
-                        log.info(f"    1. Weighted avg P(YES)        = {model_p_yes:.4%}")
-                        log.info(f"    2. P(NO) = 1 - P(YES)        = {model_p_no:.4%}")
-                        log.info(f"    3. Projected Win %            = {win_pct:.2f}%")
-                        if lock_type:
-                            log.info(f"    4. STRIKER LOCK [{lock_type}]   = 100.00% (overridden)")
-                        if ev is not None:
-                            log.info(f"    EV after fees                 = {ev:.4f}")
-                        if edge is not None:
-                            log.info(f"    Edge vs market                = {abs(edge):.2%}")
-
-                    if used_points == total_points and total_points > 0:
-                        log.info(f"  [OK] ALL PULLED WEATHER DATA WAS CONSUMED")
-                    elif total_points > 0:
-                        log.info(f"  [!!] {total_points - used_points}/{total_points} data sources unavailable")
-
-                # === NEW: POST-TOP-5 BLACKLIST UPDATE ===
-                newly_blacklisted = []
-                for cand in top5:
-                    ticker = cand.get("ticker", "")
-                    win_pct = cand.get("projected_win_pct", 0)
-                    no_price = cand.get("no_price_cents", 0)
-                    if win_pct >= 99.9 and no_price >= 99 and ticker not in self.blacklist:
-                        self.blacklist.add(ticker)
-                        newly_blacklisted.append(ticker)
-                        log.info(f"\n  BLACKLISTED PERMANENTLY: {ticker}  "
-                                 f"(>=99.9% lock @ >={no_price}c NO)")
-                if newly_blacklisted:
-                    self._save_blacklist()
-
+                self._display_intelligence_brief(top5)
             else:
                 log.info(f"\n  INTELLIGENCE BRIEF: No candidates survived filtering.")
 
@@ -5519,7 +5297,7 @@ class WinterSoldier:
 
             # --- Phase 8: Signal calibration logging ---
             log.info("\n[PHASE 8] Logging signal calibration data...")
-            self._log_calibration_data()
+            self._log_calibration_data(city_forecast_cache if TRADE_MODE == "striker" else {})
 
             self._print_account_summary()
 
@@ -5531,30 +5309,41 @@ class WinterSoldier:
         duration = (cycle_end - cycle_start).total_seconds()
         log.info(f"\nCycle completed in {duration:.1f} seconds.")
 
-    def _log_calibration_data(self):
+    def _log_calibration_data(self, city_forecast_cache: Dict = None):
         """Log NWS forecast accuracy data for signal calibration.
 
         Now includes CLI (Daily Climate Report) data — the EXACT source
         Kalshi uses for market settlement (per CFTC filing Rule 100.19).
         This lets Killmonger track how his forecasts compare to the
         official settlement values.
+
+        Args:
+            city_forecast_cache: Optional dict of pre-fetched city forecasts from
+                Phase 5a to avoid redundant API calls.
         """
+        if city_forecast_cache is None:
+            city_forecast_cache = {}
         today = datetime.date.today().isoformat()
         yesterday = (datetime.date.today() - datetime.timedelta(days=1)).isoformat()
         for city_code in CITY_CONFIG:
             try:
-                # Get NWS point forecast
-                nws = self.weather.get_nws_forecast(city_code)
+                # Reuse cached forecasts from Phase 5a when available
+                cached = city_forecast_cache.get(city_code)
+                if cached:
+                    nws = cached.get("nws")
+                    hourly = cached.get("hourly")
+                    observations = cached.get("observations")
+                else:
+                    nws = self.weather.get_nws_forecast(city_code)
+                    hourly = self.weather.get_nws_hourly_forecast(city_code)
+                    observations = self.weather.get_nws_station_observations(city_code, hours=24)
+
                 nws_temp = nws.get("high") if nws else None
 
-                # Get NWS hourly max
-                hourly = self.weather.get_nws_hourly_forecast(city_code)
                 nws_hourly_max = None
                 if hourly and "daily_max" in hourly:
                     nws_hourly_max = hourly["daily_max"].get(today)
 
-                # Get station observation
-                observations = self.weather.get_nws_station_observations(city_code, hours=24)
                 observed = observations.get(today) if observations else None
 
                 # Get CLI report for YESTERDAY (CLI is the NWS Daily Climate Report)
@@ -5594,6 +5383,208 @@ class WinterSoldier:
             except Exception as e:
                 log.debug(f"  Calibration logging failed for {city_code}: {e}")
 
+    def _display_intelligence_brief(self, top5: list):
+        """Display the top 5 candidates in a clean, app-like terminal UI."""
+        W = 72  # total width
+        now_str = datetime.datetime.now(datetime.timezone.utc).strftime("%Y-%m-%d %H:%M UTC")
+
+        # ── Header ──
+        log.info("")
+        log.info(f"  ╔{'═' * (W - 4)}╗")
+        log.info(f"  ║{'WINTER SOLDIER — INTELLIGENCE BRIEF':^{W - 4}}║")
+        log.info(f"  ║{now_str:^{W - 4}}║")
+        log.info(f"  ╠{'═' * (W - 4)}╣")
+
+        # ── Leaderboard ──
+        hdr = f"  ║  {'#':<3} {'Ticker':<26} {'Win %':>8}  {'NO':>5}  {'Status':<14} ║"
+        log.info(hdr)
+        log.info(f"  ║{'─' * (W - 4)}║")
+        for i, cand in enumerate(top5):
+            ticker = cand.get("ticker", "???")[:25]
+            win_pct = cand.get("projected_win_pct", 0)
+            no_price = cand.get("no_price_cents", 0)
+            rec = cand.get("recommendation", "REJECT")
+            lock_type = cand.get("striker_lock_type", "")
+            is_quick = cand.get("quick_estimate", False)
+            is_reanalyzed = cand.get("brief_reanalyzed", False)
+
+            if rec == "EXECUTE" and lock_type:
+                status = f">> {lock_type} LOCK"
+            elif rec == "EXECUTE":
+                status = ">> EXECUTE"
+            elif is_quick or is_reanalyzed:
+                status = "  No Lock"
+            else:
+                status = "  No Lock"
+
+            # Win bar — visual gauge
+            bar_len = int(min(win_pct, 100) / 100 * 10)
+            bar = "█" * bar_len + "░" * (10 - bar_len)
+
+            row = (f"  ║  {i+1:<3} {ticker:<26} {win_pct:>7.1f}%  "
+                   f"{no_price:>4}c  {status:<14} ║")
+            log.info(row)
+            log.info(f"  ║      {bar}                                                ║")
+        log.info(f"  ╠{'═' * (W - 4)}╣")
+
+        # ── Detailed Cards ──
+        for i, cand in enumerate(top5):
+            ticker = cand.get("ticker", "???")
+            win_pct = cand.get("projected_win_pct", 0)
+            no_price = cand.get("no_price_cents", 0)
+            is_quick = cand.get("quick_estimate", False)
+            city_code = cand.get("city_code", "")
+            city_name = CITY_CONFIG.get(city_code, {}).get("name", city_code)
+            metric = cand.get("metric", "high")
+            threshold = cand.get("threshold", 0)
+            direction = cand.get("direction", "above")
+            lock_type = cand.get("striker_lock_type", "")
+            rec = cand.get("recommendation", "REJECT")
+
+            # Card header
+            if rec == "EXECUTE" and lock_type:
+                badge = f"  >> {lock_type} LOCK — GUARANTEED WIN <<"
+            elif is_quick:
+                badge = "  Quick Estimate"
+            else:
+                badge = "  Full Analysis"
+            log.info(f"  ║{f'  [{i+1}] {ticker}':─<{W - 4}}║")
+            log.info(f"  ║{badge:<{W - 4}}║")
+            log.info(f"  ║  {city_name}  |  {metric.upper()}  |  "
+                     f"Strike: {threshold}°F ({direction})"
+                     f"{' ' * max(0, W - 4 - len(f'  {city_name}  |  {metric.upper()}  |  Strike: {threshold}°F ({direction})'))}║")
+            log.info(f"  ║  Win: {win_pct:.1f}%  |  NO Price: {no_price}c  |  "
+                     f"Profit: {100 - no_price}c/contract"
+                     f"{' ' * max(0, W - 4 - len(f'  Win: {win_pct:.1f}%  |  NO Price: {no_price}c  |  Profit: {100 - no_price}c/contract'))}║")
+            log.info(f"  ║{'':─<{W - 4}}║")
+
+            if is_quick:
+                nws_p = cand.get("model_p_yes")
+                if nws_p is not None:
+                    log.info(f"  ║  NWS P(YES) = {nws_p:.4%}{' ' * max(0, W - 4 - len(f'  NWS P(YES) = {nws_p:.4%}'))}║")
+                log.info(f"  ║  (Fast estimate — full GEV/MC not required)"
+                         f"{' ' * max(0, W - 4 - len('  (Fast estimate — full GEV/MC not required)'))}║")
+            else:
+                # Data source rows
+                sources = []
+
+                gev_p = cand.get("gev_p_yes")
+                if gev_p is not None:
+                    n_obs = cand.get("hist_n_obs", 0)
+                    h_mean = cand.get("hist_mean", 0)
+                    sources.append(("GEV Historical", f"P(YES)={gev_p:.4%}", f"{n_obs} obs, mean={h_mean:.1f}°F", True))
+                else:
+                    sources.append(("GEV Historical", "—", "", False))
+
+                bs_med = cand.get("bootstrap_p_median")
+                bs_lo = cand.get("bootstrap_p_lower")
+                bs_hi = cand.get("bootstrap_p_upper")
+                if bs_med is not None:
+                    sources.append(("Bootstrap 95% CI", f"[{bs_lo:.4%} .. {bs_hi:.4%}]", f"median={bs_med:.4%}", True))
+                else:
+                    sources.append(("Bootstrap 95% CI", "—", "", False))
+
+                mc_p = cand.get("mc_p_yes")
+                if mc_p is not None:
+                    sources.append(("GFS Ensemble MC", f"P(YES)={mc_p:.4%}", "31 members", True))
+                else:
+                    sources.append(("GFS Ensemble MC", "—", "", False))
+
+                nws_hr_p = cand.get("nws_hourly_p_yes")
+                nws_hr_max = cand.get("nws_hourly_max")
+                if nws_hr_p is not None:
+                    sources.append(("NWS Hourly Grid", f"P(YES)={nws_hr_p:.4%}", f"max={nws_hr_max:.1f}°F", True))
+                else:
+                    sources.append(("NWS Hourly Grid", "—", "", False))
+
+                nws_p = cand.get("nws_p_yes")
+                if nws_p is not None:
+                    sources.append(("NWS Point Fcst", f"P(YES)={nws_p:.4%}", "", True))
+                else:
+                    sources.append(("NWS Point Fcst", "—", "", False))
+
+                vc_p = cand.get("vc_p_yes")
+                if vc_p is not None:
+                    sources.append(("Visual Crossing", f"P(YES)={vc_p:.4%}", "", True))
+                else:
+                    sources.append(("Visual Crossing", "—", "", False))
+
+                mm_count = cand.get("multi_model_count")
+                mm_mean = cand.get("multi_model_mean")
+                mm_spread = cand.get("multi_model_spread")
+                if mm_count is not None:
+                    sources.append(("Multi-Model", f"mean={mm_mean:.1f}°F", f"{mm_count} models, spread={mm_spread:.1f}°F", True))
+                else:
+                    sources.append(("Multi-Model", "—", "", False))
+
+                obs_max = cand.get("observed_max")
+                if obs_max is not None:
+                    sources.append(("Station Observed", f"{obs_max:.1f}°F", "live reading", True))
+                else:
+                    sources.append(("Station Observed", "—", "", False))
+
+                used = sum(1 for s in sources if s[3])
+                total = len(sources)
+                log.info(f"  ║  Data Sources ({used}/{total} active):{' ' * max(0, W - 4 - len(f'  Data Sources ({used}/{total} active):'))}║")
+
+                for name, value, detail, active in sources:
+                    icon = "●" if active else "○"
+                    detail_str = f"  {detail}" if detail else ""
+                    line = f"  {icon} {name:<18} {value}{detail_str}"
+                    log.info(f"  ║{line:<{W - 4}}║")
+
+                # Orderbook + TTS on one line
+                ob_depth = cand.get("orderbook_depth_no")
+                tts = cand.get("time_to_settlement_hours")
+                meta_parts = []
+                if ob_depth is not None:
+                    meta_parts.append(f"Book depth: {ob_depth}")
+                if tts is not None:
+                    convergence = "CONVERGING" if tts < 16.7 else "distant"
+                    meta_parts.append(f"Settlement: {tts:.1f}h ({convergence})")
+                if meta_parts:
+                    meta_line = f"  {' | '.join(meta_parts)}"
+                    log.info(f"  ║{meta_line:<{W - 4}}║")
+
+                # Win % derivation
+                model_p_yes = cand.get("model_p_yes", 0)
+                model_p_no = cand.get("model_p_no", 0)
+                ev = cand.get("ev_after_fees")
+                edge = cand.get("edge_pct")
+
+                log.info(f"  ║{'':─<{W - 4}}║")
+                calc1 = f"  P(YES)={model_p_yes:.4%}  ->  P(NO)={model_p_no:.4%}  ->  Win={win_pct:.1f}%"
+                log.info(f"  ║{calc1:<{W - 4}}║")
+                if lock_type:
+                    lock_line = f"  STRIKER {lock_type} LOCK  ->  Overridden to 100.00%"
+                    log.info(f"  ║{lock_line:<{W - 4}}║")
+                extras = []
+                if ev is not None:
+                    extras.append(f"EV={ev:.4f}")
+                if edge is not None:
+                    extras.append(f"Edge={abs(edge):.2%}")
+                if extras:
+                    ext_line = f"  {' | '.join(extras)}"
+                    log.info(f"  ║{ext_line:<{W - 4}}║")
+
+            log.info(f"  ║{' ' * (W - 4)}║")
+
+        # ── Footer ──
+        log.info(f"  ╚{'═' * (W - 4)}╝")
+
+        # Blacklist update
+        newly_blacklisted = []
+        for cand in top5:
+            ticker = cand.get("ticker", "")
+            win_pct = cand.get("projected_win_pct", 0)
+            no_price = cand.get("no_price_cents", 0)
+            if win_pct >= 99.9 and no_price >= 99 and ticker not in self.blacklist:
+                self.blacklist.add(ticker)
+                newly_blacklisted.append(ticker)
+                log.info(f"  Blacklisted: {ticker} (99c+ @ 99.9%+ lock)")
+        if newly_blacklisted:
+            self._save_blacklist()
+
     def _print_account_summary(self):
         """Print current account balance and P&L summary."""
         try:
@@ -5605,12 +5596,16 @@ class WinterSoldier:
             wins = sum(1 for t in all_trades if t.get("resolved_outcome") == "win")
             total = len(all_trades)
 
-            log.info(f"\n{'='*40}")
-            log.info(f"  ACCOUNT SUMMARY")
-            log.info(f"  Balance: ${balance_dollars:,.2f}")
-            log.info(f"  Resolved trades: {total} (W: {wins}, L: {total - wins})")
-            log.info(f"  Cumulative return: {total_return:+.1f}%")
-            log.info(f"{'='*40}")
+            win_rate = f"{wins / total * 100:.0f}%" if total > 0 else "N/A"
+            log.info(f"")
+            log.info(f"  ┌──────────────────────────────────────┐")
+            log.info(f"  │{'ACCOUNT SUMMARY':^38}│")
+            log.info(f"  ├──────────────────────────────────────┤")
+            log.info(f"  │  Balance        ${balance_dollars:>14,.2f}      │")
+            log.info(f"  │  Trades         {total:>6}  ({wins}W / {total - wins}L)   │")
+            log.info(f"  │  Win Rate       {win_rate:>14}      │")
+            log.info(f"  │  Return         {total_return:>+13.1f}%      │")
+            log.info(f"  └──────────────────────────────────────┘")
         except Exception as e:
             log.debug(f"Could not fetch account summary: {e}")
 
