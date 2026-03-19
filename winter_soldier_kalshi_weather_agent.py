@@ -697,7 +697,9 @@ class KalshiAPIClient:
         with open(pem_path, "rb") as f:
             pem_data = f.read()
         # Handle files that contain KALSHI_PRIVATE_KEY=<pem> format
-        if b"=" in pem_data.split(b"\n")[0] and b"BEGIN" not in pem_data.split(b"\n")[0]:
+        # e.g. "KALSHI_PRIVATE_KEY=-----BEGIN RSA PRIVATE KEY-----\n..."
+        first_line = pem_data.split(b"\n")[0]
+        if b"=" in first_line and not first_line.strip().startswith(b"-----"):
             pem_data = pem_data.split(b"=", 1)[1].strip()
         self.private_key = serialization.load_pem_private_key(pem_data, password=None)
 
@@ -5203,10 +5205,15 @@ class WinterSoldier:
                 log.error(f"Unhandled error in main loop: {e}")
                 log.error(traceback.format_exc())
 
-            # Intelligent sleep: burst-scan scheduler determines wait time
-            sleep_seconds, sleep_reason = self.burst_scheduler.get_sleep_duration(
-                default_cycle_minutes
-            )
+            # In STRIKER mode: always scan every 60 seconds for max throughput
+            # Burst windows no longer gate scan frequency — every second counts
+            if TRADE_MODE == "striker":
+                sleep_seconds = 60
+                sleep_reason = "STRIKER: 60s rapid-fire scan"
+            else:
+                sleep_seconds, sleep_reason = self.burst_scheduler.get_sleep_duration(
+                    default_cycle_minutes
+                )
             now_et = self.burst_scheduler.get_current_et()
             next_run_et = now_et + datetime.timedelta(seconds=sleep_seconds)
             log.info(f"\n  [{now_et.strftime('%I:%M %p ET')}] {sleep_reason}")
