@@ -695,7 +695,11 @@ class KalshiAPIClient:
                 "Generate API keys at: https://kalshi.com/account/settings -> API Keys"
             )
         with open(pem_path, "rb") as f:
-            self.private_key = serialization.load_pem_private_key(f.read(), password=None)
+            pem_data = f.read()
+        # Handle files that contain KALSHI_PRIVATE_KEY=<pem> format
+        if b"=" in pem_data.split(b"\n")[0] and b"BEGIN" not in pem_data.split(b"\n")[0]:
+            pem_data = pem_data.split(b"=", 1)[1].strip()
+        self.private_key = serialization.load_pem_private_key(pem_data, password=None)
 
         log.info(f"Kalshi API client initialized — env={env}, base={self.base_url}")
         if env == "prod":
