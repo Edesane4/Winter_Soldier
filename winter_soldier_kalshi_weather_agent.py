@@ -4735,13 +4735,16 @@ class WinterSoldier:
             log.info(f"   Lock types: OBSERVED | PHYSICS | SETTLEMENT")
             log.info(f"   Max heating rate: {STRIKER_MAX_HEATING_RATE_F_PER_HR}°F/hr + {STRIKER_SAFETY_BUFFER_F}°F safety")
             log.info(f"   Position: {STRIKER_MAX_POSITION_PCT:.0%}/lock | Max concurrent: {STRIKER_MAX_CONCURRENT}")
-            log.info(f"   Cycle: every {STRIKER_CYCLE_MINUTES} min | Trades/cycle: {STRIKER_MAX_TRADES_PER_CYCLE}")
+            log.info(f"   Cycle: every 60s (continuous rapid-fire) | Trades/cycle: {STRIKER_MAX_TRADES_PER_CYCLE}")
             log.info(f"   Strategy: Fire ONLY when outcome is mathematically impossible")
         else:
             log.info(f" Kelly Fraction: {KELLY_FRACTION_MULTIPLIER:.0%} | Max Position: {MAX_POSITION_PCT:.0%}")
             log.info(f" Max Concurrent Positions: {MAX_CONCURRENT_POSITIONS}")
         log.info(f" Lookahead Days: {LOOKAHEAD_DAYS}")
-        log.info(f" Burst-Scan: ACTIVE — scans 5min before / 10min after data updates")
+        if TRADE_MODE == "striker":
+            log.info(f" Burst-Scan: ALWAYS ON — STRIKER scans every 60s regardless of data windows")
+        else:
+            log.info(f" Burst-Scan: ACTIVE — scans every 60s during windows (5min before / 10min after data updates)")
         log.info(f" CLI Reports: ACTIVE — parsing Kalshi's exact settlement source (NWS Daily Climate Report)")
         log.info(" Initializing all systems...")
         log.info("=" * 70)
@@ -5209,7 +5212,7 @@ class WinterSoldier:
         data drops, while human traders are still checking their screens.
 
         Between burst windows, falls back to normal cycle intervals:
-          - Striker mode: every STRIKER_CYCLE_MINUTES (default 3 min)
+          - Striker mode: every 60 seconds (continuous rapid-fire)
           - Other modes: every DAILY_CYCLE_SLEEP_HOURS (default 6 hours)
 
         On startup, runs immediately (no initial delay).
@@ -5217,7 +5220,7 @@ class WinterSoldier:
         if TRADE_MODE == "striker":
             default_cycle_minutes = STRIKER_CYCLE_MINUTES
             log.info("\nWinter Soldier entering STRIKER autonomous loop.")
-            log.info(f"Default cycle: every {default_cycle_minutes} minutes (RAPID COMPOUNDING)")
+            log.info(f"Default cycle: every 60 seconds (RAPID COMPOUNDING)")
             log.info(f"Burst-scan: activates around weather data update times")
             log.info(f"Each cycle re-reads balance → wins compound automatically.")
             log.info("Press Ctrl+C to stop.\n")
@@ -5320,7 +5323,7 @@ def main():
     ║     SETTLEMENT— All sources unanimous, 20°F+ gap               ║
     ║                                                                ║
     ║   Safety: {STRIKER_MAX_HEATING_RATE_F_PER_HR}°F/hr max rate + {STRIKER_SAFETY_BUFFER_F}°F buffer             ║
-    ║   Deploy: {STRIKER_MAX_POSITION_PCT:.0%}/lock | {STRIKER_MAX_CONCURRENT} concurrent | {STRIKER_CYCLE_MINUTES}min cycles          ║
+    ║   Deploy: {STRIKER_MAX_POSITION_PCT:.0%}/lock | {STRIKER_MAX_CONCURRENT} concurrent | 60s cycles             ║
     ║   Cities: {len(CITY_CONFIG)} | Lookahead: {LOOKAHEAD_DAYS} days                              ║
     ║                                                                ║
     ║   The math says IMPOSSIBLE. Winter Soldier STRIKES.            ║
