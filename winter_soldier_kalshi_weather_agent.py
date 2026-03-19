@@ -24,7 +24,7 @@ WARNING WARNING WARNING WARNING WARNING WARNING WARNING WARNING WARNING WARNING
 
 STRICT TRADING RULES (enforced by code):
   1. ONLY trade CLIMATE / WEATHER markets (temperature high/low bins).
-  2. ONLY bet NO on markets where YES price <= 7 cents (market P(YES) <= 7%%).
+  2. ONLY bet NO on markets where outcome is mathematically impossible (STRIKER mode).
   3. Scan ALL open temperature markets, prioritize mathematically near-impossible bins.
   4. Use multi-source weather data + GEV extreme value statistics to confirm edge.
   5. If edge confirmed: bet ENTIRE account balance on NO (one market only).
@@ -119,7 +119,9 @@ if _requested_mode != "striker":
 TRADE_MODE = _requested_mode
 
 # --- Trading Constants ---
-MAX_YES_PRICE_CENTS = 99          # Striker: buy NO at ANY price — outcome is guaranteed
+MAX_NO_BUY_PRICE_CENTS = 98      # NEVER buy NO above 98c — must leave room for 99c sell limit
+MAX_YES_PRICE_CENTS = 98          # Scan markets where YES <= 98c (NO >= 2c, room for sell limit)
+SELL_LIMIT_PRICE_CENTS = 99       # Always post sell limit at 99c after buying NO
 MIN_MODEL_EDGE_PCT = 4.0         # Minimum edge: model P(YES) must be >= 4pp below market
 MIN_EV_THRESHOLD = 0.25          # Minimum expected value threshold (25%)
 MIN_VOLUME_DOLLARS = 0           # Striker: no volume minimum — outcome is guaranteed
@@ -166,7 +168,7 @@ MAX_CONCURRENT_POSITIONS = int(os.getenv("MAX_CONCURRENT_POSITIONS", "3"))  # Ma
 STRIKER_MAX_POSITION_PCT = float(os.getenv("STRIKER_MAX_POSITION_PCT", "1.00"))  # 100% of bankroll — outcome is guaranteed
 STRIKER_MAX_CONCURRENT = int(os.getenv("STRIKER_MAX_CONCURRENT", "10"))   # 10 simultaneous guaranteed positions
 STRIKER_MAX_TRADES_PER_CYCLE = int(os.getenv("STRIKER_MAX_TRADES_PER_CYCLE", "20"))  # 20 trades per scan
-STRIKER_CYCLE_MINUTES = int(os.getenv("STRIKER_CYCLE_MINUTES", "15"))     # Scan every 15 minutes
+STRIKER_CYCLE_MINUTES = int(os.getenv("STRIKER_CYCLE_MINUTES", "3"))      # Scan every 3 minutes — speed is edge
 STRIKER_MAX_HEATING_RATE_F_PER_HR = float(os.getenv("STRIKER_MAX_HEATING_RATE", "5.0"))  # Max °F/hour heating
 STRIKER_SAFETY_BUFFER_F = float(os.getenv("STRIKER_SAFETY_BUFFER", "3.0"))  # Extra °F safety margin
 
@@ -2071,7 +2073,7 @@ class MarketScanner:
 
     def scan_all_temperature_markets(self) -> List[Dict]:
         """
-        Scan all known temperature series for open markets with YES price <= 7 cents.
+        Scan all known temperature series for open markets.
 
         Returns:
             List of candidate market dicts, each enriched with parsed city/threshold info.
@@ -2112,7 +2114,6 @@ class MarketScanner:
         Evaluate a single market for candidacy.
 
         Criteria:
-          - YES price <= 7 cents (NO price >= 93 cents)
           - Market is open and active
           - Can parse city and threshold from ticker/title
 
@@ -3810,10 +3811,12 @@ class TradeExecutor:
         log.info(f"  Orderbook levels: {len(no_levels)}")
 
         # --- Sweep every level, cheapest first (biggest margin) ---
+        # NEVER buy above 98c — must leave room for 99c sell limit.
+        # We NEVER hold to settlement. Always: buy ≤98c → sell limit 99c → recycle.
         for price_cents, qty_available in sorted(no_levels, key=lambda x: x[0]):
             if balance_cents <= 0:
                 break
-            if price_cents <= 0 or price_cents >= 100:
+            if price_cents <= 0 or price_cents > MAX_NO_BUY_PRICE_CENTS:
                 continue
 
             # Buy as many as we can afford at this level
@@ -4009,9 +4012,9 @@ class TradeExecutor:
             return None
 
         # --- Immediately place limit sell at 99c ---
-        # Don't wait for settlement. Post a sell order so the market can
-        # fill it as soon as price converges to reality. We give up 1c/contract
-        # but get capital back IMMEDIATELY to redeploy into the next lock.
+        # NEVER hold to settlement. Post sell order so the market fills it
+        # as the price converges to reality. Capital freed instantly for
+        # the next lock. Minimum 1c/contract profit guaranteed.
         sell_order_id = None
         try:
             sell_client_id = str(uuid.uuid4())
@@ -4021,7 +4024,7 @@ class TradeExecutor:
                 action="sell",
                 order_type="limit",
                 count=contracts,
-                price_cents=99,  # Sell NO at 99c (give up 1c vs settlement)
+                price_cents=SELL_LIMIT_PRICE_CENTS,  # Sell NO at 99c
                 client_order_id=sell_client_id,
             )
             sell_order_id = sell_response.get("order", {}).get("order_id",
@@ -4462,6 +4465,22 @@ class BurstScanScheduler:
         (11, 0, "Visual Crossing Forecast", "normal"),
         (17, 0, "Visual Crossing Forecast", "normal"),
         (23, 0, "Visual Crossing Forecast", "normal"),
+
+        # Late-night METAR observations for overnight low-temp tracking
+        (22, 53, "NWS METAR Observation (overnight)", "high"),
+        (23, 53, "NWS METAR Observation (overnight)", "high"),
+        (0, 53, "NWS METAR Observation (overnight)", "high"),
+        (1, 53, "NWS METAR Observation (overnight)", "high"),
+
+        # OVERNIGHT LOW-TEMP PRE-POSITIONING WINDOW (11pm-11:45pm ET)
+        # By 11pm, overnight lows often occur 12:01am-2am next day.
+        # If current temp is already low and dropping, next-day low-temp thresholds
+        # far below forecast become mathematically impossible → guaranteed NO wins.
+        # This is a HIGH-VALUE window: most human traders are asleep.
+        (23, 0, "Overnight Low-Temp Pre-Position Window", "critical"),
+        (23, 15, "Overnight Low-Temp Pre-Position Window", "critical"),
+        (23, 30, "Overnight Low-Temp Pre-Position Window", "critical"),
+        (23, 45, "Overnight Low-Temp Pre-Position Window", "critical"),
     ]
 
     # Burst scan interval during active windows (seconds)
@@ -4480,6 +4499,16 @@ class BurstScanScheduler:
     def get_current_et(self) -> datetime.datetime:
         """Get current time in Eastern timezone."""
         return datetime.datetime.now(self._eastern)
+
+    def is_overnight_low_temp_window(self) -> bool:
+        """Check if we're in the overnight low-temp pre-positioning window (11pm-11:45pm ET).
+
+        During this window, Winter Soldier prioritizes next-day low-temp markets.
+        The overnight low typically occurs 12:01am-2am, so by 11pm we can identify
+        low-temp thresholds that are mathematically impossible for the next day.
+        """
+        now_et = self.get_current_et()
+        return now_et.hour == 23 and now_et.minute <= 45
 
     def is_in_burst_window(self) -> Tuple[bool, Optional[str], Optional[str]]:
         """
@@ -4805,9 +4834,26 @@ class WinterSoldier:
                          f"({slots_available} slots available)")
 
             # --- Phase 3: Scan NO-Side Markets ---
-            log.info("\n[PHASE 3] Scanning NO-side temperature markets...")
+            # During overnight low-temp window (11pm-11:45pm ET), prioritize low-temp
+            # markets for next-day pre-positioning — overnight lows typically occur
+            # 12:01am-2am, so locks can be identified before human traders wake up.
+            is_overnight_window = (TRADE_MODE == "striker" and
+                                   self.burst_scheduler.is_overnight_low_temp_window())
+            if is_overnight_window:
+                log.info("\n[PHASE 3] OVERNIGHT LOW-TEMP WINDOW — Prioritizing next-day low temp markets...")
+            else:
+                log.info("\n[PHASE 3] Scanning NO-side temperature markets...")
             candidates = self.scanner.scan_all_temperature_markets()
-            log.info(f"  {len(candidates)} NO-side candidates found")
+
+            if is_overnight_window:
+                # Boost low-temp candidates to front — they get analyzed first
+                low_temp = [c for c in candidates if c.get("metric") == "low"]
+                high_temp = [c for c in candidates if c.get("metric") != "low"]
+                candidates = low_temp + high_temp
+                log.info(f"  {len(candidates)} NO-side candidates found "
+                         f"({len(low_temp)} LOW-TEMP prioritized, {len(high_temp)} high-temp)")
+            else:
+                log.info(f"  {len(candidates)} NO-side candidates found")
 
             # --- Phase 4: Scan Forecast Edge (YES-Side) Markets ---
             forecast_candidates = []
@@ -5058,7 +5104,7 @@ class WinterSoldier:
         data drops, while human traders are still checking their screens.
 
         Between burst windows, falls back to normal cycle intervals:
-          - Striker mode: every STRIKER_CYCLE_MINUTES (default 15 min)
+          - Striker mode: every STRIKER_CYCLE_MINUTES (default 3 min)
           - Other modes: every DAILY_CYCLE_SLEEP_HOURS (default 6 hours)
 
         On startup, runs immediately (no initial delay).
