@@ -3280,8 +3280,16 @@ class DeepAnalysisEngine:
         analysis["model_p_yes"] = model_p_yes
         analysis["model_p_no"] = model_p_no
 
+        # --- Current Projected Winning Percentage ---
+        # This is the data-driven probability that our NO bet wins, calculated from
+        # ALL sources: GEV tail analysis, bootstrap confidence intervals, Monte Carlo
+        # ensemble, NWS point forecast, NWS hourly forecast, Visual Crossing, and
+        # multi-model consensus. For locked trades, this will be overridden to 100%.
+        analysis["projected_win_pct"] = model_p_no * 100.0
+
         log.info(f"  COMBINED MODEL P(YES) = {model_p_yes:.4%}")
         log.info(f"  COMBINED MODEL P(NO)  = {model_p_no:.4%}")
+        log.info(f"  >>> CURRENT PROJECTED WINNING %%: {analysis['projected_win_pct']:.4f}%% <<<")
 
         # --- Step 5b: Multi-Model Forecast Cross-Check (reuse prefetched data) ---
         multi_model = prefetched["multi_model"] if prefetched else self.weather.get_multi_model_forecast(city_code, target_date_str)
@@ -3391,6 +3399,7 @@ class DeepAnalysisEngine:
 
         if analysis["recommendation"] == "REJECT":
             log.info(f"  REJECTED: {analysis['rejection_reason']}")
+            log.info(f"  Current Projected Winning %%: {analysis.get('projected_win_pct', 0):.4f}%%")
 
         return analysis
 
@@ -3589,11 +3598,14 @@ class DeepAnalysisEngine:
         analysis["striker_roi_pct"] = roi_pct
         analysis["recommendation"] = "EXECUTE"
         analysis["trade_side"] = "no"
+        # LOCKED = mathematically impossible = 100% projected win
+        analysis["projected_win_pct"] = 100.0
 
         log.info(f"  ╔══════════════════════════════════════════════════════════╗")
         log.info(f"  ║  STRIKER LOCKED: {lock_type:>10}                            ║")
         log.info(f"  ║  Outcome: GUARANTEED NO — 100% WIN                      ║")
-        log.info(f"  ║  NO price: {no_price_cents}c → Profit: {profit_per_contract_cents}c/contract ({roi_pct:.2f}% ROI)  ║")
+        log.info(f"  ║  PROJECTED WINNING %%: 100.0000%%                         ║")
+        log.info(f"  ║  NO price: {no_price_cents}c → Profit: {profit_per_contract_cents}c/contract ({roi_pct:.2f}%% ROI)  ║")
         log.info(f"  ║  Fees: $0.00 (maker/limit order)                        ║")
         log.info(f"  ║  Position: up to {STRIKER_MAX_POSITION_PCT:.0%} of bankroll                    ║")
         log.info(f"  ╚══════════════════════════════════════════════════════════╝")
@@ -3641,9 +3653,23 @@ class DeepAnalysisEngine:
         executable = executable[:MAX_TRADES_PER_CYCLE]
 
         if executable:
+            log.info(f"\n  {'='*60}")
+            log.info(f"  RANKED CANDIDATES ({len(executable)} total):")
+            log.info(f"  {'='*60}")
+            for i, cand in enumerate(executable):
+                side = cand.get("trade_side", "no")
+                win_pct = cand.get("projected_win_pct", cand.get("model_p_no", 0) * 100.0)
+                lock_type = cand.get("striker_lock_type", "")
+                lock_label = f" [{lock_type}]" if lock_type else ""
+                log.info(f"  #{i+1}: {cand['ticker']} ({side.upper()}) — "
+                         f"Projected Win: {win_pct:.4f}%{lock_label} | "
+                         f"EV: {cand.get('ev_after_fees', 0):.4f}")
+
             best = executable[0]
             side = best.get("trade_side", "no")
-            log.info(f"\nBEST TRADE: {best['ticker']} ({side.upper()} side)")
+            best_win_pct = best.get("projected_win_pct", best.get("model_p_no", 0) * 100.0)
+            log.info(f"\n  >>> BEST TRADE: {best['ticker']} ({side.upper()} side)")
+            log.info(f"  >>> CURRENT PROJECTED WINNING %%: {best_win_pct:.4f}%%")
             log.info(f"  EV: {best['ev_after_fees']:.4f}")
             if side == "yes":
                 log.info(f"  Strategy: Forecast Edge (NWS accuracy={best.get('nws_accuracy', 0):.0%})")
@@ -3769,12 +3795,15 @@ class TradeExecutor:
         balance_cents = self.kalshi.get_balance()
         balance_dollars = balance_cents / 100.0
 
+        win_pct = analysis.get("projected_win_pct", 100.0)
+
         log.info(f"\n{'='*60}")
         log.info(f"WINTER SOLDIER STRIKER — {lock_type} LOCK — SWEEPING BOOK")
         log.info(f"{'='*60}")
         log.info(f"  Market: {ticker}")
         log.info(f"  Title: {analysis.get('title', 'N/A')}")
         log.info(f"  Lock: {analysis.get('striker_lock_reason', 'N/A')}")
+        log.info(f"  Current Projected Winning %%: {win_pct:.4f}%%")
         log.info(f"  CURRENT balance: ${balance_dollars:,.2f}")
 
         if balance_cents <= 0:
@@ -3859,11 +3888,12 @@ class TradeExecutor:
 
         log.info(f"\n  ╔══════════════════════════════════════════════════╗")
         log.info(f"  ║  BOOK SWEEP COMPLETE                             ║")
+        log.info(f"  ║  Projected Winning %%: {win_pct:>8.4f}%%                  ║")
         log.info(f"  ║  Contracts: {total_contracts:>6}                             ║")
         log.info(f"  ║  Avg NO price: {avg_price:>5.0f}c                           ║")
         log.info(f"  ║  Total cost: ${total_cost/100:>10,.2f}                     ║")
         log.info(f"  ║  GUARANTEED profit: ${total_guaranteed_profit/100:>10,.2f}           ║")
-        log.info(f"  ║  Return: +{compound_pct:.1f}%                               ║")
+        log.info(f"  ║  Return: +{compound_pct:.1f}%%                               ║")
         log.info(f"  ╚══════════════════════════════════════════════════╝")
 
         return last_trade_id
@@ -3979,10 +4009,13 @@ class TradeExecutor:
             order_id = order_response.get("order", {}).get("order_id",
                        order_response.get("order_id", "unknown"))
 
+            win_pct = analysis.get("projected_win_pct", analysis.get("model_p_no", 0) * 100.0)
+
             log.info(f"\n  *** WINTER SOLDIER EXECUTED ***")
             log.info(f"  *** {side.upper()} {ticker} at {price_cents}c ***")
             log.info(f"  *** Order ID: {order_id} ***")
             log.info(f"  *** {contracts} contracts x {price_cents}c = ${total_cost_cents/100:.2f} ***")
+            log.info(f"  *** PROJECTED WINNING %%: {win_pct:.4f}%% ***")
 
         except Exception as e:
             log.error(f"  ORDER PLACEMENT FAILED: {e}")
@@ -4076,6 +4109,7 @@ class TradeExecutor:
                 "forecast_edge_pct": analysis.get("forecast_edge_pct"),
                 "striker_lock_type": analysis.get("striker_lock_type"),
                 "striker_lock_reason": analysis.get("striker_lock_reason"),
+                "projected_win_pct": analysis.get("projected_win_pct"),
             }),
         })
 
@@ -4996,8 +5030,13 @@ class WinterSoldier:
             executed_count = 0
             for trade_candidate in trades_to_execute:
                 side = trade_candidate.get("trade_side", "no")
+                win_pct = trade_candidate.get("projected_win_pct",
+                          trade_candidate.get("model_p_no", 0) * 100.0)
+                lock_type = trade_candidate.get("striker_lock_type", "")
+                lock_label = f" [{lock_type} LOCK]" if lock_type else ""
                 log.info(f"\n  --- Trade {executed_count + 1}: "
                          f"{trade_candidate['ticker']} ({side.upper()}) ---")
+                log.info(f"  Current Projected Winning %%: {win_pct:.4f}%%{lock_label}")
 
                 trade_id = self.executor.execute_trade(trade_candidate)
                 if trade_id:
