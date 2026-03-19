@@ -365,14 +365,13 @@ def get_city_local_hour(city_code: str) -> int:
         # US DST: 2nd Sunday of March at 2am → 1st Sunday of November at 2am.
         now_utc = datetime.datetime.now(datetime.timezone.utc)
         year = now_utc.year
-        # 2nd Sunday of March
+        # 2nd Sunday of March at 2 AM local (= 7 AM UTC for EST)
         mar1 = datetime.date(year, 3, 1)
-        dst_start = mar1 + datetime.timedelta(days=(6 - mar1.weekday()) % 7 + 7)
-        # 1st Sunday of November
+        dst_start_date = mar1 + datetime.timedelta(days=(6 - mar1.weekday()) % 7 + 7)
+        # 1st Sunday of November at 2 AM local (= 6 AM UTC for EDT)
         nov1 = datetime.date(year, 11, 1)
-        dst_end = nov1 + datetime.timedelta(days=(6 - nov1.weekday()) % 7)
-        is_dst = dst_start <= now_utc.date() < dst_end
-        # Standard offsets (non-DST); add 1 hour during DST
+        dst_end_date = nov1 + datetime.timedelta(days=(6 - nov1.weekday()) % 7)
+        # Standard offsets (non-DST)
         std_offsets = {
             "America/New_York": -5, "America/Chicago": -6,
             "America/Denver": -7, "America/Los_Angeles": -8,
@@ -380,6 +379,15 @@ def get_city_local_hour(city_code: str) -> int:
         }
         no_dst_zones = {"America/Phoenix"}
         std = std_offsets.get(tz_name, -5)
+        # Compare against 2 AM local (= UTC + std offset) on transition days
+        # to avoid the off-by-one-hour error during the midnight-2AM window
+        dst_start_utc = datetime.datetime(dst_start_date.year, dst_start_date.month,
+                                           dst_start_date.day, 2 - std, 0,
+                                           tzinfo=datetime.timezone.utc)
+        dst_end_utc = datetime.datetime(dst_end_date.year, dst_end_date.month,
+                                         dst_end_date.day, 2 - (std + 1), 0,
+                                         tzinfo=datetime.timezone.utc)
+        is_dst = dst_start_utc <= now_utc < dst_end_utc
         offset = std + (1 if is_dst and tz_name not in no_dst_zones else 0)
         tz = datetime.timezone(datetime.timedelta(hours=offset))
     return datetime.datetime.now(tz).hour
@@ -630,9 +638,11 @@ class WinterSoldierDB:
         with self._lock:
             cursor = self.conn.cursor()
             cursor.execute(
-                """SELECT AVG(ABS(nws_error)) FROM signal_calibration
-                   WHERE city_code=? AND metric=? AND nws_error IS NOT NULL
-                   ORDER BY date DESC LIMIT ?""",
+                """SELECT AVG(abs_err) FROM (
+                       SELECT ABS(nws_error) AS abs_err FROM signal_calibration
+                       WHERE city_code=? AND metric=? AND nws_error IS NOT NULL
+                       ORDER BY date DESC LIMIT ?
+                   )""",
                 (city_code, metric, last_n)
             )
             row = cursor.fetchone()
@@ -662,10 +672,11 @@ class WinterSoldierDB:
                           trades: int = 1, tripped: bool = False):
         """Update daily P&L tracking.
 
-        P&L CENTS are additive and always correct (absolute dollar change).
-        P&L PERCENTAGE is derived from cents — NOT accumulated by addition,
-        which would be mathematically wrong for compounded returns.
-        The daily_pnl_pct field stores the latest snapshot, not a sum.
+        P&L CENTS are additive (absolute dollar change).
+        P&L PERCENTAGE is also additive here because the circuit breaker
+        needs the cumulative daily drawdown, not just the latest trade.
+        For a single day, additive approximation is close enough to
+        compounded and correctly trips the breaker on multiple losses.
         """
         self.conn.cursor().execute("""
             INSERT INTO circuit_breaker_log (date, daily_pnl_cents, daily_pnl_pct,
@@ -673,7 +684,7 @@ class WinterSoldierDB:
             VALUES (?, ?, ?, ?, ?)
             ON CONFLICT(date) DO UPDATE SET
                 daily_pnl_cents = daily_pnl_cents + excluded.daily_pnl_cents,
-                daily_pnl_pct = excluded.daily_pnl_pct,
+                daily_pnl_pct = daily_pnl_pct + excluded.daily_pnl_pct,
                 trades_today = trades_today + excluded.trades_today,
                 circuit_tripped = MAX(circuit_tripped, excluded.circuit_tripped)
         """, (date_str, pnl_cents, pnl_pct, trades, 1 if tripped else 0))
@@ -1178,7 +1189,7 @@ class WeatherDataEngine:
                 "end_date": end_date.isoformat(),
                 "daily": var,
                 "temperature_unit": "fahrenheit",
-                "timezone": "America/New_York",
+                "timezone": cfg.get("timezone", "America/New_York"),
             }
 
             resp = self.session.get(url, params=params, timeout=120)
@@ -1877,7 +1888,8 @@ class StatisticalEngine:
     def monte_carlo_probability(self, ensemble_temps: List[float],
                                  threshold: float,
                                  direction: str = "above",
-                                 n_simulations: int = 10000) -> float:
+                                 n_simulations: int = 10000,
+                                 clip: bool = True) -> float:
         """
         Compute P(YES) via dual approach: ensemble counting + Monte Carlo simulation.
 
@@ -1927,10 +1939,14 @@ class StatisticalEngine:
         # Ensemble counting is more trustworthy but coarser; MC is smoother for tails
         blended = 0.6 * count_p + 0.4 * mc_p
 
-        # --- CRITICAL: Clip to [0.05, 0.95] ---
-        # Never bet as if anything is 100% certain. Weather always has surprises.
-        # This safety measure prevents catastrophic losses from overconfident models.
-        return float(np.clip(blended, 0.05, 0.95))
+        # --- Safety clip to [0.05, 0.95] for non-striker modes ---
+        # Prevents catastrophic losses from overconfident models.
+        # In striker mode (clip=False), the raw blended value is returned so that
+        # settlement locks requiring model_p_yes < 0.5% are not blocked by
+        # the artificial 5% floor.
+        if clip:
+            return float(np.clip(blended, 0.05, 0.95))
+        return float(np.clip(blended, 0.0, 1.0))
 
     def bootstrap_confidence(self, temps: np.ndarray, threshold: float,
                               metric: str, direction: str = "above",
@@ -1965,7 +1981,8 @@ class StatisticalEngine:
                 shape, loc, scale = genextreme.fit(boot_sample if metric == "high" else -boot_sample)
                 if metric == "low":
                     loc = -loc
-                    shape = -shape
+                    # Do NOT negate shape — consistent with fit_gev(). Shape governs
+                    # tail heaviness and retains its sign after the negation transform.
                 p = self.compute_tail_probability(threshold, shape, loc, scale, metric, direction)
                 probabilities.append(p)
             except Exception:
@@ -2915,8 +2932,10 @@ class DeepAnalysisEngine:
             nws_temp = nws_result.get("high") if metric == "high" else nws_result.get("low")
 
         nws_hourly_max = None
-        if hourly_result and "daily_max" in hourly_result and target_date_str:
-            nws_hourly_max = hourly_result["daily_max"].get(target_date_str)
+        if hourly_result and target_date_str:
+            hourly_key = "daily_max" if metric == "high" else "daily_min"
+            if hourly_key in hourly_result:
+                nws_hourly_max = hourly_result[hourly_key].get(target_date_str)
 
         observed_max = None
         if obs_result and target_date_str:
@@ -3274,7 +3293,8 @@ class DeepAnalysisEngine:
 
                 if ensemble_temps:
                     mc_p_yes = self.stats.monte_carlo_probability(
-                        ensemble_temps, threshold, direction
+                        ensemble_temps, threshold, direction,
+                        clip=(TRADE_MODE != "striker"),
                     )
 
         analysis["mc_p_yes"] = mc_p_yes
@@ -3302,8 +3322,9 @@ class DeepAnalysisEngine:
         nws_hourly_max = None
         nws_hourly_p_yes = None
 
-        if hourly and "daily_max" in hourly and target_date_str:
-            nws_hourly_max = hourly["daily_max"].get(target_date_str)
+        hourly_key = "daily_max" if metric == "high" else "daily_min"
+        if hourly and hourly_key in hourly and target_date_str:
+            nws_hourly_max = hourly[hourly_key].get(target_date_str)
             if nws_hourly_max is not None:
                 # Hourly forecast is tighter — use ±2°F uncertainty
                 if direction == "above":
@@ -3446,7 +3467,7 @@ class DeepAnalysisEngine:
         # Fees: maker (limit orders) = FREE, taker (immediate) = max $0.0175/contract
         ev_per_contract = model_p_no * (1.0 - no_price) - model_p_yes * no_price
         ev_after_fees = ev_per_contract - KALSHI_FEE_PER_CONTRACT
-        edge_pct = (model_p_yes - market_p_yes) * -1  # How much lower our P(YES) is vs market
+        edge_pct = market_p_yes - model_p_yes  # Positive = market overestimates YES = edge for NO bet
 
         # Time-to-settlement EV boost (cpratim insight):
         # Trades within the convergence window (<16.7h) get a confidence boost
@@ -3573,18 +3594,31 @@ class DeepAnalysisEngine:
             current_hour = get_city_local_hour(city_code)
             peak_hour = get_peak_heating_hour(city_code)
 
-            if nws_hourly_max is not None:
+            # Use the LOWER of observed max and hourly forecast as the
+            # starting point — observed is ground truth, forecast is the
+            # optimistic ceiling. Using the lower catches more valid locks.
+            physics_base = nws_hourly_max
+            physics_label = "NWS hourly max"
+            if observed_max is not None and nws_hourly_max is not None:
+                if observed_max < nws_hourly_max:
+                    physics_base = observed_max
+                    physics_label = "observed max"
+            elif observed_max is not None:
+                physics_base = observed_max
+                physics_label = "observed max"
+
+            if physics_base is not None:
                 hours_left = max(0, peak_hour - current_hour)
-                max_possible = (nws_hourly_max +
+                max_possible = (physics_base +
                                 STRIKER_MAX_HEATING_RATE_F_PER_HR * hours_left +
                                 STRIKER_SAFETY_BUFFER_F)
 
                 if max_possible < threshold:
                     lock_type = "PHYSICS"
                     lock_reason = (
-                        f"NWS hourly max={nws_hourly_max}°F, strike={threshold}°F. "
+                        f"{physics_label}={physics_base}°F, strike={threshold}°F. "
                         f"Max possible={max_possible:.0f}°F "
-                        f"({nws_hourly_max} + {STRIKER_MAX_HEATING_RATE_F_PER_HR}°/h × "
+                        f"({physics_base} + {STRIKER_MAX_HEATING_RATE_F_PER_HR}°/h × "
                         f"{hours_left}h + {STRIKER_SAFETY_BUFFER_F}° buffer). "
                         f"City local hour={current_hour}, peak={peak_hour}. "
                         f"PHYSICS says NO."
@@ -3694,14 +3728,18 @@ class DeepAnalysisEngine:
         # LOCKED = mathematically impossible = 100% projected win
         analysis["projected_win_pct"] = 100.0
 
-        log.info(f"  ╔══════════════════════════════════════════════════════════╗")
-        log.info(f"  ║  STRIKER LOCKED: {lock_type:>10}                            ║")
-        log.info(f"  ║  Outcome: GUARANTEED NO — 100% WIN                      ║")
-        log.info(f"  ║  PROJECTED WINNING %%: 100.0000%%                         ║")
-        log.info(f"  ║  NO price: {no_price_cents}c → Profit: {profit_per_contract_cents}c/contract ({roi_pct:.2f}%% ROI)  ║")
-        log.info(f"  ║  Fees: $0.00 (maker/limit order)                        ║")
-        log.info(f"  ║  Position: up to {STRIKER_MAX_POSITION_PCT:.0%} of bankroll                    ║")
-        log.info(f"  ╚══════════════════════════════════════════════════════════╝")
+        _SIW = 56  # striker info box inner width
+        def _SL(t: str) -> str:
+            if len(t) > _SIW: t = t[:_SIW - 1] + "~"
+            return f"  ║{t:<{_SIW}}║"
+        log.info(f"  ╔{'═' * _SIW}╗")
+        log.info(_SL(f"  STRIKER LOCKED: {lock_type}"))
+        log.info(_SL(f"  Outcome: GUARANTEED NO — 100% WIN"))
+        log.info(_SL(f"  PROJECTED WINNING %: 100.0000%"))
+        log.info(_SL(f"  NO price: {no_price_cents}c → Profit: {profit_per_contract_cents}c ({roi_pct:.2f}% ROI)"))
+        log.info(_SL(f"  Fees: $0.00 (maker/limit order)"))
+        log.info(_SL(f"  Position: up to {STRIKER_MAX_POSITION_PCT:.0%} of bankroll"))
+        log.info(f"  ╚{'═' * _SIW}╝")
         log.info(f"  {lock_reason}")
 
         return analysis
@@ -3977,17 +4015,21 @@ class TradeExecutor:
             return None
 
         avg_price = total_cost / total_contracts if total_contracts else 0
-        compound_pct = (total_guaranteed_profit / (total_cost + total_guaranteed_profit)) * 100
+        compound_pct = (total_guaranteed_profit / total_cost) * 100 if total_cost > 0 else 0
 
-        log.info(f"\n  ╔══════════════════════════════════════════════════╗")
-        log.info(f"  ║  BOOK SWEEP COMPLETE                             ║")
-        log.info(f"  ║  Projected Winning %%: {win_pct:>8.4f}%%                  ║")
-        log.info(f"  ║  Contracts: {total_contracts:>6}                             ║")
-        log.info(f"  ║  Avg NO price: {avg_price:>5.0f}c                           ║")
-        log.info(f"  ║  Total cost: ${total_cost/100:>10,.2f}                     ║")
-        log.info(f"  ║  GUARANTEED profit: ${total_guaranteed_profit/100:>10,.2f}           ║")
-        log.info(f"  ║  Return: +{compound_pct:.1f}%%                               ║")
-        log.info(f"  ╚══════════════════════════════════════════════════╝")
+        _BIW = 48  # book sweep box inner width
+        def _BL(t: str) -> str:
+            if len(t) > _BIW: t = t[:_BIW - 1] + "~"
+            return f"  ║{t:<{_BIW}}║"
+        log.info(f"\n  ╔{'═' * _BIW}╗")
+        log.info(_BL(f"  BOOK SWEEP COMPLETE"))
+        log.info(_BL(f"  Projected Winning %: {win_pct:.4f}%"))
+        log.info(_BL(f"  Contracts: {total_contracts}"))
+        log.info(_BL(f"  Avg NO price: {avg_price:.0f}c"))
+        log.info(_BL(f"  Total cost: ${total_cost/100:,.2f}"))
+        log.info(_BL(f"  GUARANTEED profit: ${total_guaranteed_profit/100:,.2f}"))
+        log.info(_BL(f"  Return: +{compound_pct:.1f}%"))
+        log.info(f"  ╚{'═' * _BIW}╝")
 
         return last_trade_id
 
@@ -4435,11 +4477,12 @@ class ResolutionEngine:
             except (json.JSONDecodeError, TypeError):
                 notes = {}
 
-            # If we had a loss (YES occurred when we bet NO), it means the tail
-            # event was more likely than our model predicted. Adjust the GEV
-            # scale parameter upward (fatter tails).
-            if trade.get("resolved_outcome") == "loss":
-                # Get current params
+            # Bayesian scale adjustment: losses widen tails (+5%), wins
+            # shrink them slightly (-1%) so the model doesn't ratchet in
+            # one direction forever.  The asymmetry (5× stronger for losses)
+            # ensures rare tail events still dominate the update signal.
+            outcome = trade.get("resolved_outcome")
+            if outcome in ("win", "loss"):
                 target_date = trade.get("timestamp", "")[:10]
                 try:
                     month = int(target_date.split("-")[1]) if target_date else 1
@@ -4453,8 +4496,14 @@ class ResolutionEngine:
 
                 stored = self.db.get_gev_params(city_code, month, metric)
                 if stored:
-                    # Increase scale by 5% to account for observed tail event
-                    new_scale = stored["scale"] * 1.05
+                    if outcome == "loss":
+                        # Tail event occurred — fatten tails
+                        new_scale = stored["scale"] * 1.05
+                        label = "loss-adjusted +5%"
+                    else:
+                        # Win — gently shrink tails back toward MLE
+                        new_scale = stored["scale"] * 0.99
+                        label = "win-adjusted -1%"
                     self.db.save_gev_params(
                         city_code, month, metric,
                         stored["shape"], stored["loc"], new_scale,
@@ -4462,7 +4511,7 @@ class ResolutionEngine:
                     )
                     log.debug(
                         f"  Bayesian update: {city_code}/{month}/{metric} "
-                        f"scale {stored['scale']:.2f} -> {new_scale:.2f} (loss-adjusted)"
+                        f"scale {stored['scale']:.2f} -> {new_scale:.2f} ({label})"
                     )
 
 
@@ -5267,7 +5316,15 @@ class WinterSoldier:
                 slots = 1
             else:
                 slots = slots_available
-            trades_to_execute = ranked[:slots]
+            # Deduplicate: only one trade per ticker per cycle
+            seen_tickers: set = set()
+            deduped: list = []
+            for r in ranked[:slots]:
+                t = r.get("ticker", "")
+                if t not in seen_tickers:
+                    seen_tickers.add(t)
+                    deduped.append(r)
+            trades_to_execute = deduped
 
             log.info(f"\n[PHASE 7] EXECUTING {len(trades_to_execute)} TRADE(S)...")
             executed_count = 0
@@ -5596,7 +5653,11 @@ class WinterSoldier:
             balance_dollars = balance_cents / 100.0
 
             all_trades = self.db.get_all_resolved_trades()
-            total_return = sum(t.get("realized_return_pct", 0) for t in all_trades)
+            # Compounded return: Π(1 + r_i/100) - 1, expressed as a percentage
+            compounded = 1.0
+            for t in all_trades:
+                compounded *= (1.0 + t.get("realized_return_pct", 0) / 100.0)
+            total_return = (compounded - 1.0) * 100.0
             wins = sum(1 for t in all_trades if t.get("resolved_outcome") == "win")
             total = len(all_trades)
 
@@ -5674,8 +5735,8 @@ class WinterSoldier:
             # In STRIKER mode: always scan every 60 seconds for max throughput
             # Burst windows no longer gate scan frequency — every second counts
             if TRADE_MODE == "striker":
-                sleep_seconds = 60
-                sleep_reason = "STRIKER: 60s rapid-fire scan"
+                sleep_seconds = STRIKER_CYCLE_MINUTES * 60
+                sleep_reason = f"STRIKER: {STRIKER_CYCLE_MINUTES * 60}s rapid-fire scan"
             else:
                 sleep_seconds, sleep_reason = self.burst_scheduler.get_sleep_duration(
                     default_cycle_minutes
@@ -5730,43 +5791,51 @@ def main():
         "striker": "GUARANTEED WINS: Fire only on mathematical impossibility",
     }
 
+    _MIW = 64  # main banner inner width
+    def _ML(t: str) -> str:
+        if len(t) > _MIW: t = t[:_MIW - 1] + "~"
+        return f"    ║{t:<{_MIW}}║"
+
     if TRADE_MODE == "striker":
-        print(rf"""
-    ╔══════════════════════════════════════════════════════════════════╗
-    ║                                                                ║
-    ║   W I N T E R   S O L D I E R   —   S T R I K E R              ║
-    ║   Kalshi Weather Trading Agent v2.0                            ║
-    ║                                                                ║
-    ║   Mode: STRIKER — GUARANTEED WINS ONLY                         ║
-    ║   Fires ONLY when outcome is MATHEMATICALLY IMPOSSIBLE.        ║
-    ║                                                                ║
-    ║   Lock Types:                                                  ║
-    ║     OBSERVED  — Station confirms temp can't reach strike       ║
-    ║     PHYSICS   — Max heating rate proves impossibility           ║
-    ║     SETTLEMENT— All sources unanimous, 20°F+ gap               ║
-    ║                                                                ║
-    ║   Safety: {STRIKER_MAX_HEATING_RATE_F_PER_HR}°F/hr max rate + {STRIKER_SAFETY_BUFFER_F}°F buffer             ║
-    ║   Deploy: {STRIKER_MAX_POSITION_PCT:.0%}/lock | {STRIKER_MAX_CONCURRENT} concurrent | 60s cycles             ║
-    ║   Cities: {len(CITY_CONFIG)} | Lookahead: {LOOKAHEAD_DAYS} days                              ║
-    ║                                                                ║
-    ║   The math says IMPOSSIBLE. Winter Soldier STRIKES.            ║
-    ║                                                                ║
-    ╚══════════════════════════════════════════════════════════════════╝
-        """)
+        cycle_secs = STRIKER_CYCLE_MINUTES * 60
+        lines = [
+            f"    ╔{'═' * _MIW}╗",
+            _ML(""),
+            _ML("   W I N T E R   S O L D I E R   —   S T R I K E R"),
+            _ML("   Kalshi Weather Trading Agent v2.0"),
+            _ML(""),
+            _ML("   Mode: STRIKER — GUARANTEED WINS ONLY"),
+            _ML("   Fires ONLY when outcome is MATHEMATICALLY IMPOSSIBLE."),
+            _ML(""),
+            _ML("   Lock Types:"),
+            _ML("     OBSERVED  — Station confirms temp can't reach strike"),
+            _ML("     PHYSICS   — Max heating rate proves impossibility"),
+            _ML("     SETTLEMENT— All sources unanimous, 20°F+ gap"),
+            _ML(""),
+            _ML(f"   Safety: {STRIKER_MAX_HEATING_RATE_F_PER_HR}\u00b0F/hr max rate + {STRIKER_SAFETY_BUFFER_F}\u00b0F buffer"),
+            _ML(f"   Deploy: {STRIKER_MAX_POSITION_PCT:.0%}/lock | {STRIKER_MAX_CONCURRENT} concurrent | {cycle_secs}s cycles"),
+            _ML(f"   Cities: {len(CITY_CONFIG)} | Lookahead: {LOOKAHEAD_DAYS} days"),
+            _ML(""),
+            _ML("   The math says IMPOSSIBLE. Winter Soldier STRIKES."),
+            _ML(""),
+            f"    ╚{'═' * _MIW}╝",
+        ]
+        print("\n" + "\n".join(lines) + "\n")
     else:
-        print(rf"""
-    ╔══════════════════════════════════════════════════════════════════╗
-    ║                                                                ║
-    ║   W I N T E R   S O L D I E R                                  ║
-    ║   Kalshi Weather Trading Agent v2.0                            ║
-    ║                                                                ║
-    ║   Mode: {TRADE_MODE.upper():<20s}                              ║
-    ║   Strategy: {mode_desc.get(TRADE_MODE, 'balanced'):<50s} ║
-    ║   Kelly: {KELLY_FRACTION_MULTIPLIER:.0%} | Max Position: {MAX_POSITION_PCT:.0%} | Slots: {MAX_CONCURRENT_POSITIONS}          ║
-    ║   Cities: {len(CITY_CONFIG)} | Lookahead: {LOOKAHEAD_DAYS} days                              ║
-    ║                                                                ║
-    ╚══════════════════════════════════════════════════════════════════╝
-        """)
+        lines = [
+            f"    ╔{'═' * _MIW}╗",
+            _ML(""),
+            _ML("   W I N T E R   S O L D I E R"),
+            _ML("   Kalshi Weather Trading Agent v2.0"),
+            _ML(""),
+            _ML(f"   Mode: {TRADE_MODE.upper()}"),
+            _ML(f"   Strategy: {mode_desc.get(TRADE_MODE, 'balanced')}"),
+            _ML(f"   Kelly: {KELLY_FRACTION_MULTIPLIER:.0%} | Max Position: {MAX_POSITION_PCT:.0%} | Slots: {MAX_CONCURRENT_POSITIONS}"),
+            _ML(f"   Cities: {len(CITY_CONFIG)} | Lookahead: {LOOKAHEAD_DAYS} days"),
+            _ML(""),
+            f"    ╚{'═' * _MIW}╝",
+        ]
+        print("\n" + "\n".join(lines) + "\n")
 
     soldier = WinterSoldier()
 
