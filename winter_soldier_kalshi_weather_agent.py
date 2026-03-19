@@ -4763,6 +4763,10 @@ class WinterSoldier:
         )
         self.burst_scheduler = BurstScanScheduler()
 
+        # --- Startup Auth Check ---
+        # Verify Kalshi credentials immediately so the user gets fast feedback
+        self._verify_auth()
+
         log.info("All systems initialized. Winter Soldier is ACTIVE.")
 
         # Log upcoming burst windows on startup
@@ -4772,6 +4776,42 @@ class WinterSoldier:
             for w in upcoming[:8]:
                 log.info(f"    {w['time_et']} [{w['priority'].upper():>8s}] "
                          f"{w['source']} (in {w['minutes_until']}m)")
+
+    def _verify_auth(self):
+        """Test Kalshi API authentication at startup and exit with diagnostics on failure."""
+        log.info("Verifying Kalshi API credentials...")
+        try:
+            balance_cents = self.kalshi.get_balance()
+            balance_dollars = balance_cents / 100.0
+            log.info(f"  Auth OK — Account balance: ${balance_dollars:,.2f}")
+        except Exception as e:
+            error_str = str(e)
+            log.error("=" * 70)
+            log.error("  AUTHENTICATION FAILED — Cannot connect to Kalshi API")
+            log.error(f"  Error: {error_str}")
+            log.error("")
+            log.error("  Diagnostics:")
+            log.error(f"    KALSHI_ENV        = {KALSHI_ENV}")
+            log.error(f"    Base URL          = {self.kalshi.base_url}")
+            log.error(f"    API Key ID        = {KALSHI_API_KEY_ID[:8]}...{KALSHI_API_KEY_ID[-4:]}"
+                       if len(KALSHI_API_KEY_ID) > 12 else
+                       f"    API Key ID        = {KALSHI_API_KEY_ID}")
+            log.error(f"    PEM file          = {KALSHI_PRIVATE_KEY_PEM_PATH}")
+            # Check key type
+            key_type = type(self.kalshi.private_key).__name__
+            log.error(f"    Key type loaded   = {key_type}")
+            log.error("")
+            log.error("  Common fixes:")
+            log.error("    1. Ensure KALSHI_ENV matches where your API key was created")
+            log.error("       (prod keys won't work on demo, and vice versa)")
+            log.error("    2. Verify KALSHI_API_KEY_ID matches the Key ID on kalshi.com")
+            log.error("    3. Ensure kalshi_private_key.pem is the ORIGINAL key downloaded")
+            log.error("       when you created this API key (keys cannot be re-downloaded)")
+            log.error("    4. Try generating a NEW API key pair on kalshi.com")
+            log.error("    5. Ensure PEM file starts with -----BEGIN RSA PRIVATE KEY-----")
+            log.error("       (or -----BEGIN PRIVATE KEY-----) with no extra characters")
+            log.error("=" * 70)
+            sys.exit(1)
 
     def _validate_config(self):
         """Validate that all required configuration is present."""
