@@ -4467,20 +4467,35 @@ class BurstScanScheduler:
         (23, 0, "Visual Crossing Forecast", "normal"),
 
         # Late-night METAR observations for overnight low-temp tracking
+        # Covers full overnight period across all US timezones:
+        # EST lows ~12-2am ET | CST lows ~1-3am ET | MST lows ~2-4am ET | PST lows ~3-5am ET
         (22, 53, "NWS METAR Observation (overnight)", "high"),
         (23, 53, "NWS METAR Observation (overnight)", "high"),
         (0, 53, "NWS METAR Observation (overnight)", "high"),
         (1, 53, "NWS METAR Observation (overnight)", "high"),
+        (2, 53, "NWS METAR Observation (overnight)", "high"),
+        (3, 53, "NWS METAR Observation (overnight)", "high"),
+        (4, 53, "NWS METAR Observation (overnight)", "high"),
+        (5, 53, "NWS METAR Observation (overnight)", "high"),
 
-        # OVERNIGHT LOW-TEMP PRE-POSITIONING WINDOW (11pm-11:45pm ET)
-        # By 11pm, overnight lows often occur 12:01am-2am next day.
-        # If current temp is already low and dropping, next-day low-temp thresholds
-        # far below forecast become mathematically impossible → guaranteed NO wins.
-        # This is a HIGH-VALUE window: most human traders are asleep.
-        (23, 0, "Overnight Low-Temp Pre-Position Window", "critical"),
-        (23, 15, "Overnight Low-Temp Pre-Position Window", "critical"),
-        (23, 30, "Overnight Low-Temp Pre-Position Window", "critical"),
-        (23, 45, "Overnight Low-Temp Pre-Position Window", "critical"),
+        # OVERNIGHT LOW-TEMP PRE-POSITIONING WINDOWS
+        # Overnight lows are high-value compounding opportunities:
+        #   - EST cities (NYC, MIA): lows ~12:01am-2am ET → pre-position from 11pm ET
+        #   - CST cities (CHI): lows ~1am-3am ET → pre-position from midnight ET
+        #   - MST cities (DEN): lows ~2am-4am ET → pre-position from 1am ET
+        #   - PST cities (LAX): lows ~3am-5am ET → pre-position from 2am ET
+        # Most human traders are asleep — Winter Soldier runs non-stop.
+        # NO trades fire unless outcome is 100% mathematically guaranteed.
+        (23, 0, "Overnight Low-Temp Pre-Position (EST cities)", "critical"),
+        (23, 30, "Overnight Low-Temp Pre-Position (EST cities)", "critical"),
+        (0, 0, "Overnight Low-Temp Pre-Position (EST/CST cities)", "critical"),
+        (0, 30, "Overnight Low-Temp Pre-Position (CST cities)", "critical"),
+        (1, 0, "Overnight Low-Temp Pre-Position (CST/MST cities)", "critical"),
+        (1, 30, "Overnight Low-Temp Pre-Position (MST cities)", "critical"),
+        (2, 0, "Overnight Low-Temp Pre-Position (MST/PST cities)", "critical"),
+        (2, 30, "Overnight Low-Temp Pre-Position (PST cities)", "critical"),
+        (3, 0, "Overnight Low-Temp Pre-Position (PST cities)", "critical"),
+        (3, 30, "Overnight Low-Temp Pre-Position (PST cities)", "critical"),
     ]
 
     # Burst scan interval during active windows (seconds)
@@ -4501,14 +4516,19 @@ class BurstScanScheduler:
         return datetime.datetime.now(self._eastern)
 
     def is_overnight_low_temp_window(self) -> bool:
-        """Check if we're in the overnight low-temp pre-positioning window (11pm-11:45pm ET).
+        """Check if we're in the overnight low-temp pre-positioning window (11pm-5am ET).
 
-        During this window, Winter Soldier prioritizes next-day low-temp markets.
-        The overnight low typically occurs 12:01am-2am, so by 11pm we can identify
-        low-temp thresholds that are mathematically impossible for the next day.
+        Covers all US timezones — overnight lows happen at different times:
+          EST (NYC, MIA): ~12-2am ET → pre-position from 11pm ET
+          CST (CHI):      ~1-3am ET  → pre-position from midnight ET
+          MST (DEN):      ~2-4am ET  → pre-position from 1am ET
+          PST (LAX):      ~3-5am ET  → pre-position from 2am ET
+
+        During this window, low-temp markets are prioritized for scanning.
+        All standard lock requirements still apply — no trade fires unless 100% guaranteed.
         """
         now_et = self.get_current_et()
-        return now_et.hour == 23 and now_et.minute <= 45
+        return now_et.hour >= 23 or now_et.hour < 5
 
     def is_in_burst_window(self) -> Tuple[bool, Optional[str], Optional[str]]:
         """
@@ -4834,9 +4854,9 @@ class WinterSoldier:
                          f"({slots_available} slots available)")
 
             # --- Phase 3: Scan NO-Side Markets ---
-            # During overnight low-temp window (11pm-11:45pm ET), prioritize low-temp
-            # markets for next-day pre-positioning — overnight lows typically occur
-            # 12:01am-2am, so locks can be identified before human traders wake up.
+            # During overnight low-temp window (11pm-5am ET), prioritize low-temp
+            # markets across all US timezones — overnight lows create high-value
+            # compounding opportunities while human traders sleep.
             is_overnight_window = (TRADE_MODE == "striker" and
                                    self.burst_scheduler.is_overnight_low_temp_window())
             if is_overnight_window:
