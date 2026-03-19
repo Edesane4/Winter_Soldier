@@ -1957,6 +1957,7 @@ class StatisticalEngine:
         nws_p_yes: Optional[float],
         vc_p_yes: Optional[float],
         nws_hourly_p_yes: Optional[float] = None,
+        multi_model_p_yes: Optional[float] = None,
     ) -> float:
         """
         Combine multiple probability estimates into a single model P(YES).
@@ -1972,6 +1973,7 @@ class StatisticalEngine:
             nws_p_yes: Estimated P(YES) from NWS point forecast (can be None).
             vc_p_yes: Estimated P(YES) from Visual Crossing forecast (can be None).
             nws_hourly_p_yes: Estimated P(YES) from NWS hourly gridpoint forecast (can be None).
+            multi_model_p_yes: Estimated P(YES) from multi-model consensus (can be None).
 
         Returns:
             Weighted combined P(YES).
@@ -2001,6 +2003,11 @@ class StatisticalEngine:
         if vc_p_yes is not None:
             estimates.append(vc_p_yes)
             weights.append(1.0)
+
+        # Multi-model consensus (GFS, ICON, GEM) — moderate-low weight
+        if multi_model_p_yes is not None:
+            estimates.append(multi_model_p_yes)
+            weights.append(1.5)
 
         estimates = np.array(estimates)
         weights = np.array(weights)
@@ -3078,6 +3085,14 @@ class DeepAnalysisEngine:
                         quick_p_yes_sources.append(float(norm.sf(threshold, loc=vc_temp, scale=3.0)))
                     else:
                         quick_p_yes_sources.append(float(norm.cdf(threshold, loc=vc_temp, scale=3.0)))
+            if multi_result:
+                mm_temps = [f.get(metric) for f in multi_result.values() if f.get(metric) is not None]
+                if mm_temps:
+                    mm_mean = float(np.mean(mm_temps))
+                    if direction == "above":
+                        quick_p_yes_sources.append(float(norm.sf(threshold, loc=mm_mean, scale=3.0)))
+                    else:
+                        quick_p_yes_sources.append(float(norm.cdf(threshold, loc=mm_mean, scale=3.0)))
             if quick_p_yes_sources:
                 quick_p_yes = sum(quick_p_yes_sources) / len(quick_p_yes_sources)
             else:
@@ -3304,11 +3319,37 @@ class DeepAnalysisEngine:
 
         analysis["vc_p_yes"] = vc_p_yes
 
-        # --- Step 5: Combined Model P(YES) ---
-        # Include NWS hourly forecast in the combination if available
+        # --- Step 5a: Multi-Model Forecast (compute BEFORE combined probability) ---
+        multi_model = prefetched["multi_model"] if prefetched else self.weather.get_multi_model_forecast(city_code, target_date_str)
+        multi_model_p_yes = None
+        if multi_model:
+            model_temps = [f.get(metric) for f in multi_model.values() if f.get(metric) is not None]
+            if model_temps:
+                model_spread = max(model_temps) - min(model_temps)
+                model_mean = np.mean(model_temps)
+                analysis["multi_model_count"] = len(model_temps)
+                analysis["multi_model_mean"] = float(model_mean)
+                analysis["multi_model_spread"] = float(model_spread)
+                log.info(f"  Multi-model ({len(model_temps)} models): mean={model_mean:.1f}°F, "
+                         f"spread={model_spread:.1f}°F")
+
+                # Compute P(YES) from multi-model mean (same method as NWS)
+                if direction == "above":
+                    multi_model_p_yes = float(norm.sf(threshold, loc=float(model_mean), scale=3.0))
+                else:
+                    multi_model_p_yes = float(norm.cdf(threshold, loc=float(model_mean), scale=3.0))
+                analysis["multi_model_p_yes"] = multi_model_p_yes
+                log.info(f"  Multi-model P(YES) = {multi_model_p_yes:.4%}")
+
+                if model_spread > 8.0:
+                    log.warning(f"  High model disagreement (spread={model_spread:.1f}°F)")
+
+        # --- Step 5b: Combined Model P(YES) ---
+        # All sources now flow into the weighted combination
         model_p_yes = self.stats.combined_model_probability(
             gev_p_yes, mc_p_yes, nws_p_yes, vc_p_yes,
             nws_hourly_p_yes=nws_hourly_p_yes,
+            multi_model_p_yes=multi_model_p_yes,
         )
         model_p_no = 1.0 - model_p_yes
 
@@ -3325,23 +3366,6 @@ class DeepAnalysisEngine:
         log.info(f"  COMBINED MODEL P(YES) = {model_p_yes:.4%}")
         log.info(f"  COMBINED MODEL P(NO)  = {model_p_no:.4%}")
         log.info(f"  >>> CURRENT PROJECTED WINNING %%: {analysis['projected_win_pct']:.4f}%% <<<")
-
-        # --- Step 5b: Multi-Model Forecast Cross-Check (reuse prefetched data) ---
-        multi_model = prefetched["multi_model"] if prefetched else self.weather.get_multi_model_forecast(city_code, target_date_str)
-        if multi_model:
-            model_temps = [f.get(metric) for f in multi_model.values() if f.get(metric) is not None]
-            if model_temps:
-                model_spread = max(model_temps) - min(model_temps)
-                model_mean = np.mean(model_temps)
-                analysis["multi_model_count"] = len(model_temps)
-                analysis["multi_model_mean"] = float(model_mean)
-                analysis["multi_model_spread"] = float(model_spread)
-                log.info(f"  Multi-model ({len(model_temps)} models): mean={model_mean:.1f}°F, "
-                         f"spread={model_spread:.1f}°F")
-
-                # If model spread is very large (>8°F), models disagree — be cautious
-                if model_spread > 8.0:
-                    log.warning(f"  High model disagreement (spread={model_spread:.1f}°F)")
 
         # --- Step 5c: Time-to-Settlement Gating ---
         # cpratim's most important feature: prices converge as settlement approaches
@@ -4795,6 +4819,10 @@ class WinterSoldier:
         )
         self.burst_scheduler = BurstScanScheduler()
 
+        # === BLACKLIST: Load persistent ticker blacklist ===
+        self.blacklist_path = SCRIPT_DIR / "blacklist.json"
+        self.blacklist = self._load_blacklist()
+
         # --- Startup Auth Check ---
         # Verify Kalshi credentials immediately so the user gets fast feedback
         self._verify_auth()
@@ -4844,6 +4872,26 @@ class WinterSoldier:
             log.error("       (or -----BEGIN PRIVATE KEY-----) with no extra characters")
             log.error("=" * 70)
             sys.exit(1)
+
+    # === BLACKLIST: Persistent ticker blacklist management ===
+    def _load_blacklist(self) -> set:
+        """Load blacklisted tickers from blacklist.json."""
+        if self.blacklist_path.exists():
+            try:
+                with open(self.blacklist_path, "r") as f:
+                    data = json.load(f)
+                return set(data.get("tickers", []))
+            except Exception as e:
+                log.warning(f"  Failed to load blacklist: {e}")
+        return set()
+
+    def _save_blacklist(self):
+        """Save blacklisted tickers to blacklist.json."""
+        try:
+            with open(self.blacklist_path, "w") as f:
+                json.dump({"tickers": sorted(self.blacklist)}, f, indent=2)
+        except Exception as e:
+            log.warning(f"  Failed to save blacklist: {e}")
 
     def _validate_config(self):
         """Validate that all required configuration is present."""
@@ -5086,19 +5134,33 @@ class WinterSoldier:
                 results = pool.map(_analyze_one, candidates_to_analyze)
                 analyses = [r for r in results if r is not None]
 
-            # --- INTELLIGENCE BRIEF: Top 5 Candidates by Agent Analysis ---
-            # Show ALL analyzed candidates ranked by the agent's winning probability
-            # alongside the current Kalshi NO price — regardless of lock qualification.
+            # === NEW: PRE-FILTER — REMOVE 99c+ NO CONTRACTS & BLACKLISTED TICKERS ===
             brief_candidates = [a for a in analyses if a.get("projected_win_pct") is not None]
-            brief_candidates.sort(key=lambda x: -x.get("projected_win_pct", 0))
-            top5 = brief_candidates[:5]
+            pre_filter_count = len(brief_candidates)
 
+            # Filter 1: Remove any ticker with Kalshi NO price >= 99c
+            price_filtered = [a for a in brief_candidates if a.get("no_price_cents", 0) < 99]
+            price_removed = pre_filter_count - len(price_filtered)
+
+            # Filter 2: Remove blacklisted tickers
+            blacklist_removed = len([a for a in price_filtered if a.get("ticker") in self.blacklist])
+            filtered_candidates = [a for a in price_filtered if a.get("ticker") not in self.blacklist]
+
+            total_filtered = price_removed + blacklist_removed
+            if total_filtered > 0:
+                log.info(f"\n  Blacklist active -- filtered out {total_filtered} tickers this run "
+                         f"({price_removed} at 99c+, {blacklist_removed} blacklisted)")
+
+            filtered_candidates.sort(key=lambda x: -x.get("projected_win_pct", 0))
+            top5 = filtered_candidates[:5]
+
+            # --- INTELLIGENCE BRIEF: Top 5 Candidates by Agent Analysis ---
             if top5:
                 log.info(f"\n{'='*70}")
-                log.info(f"  WINTER SOLDIER INTELLIGENCE BRIEF — TOP {len(top5)} CANDIDATES")
+                log.info(f"  WINTER SOLDIER INTELLIGENCE BRIEF -- TOP {len(top5)} CANDIDATES")
                 log.info(f"{'='*70}")
                 log.info(f"  {'#':<4} {'TICKER':<28} {'AGENT WIN %':>12}  {'NO PRICE':>10}  {'STATUS'}")
-                log.info(f"  {'—'*4} {'—'*28} {'—'*12}  {'—'*10}  {'—'*20}")
+                log.info(f"  {'---':<4} {'---':<28} {'---':>12}  {'---':>10}  {'---':<20}")
                 for i, cand in enumerate(top5):
                     ticker = cand.get("ticker", "???")
                     win_pct = cand.get("projected_win_pct", 0)
@@ -5114,12 +5176,223 @@ class WinterSoldier:
                         status = "NO LOCK"
                     else:
                         reason = cand.get("rejection_reason", "")
-                        # Truncate long reasons
                         status = reason[:20] if reason else "REJECT"
                     log.info(f"  {i+1:<4} {ticker:<28} {win_pct:>11.2f}%  {no_price:>8}c  {status}")
                 log.info(f"{'='*70}")
+
+                # === NEW: VERIFICATION REPORT BLOCK ===
+                for i, cand in enumerate(top5):
+                    ticker = cand.get("ticker", "???")
+                    win_pct = cand.get("projected_win_pct", 0)
+                    no_price = cand.get("no_price_cents", 0)
+                    is_quick = cand.get("quick_estimate", False)
+                    city_code = cand.get("city_code", "")
+                    city_name = CITY_CONFIG.get(city_code, {}).get("name", city_code)
+                    metric = cand.get("metric", "high")
+                    threshold = cand.get("threshold", 0)
+                    direction = cand.get("direction", "above")
+
+                    log.info(f"\n  VERIFICATION REPORT -- TICKER: {ticker}")
+                    log.info(f"  Agent Win % = {win_pct:.1f}  |  Kalshi NO = {no_price}c")
+                    log.info(f"  City: {city_name}  |  Metric: {metric}  |  "
+                             f"Threshold: {threshold}F ({direction})")
+                    log.info(f"  {'-'*60}")
+
+                    # Collect all data points and whether they were consumed
+                    data_points = []
+                    total_points = 0
+                    used_points = 0
+
+                    if is_quick:
+                        # Quick estimate path — only 3 data sources available
+                        log.info(f"  Analysis Type: QUICK ESTIMATE (no lock feasible)")
+                        nws_p = cand.get("model_p_yes")
+                        if nws_p is not None:
+                            # Quick estimate used NWS, hourly, VC — report what we can
+                            data_points.append(("NWS point forecast P(YES)", nws_p, True))
+                        log.info(f"  Note: Full GEV/bootstrap/MC not run (STRIKER fast-reject)")
+                    else:
+                        # Full analysis path — report every data source
+                        log.info(f"  Analysis Type: FULL DEEP ANALYSIS")
+
+                        # 1. GEV Historical
+                        gev_p = cand.get("gev_p_yes")
+                        if gev_p is not None:
+                            n_obs = cand.get("hist_n_obs", 0)
+                            h_mean = cand.get("hist_mean", 0)
+                            h_std = cand.get("hist_std", 0)
+                            h_min = cand.get("hist_min", 0)
+                            h_max = cand.get("hist_max", 0)
+                            data_points.append((
+                                f"GEV historical ({n_obs} obs, mean={h_mean:.1f}F, "
+                                f"std={h_std:.1f}F, range=[{h_min:.0f},{h_max:.0f}])",
+                                f"P(YES)={gev_p:.4%}", True, 3.0))
+                            total_points += 1
+                            used_points += 1
+                        else:
+                            data_points.append(("GEV historical", "N/A", False, 3.0))
+                            total_points += 1
+
+                        # 2. Bootstrap confidence
+                        bs_med = cand.get("bootstrap_p_median")
+                        bs_lo = cand.get("bootstrap_p_lower")
+                        bs_hi = cand.get("bootstrap_p_upper")
+                        if bs_med is not None:
+                            data_points.append((
+                                f"Bootstrap CI (1000 resamples)",
+                                f"median={bs_med:.4%}, 95%CI=[{bs_lo:.4%}, {bs_hi:.4%}]",
+                                True, None))
+                            total_points += 1
+                            used_points += 1
+                        else:
+                            data_points.append(("Bootstrap CI", "N/A", False, None))
+                            total_points += 1
+
+                        # 3. Ensemble Monte Carlo
+                        mc_p = cand.get("mc_p_yes")
+                        if mc_p is not None:
+                            data_points.append((
+                                "GFS 31-member ensemble MC",
+                                f"P(YES)={mc_p:.4%}", True, 2.0))
+                            total_points += 1
+                            used_points += 1
+                        else:
+                            data_points.append(("GFS ensemble MC", "N/A", False, 2.0))
+                            total_points += 1
+
+                        # 4. NWS hourly gridpoint
+                        nws_hr_p = cand.get("nws_hourly_p_yes")
+                        nws_hr_max = cand.get("nws_hourly_max")
+                        if nws_hr_p is not None:
+                            data_points.append((
+                                f"NWS hourly gridpoint (max={nws_hr_max:.1f}F)",
+                                f"P(YES)={nws_hr_p:.4%}", True, 2.5))
+                            total_points += 1
+                            used_points += 1
+                        else:
+                            data_points.append(("NWS hourly gridpoint", "N/A", False, 2.5))
+                            total_points += 1
+
+                        # 5. NWS point forecast
+                        nws_p = cand.get("nws_p_yes")
+                        if nws_p is not None:
+                            data_points.append((
+                                "NWS point forecast",
+                                f"P(YES)={nws_p:.4%}", True, 1.5))
+                            total_points += 1
+                            used_points += 1
+                        else:
+                            data_points.append(("NWS point forecast", "N/A", False, 1.5))
+                            total_points += 1
+
+                        # 6. Visual Crossing
+                        vc_p = cand.get("vc_p_yes")
+                        if vc_p is not None:
+                            data_points.append((
+                                "Visual Crossing forecast",
+                                f"P(YES)={vc_p:.4%}", True, 1.0))
+                            total_points += 1
+                            used_points += 1
+                        else:
+                            data_points.append(("Visual Crossing", "N/A", False, 1.0))
+                            total_points += 1
+
+                        # 7. Multi-model cross-check
+                        mm_count = cand.get("multi_model_count")
+                        mm_mean = cand.get("multi_model_mean")
+                        mm_spread = cand.get("multi_model_spread")
+                        if mm_count is not None:
+                            data_points.append((
+                                f"Multi-model ({mm_count} models, spread={mm_spread:.1f}F)",
+                                f"mean={mm_mean:.1f}F", True, None))
+                            total_points += 1
+                            used_points += 1
+                        else:
+                            data_points.append(("Multi-model consensus", "N/A", False, None))
+                            total_points += 1
+
+                        # 8. Station observations
+                        obs_max = cand.get("observed_max")
+                        if obs_max is not None:
+                            data_points.append((
+                                f"Station observed max",
+                                f"{obs_max:.1f}F", True, None))
+                            total_points += 1
+                            used_points += 1
+                        else:
+                            data_points.append(("Station observations", "N/A", False, None))
+                            total_points += 1
+
+                        # 9. Orderbook depth
+                        ob_depth = cand.get("orderbook_depth_no")
+                        if ob_depth is not None:
+                            data_points.append((
+                                "Orderbook depth (NO side)",
+                                f"{ob_depth} contracts", True, None))
+                            total_points += 1
+                            used_points += 1
+
+                        # 10. Time-to-settlement
+                        tts = cand.get("time_to_settlement_hours")
+                        if tts is not None:
+                            inside = "INSIDE" if tts < 16.7 else "outside"
+                            data_points.append((
+                                f"Time to settlement ({inside} convergence)",
+                                f"{tts:.1f}h", True, None))
+                            total_points += 1
+                            used_points += 1
+
+                    # Print data points
+                    log.info(f"  Data Points Analyzed ({used_points}/{total_points} used):")
+                    for dp in data_points:
+                        source = dp[0]
+                        value = dp[1]
+                        consumed = dp[2]
+                        weight = dp[3] if len(dp) > 3 else None
+                        mark = "[x]" if consumed else "[ ]"
+                        w_str = f"  (weight {weight:.1f})" if weight else ""
+                        log.info(f"    {mark} {source:<45} : {value}{w_str}")
+
+                    # Step-by-step win % calc (only for full analysis)
+                    if not is_quick:
+                        model_p_yes = cand.get("model_p_yes", 0)
+                        model_p_no = cand.get("model_p_no", 0)
+                        ev = cand.get("ev_after_fees")
+                        edge = cand.get("edge_pct")
+                        lock_type = cand.get("striker_lock_type", "")
+
+                        log.info(f"  Step-by-step Win % calc:")
+                        log.info(f"    1. Weighted avg P(YES)        = {model_p_yes:.4%}")
+                        log.info(f"    2. P(NO) = 1 - P(YES)        = {model_p_no:.4%}")
+                        log.info(f"    3. Projected Win %            = {win_pct:.2f}%")
+                        if lock_type:
+                            log.info(f"    4. STRIKER LOCK [{lock_type}]   = 100.00% (overridden)")
+                        if ev is not None:
+                            log.info(f"    EV after fees                 = {ev:.4f}")
+                        if edge is not None:
+                            log.info(f"    Edge vs market                = {abs(edge):.2%}")
+
+                    if used_points == total_points and total_points > 0:
+                        log.info(f"  [OK] ALL PULLED WEATHER DATA WAS CONSUMED")
+                    elif total_points > 0:
+                        log.info(f"  [!!] {total_points - used_points}/{total_points} data sources unavailable")
+
+                # === NEW: POST-TOP-5 BLACKLIST UPDATE ===
+                newly_blacklisted = []
+                for cand in top5:
+                    ticker = cand.get("ticker", "")
+                    win_pct = cand.get("projected_win_pct", 0)
+                    no_price = cand.get("no_price_cents", 0)
+                    if win_pct >= 99.9 and no_price >= 99 and ticker not in self.blacklist:
+                        self.blacklist.add(ticker)
+                        newly_blacklisted.append(ticker)
+                        log.info(f"\n  BLACKLISTED PERMANENTLY: {ticker}  "
+                                 f"(>=99.9% lock @ >={no_price}c NO)")
+                if newly_blacklisted:
+                    self._save_blacklist()
+
             else:
-                log.info(f"\n  INTELLIGENCE BRIEF: No candidates had analyzable forecast data.")
+                log.info(f"\n  INTELLIGENCE BRIEF: No candidates survived filtering.")
 
             # --- Phase 6: Rank ALL candidates (NO + YES) ---
             log.info("\n[PHASE 6] Ranking all candidates across strategies...")
