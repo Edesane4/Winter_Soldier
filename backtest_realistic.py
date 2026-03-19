@@ -218,7 +218,7 @@ def run_realistic_backtest(num_days=14, starting_balance=100.0, seed=42):
     - Maker fees = $0
     - 10 cities × high + low markets
     - 3 daytime scans + 2 overnight scans
-    - 20 trades/cycle cap
+    - 20 markets/cycle cap (each market = full book sweep, not per-level)
     - ~30-40% of markets have impossible outcomes at any given scan
     - Partial fill modeling
     """
@@ -228,7 +228,6 @@ def run_realistic_backtest(num_days=14, starting_balance=100.0, seed=42):
     result = Result()
     balance_cents = int(starting_balance * 100)
     result.balance_history.append(balance_cents / 100.0)
-    active_positions = 0  # Track concurrent
 
     # Scans: 3 daytime (high temp) + 2 overnight (low temp)
     high_scan_hours = [12, 15, 17]
@@ -255,10 +254,10 @@ def run_realistic_backtest(num_days=14, starting_balance=100.0, seed=42):
         # OVERNIGHT LOW-TEMP SCANS (11pm-5am ET window)
         # ═══════════════════════════════════════════════════════
         for scan_hour in low_scan_hours:
-            cycle_trades = 0
+            markets_swept = 0  # Count MARKETS, not levels
 
             for city_code, weather in city_weather.items():
-                if cycle_trades >= STRIKER_MAX_TRADES_PER_CYCLE:
+                if markets_swept >= STRIKER_MAX_TRADES_PER_CYCLE:
                     break
 
                 cfg = CITIES[city_code]
@@ -284,7 +283,7 @@ def run_realistic_backtest(num_days=14, starting_balance=100.0, seed=42):
                 strikes = [mean_low + o for o in offsets]
 
                 for strike in strikes:
-                    if cycle_trades >= STRIKER_MAX_TRADES_PER_CYCLE:
+                    if markets_swept >= STRIKER_MAX_TRADES_PER_CYCLE:
                         break
 
                     # Is it IMPOSSIBLE for the low to reach this strike?
@@ -297,9 +296,10 @@ def run_realistic_backtest(num_days=14, starting_balance=100.0, seed=42):
                     if not book:
                         continue
 
+                    # This is ONE market — sweep the entire book
+                    markets_swept += 1
+
                     for no_price_cents, level_qty in book:
-                        if cycle_trades >= STRIKER_MAX_TRADES_PER_CYCLE:
-                            break
                         if balance_cents <= 0:
                             break
 
@@ -331,7 +331,6 @@ def run_realistic_backtest(num_days=14, starting_balance=100.0, seed=42):
 
                         day_result.low_trades += 1
                         day_result.pnl_cents += profit_cents
-                        cycle_trades += 1
 
                         result.trades.append(Trade(
                             day=day, scan_hour=scan_hour, city=city_code,
@@ -352,10 +351,10 @@ def run_realistic_backtest(num_days=14, starting_balance=100.0, seed=42):
         # DAYTIME HIGH-TEMP SCANS
         # ═══════════════════════════════════════════════════════
         for scan_hour in high_scan_hours:
-            cycle_trades = 0
+            markets_swept = 0  # Count MARKETS, not levels
 
             for city_code, weather in city_weather.items():
-                if cycle_trades >= STRIKER_MAX_TRADES_PER_CYCLE:
+                if markets_swept >= STRIKER_MAX_TRADES_PER_CYCLE:
                     break
 
                 cfg = CITIES[city_code]
@@ -377,7 +376,7 @@ def run_realistic_backtest(num_days=14, starting_balance=100.0, seed=42):
                 strikes = [mean_high + o for o in offsets]
 
                 for strike in strikes:
-                    if cycle_trades >= STRIKER_MAX_TRADES_PER_CYCLE:
+                    if markets_swept >= STRIKER_MAX_TRADES_PER_CYCLE:
                         break
 
                     if max_possible >= strike:
@@ -388,9 +387,10 @@ def run_realistic_backtest(num_days=14, starting_balance=100.0, seed=42):
                     if not book:
                         continue
 
+                    # This is ONE market — sweep the entire book
+                    markets_swept += 1
+
                     for no_price_cents, level_qty in book:
-                        if cycle_trades >= STRIKER_MAX_TRADES_PER_CYCLE:
-                            break
                         if balance_cents <= 0:
                             break
 
@@ -427,7 +427,6 @@ def run_realistic_backtest(num_days=14, starting_balance=100.0, seed=42):
 
                         day_result.high_trades += 1
                         day_result.pnl_cents += profit_cents
-                        cycle_trades += 1
 
                         result.trades.append(Trade(
                             day=day, scan_hour=scan_hour, city=city_code,
