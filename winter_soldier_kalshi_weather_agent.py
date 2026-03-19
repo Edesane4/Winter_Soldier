@@ -54,6 +54,7 @@ import logging
 import hashlib
 import datetime
 import calendar
+import threading
 import traceback
 import concurrent.futures
 from pathlib import Path
@@ -404,8 +405,9 @@ class WinterSoldierDB:
 
     def __init__(self, db_path: Path = DB_PATH):
         self.db_path = db_path
-        self.conn = sqlite3.connect(str(db_path))
+        self.conn = sqlite3.connect(str(db_path), check_same_thread=False)
         self.conn.row_factory = sqlite3.Row
+        self._lock = threading.Lock()
         self._create_tables()
         log.info(f"Database initialized at {db_path}")
 
@@ -556,26 +558,28 @@ class WinterSoldierDB:
     def save_gev_params(self, city_code: str, month: int, metric: str,
                         shape: float, loc: float, scale: float, n_obs: int):
         """Upsert GEV distribution parameters for a city/month/metric."""
-        self.conn.cursor().execute("""
-            INSERT INTO gev_params (city_code, month, metric, shape, loc, scale,
-                                     n_observations, last_updated)
-            VALUES (?, ?, ?, ?, ?, ?, ?, ?)
-            ON CONFLICT(city_code, month, metric) DO UPDATE SET
-                shape=excluded.shape, loc=excluded.loc, scale=excluded.scale,
-                n_observations=excluded.n_observations, last_updated=excluded.last_updated
-        """, (city_code, month, metric, shape, loc, scale, n_obs,
-              datetime.datetime.now(datetime.timezone.utc).isoformat()))
-        self.conn.commit()
+        with self._lock:
+            self.conn.cursor().execute("""
+                INSERT INTO gev_params (city_code, month, metric, shape, loc, scale,
+                                         n_observations, last_updated)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+                ON CONFLICT(city_code, month, metric) DO UPDATE SET
+                    shape=excluded.shape, loc=excluded.loc, scale=excluded.scale,
+                    n_observations=excluded.n_observations, last_updated=excluded.last_updated
+            """, (city_code, month, metric, shape, loc, scale, n_obs,
+                  datetime.datetime.now(datetime.timezone.utc).isoformat()))
+            self.conn.commit()
 
     def get_gev_params(self, city_code: str, month: int, metric: str) -> Optional[Dict]:
         """Retrieve stored GEV parameters if available."""
-        cursor = self.conn.cursor()
-        cursor.execute(
-            "SELECT * FROM gev_params WHERE city_code=? AND month=? AND metric=?",
-            (city_code, month, metric)
-        )
-        row = cursor.fetchone()
-        return dict(row) if row else None
+        with self._lock:
+            cursor = self.conn.cursor()
+            cursor.execute(
+                "SELECT * FROM gev_params WHERE city_code=? AND month=? AND metric=?",
+                (city_code, month, metric)
+            )
+            row = cursor.fetchone()
+            return dict(row) if row else None
 
     def log_learning(self, data: Dict):
         """Insert a daily learning log entry."""
@@ -603,15 +607,16 @@ class WinterSoldierDB:
         Get the average absolute NWS forecast error for a city/metric.
         Lower = more accurate. Returns None if no data.
         """
-        cursor = self.conn.cursor()
-        cursor.execute(
-            """SELECT AVG(ABS(nws_error)) FROM signal_calibration
-               WHERE city_code=? AND metric=? AND nws_error IS NOT NULL
-               ORDER BY date DESC LIMIT ?""",
-            (city_code, metric, last_n)
-        )
-        row = cursor.fetchone()
-        return float(row[0]) if row and row[0] is not None else None
+        with self._lock:
+            cursor = self.conn.cursor()
+            cursor.execute(
+                """SELECT AVG(ABS(nws_error)) FROM signal_calibration
+                   WHERE city_code=? AND metric=? AND nws_error IS NOT NULL
+                   ORDER BY date DESC LIMIT ?""",
+                (city_code, metric, last_n)
+            )
+            row = cursor.fetchone()
+            return float(row[0]) if row and row[0] is not None else None
 
     def get_daily_pnl(self, date_str: str = None) -> Dict:
         """Get or initialize daily P&L tracking for circuit breaker."""
