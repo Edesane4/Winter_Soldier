@@ -5154,6 +5154,41 @@ class WinterSoldier:
             filtered_candidates.sort(key=lambda x: -x.get("projected_win_pct", 0))
             top5 = filtered_candidates[:5]
 
+            # === DEEP-ANALYZE TOP 5 FOR INTELLIGENCE BRIEF ===
+            # STRIKER fast-rejects candidates that can't lock, but we still want
+            # full analysis visibility in the brief. Re-analyze any quick-estimated
+            # candidates through the full pipeline (GEV/bootstrap/MC/all sources).
+            quick_count = sum(1 for c in top5 if c.get("quick_estimate", False))
+            if quick_count > 0:
+                log.info(f"\n  Running full deep analysis on {quick_count} brief candidates "
+                         f"for verification transparency...")
+                reanalyzed_top5 = []
+                for cand in top5:
+                    if cand.get("quick_estimate", False):
+                        try:
+                            # Build a clean analysis dict from the original candidate data
+                            # and run full analysis (bypassing STRIKER fast-reject)
+                            clean_candidate = {k: v for k, v in cand.items()
+                                               if k not in ("quick_estimate", "model_p_yes",
+                                                            "model_p_no", "projected_win_pct",
+                                                            "recommendation", "rejection_reason")}
+                            full_result = self.analyzer._full_analysis(
+                                clean_candidate, None,
+                                dict(clean_candidate, recommendation="REJECT", rejection_reason=None))
+                            if full_result and full_result.get("projected_win_pct") is not None:
+                                full_result["brief_reanalyzed"] = True
+                                reanalyzed_top5.append(full_result)
+                            else:
+                                reanalyzed_top5.append(cand)
+                        except Exception as e:
+                            log.warning(f"  Re-analysis failed for {cand.get('ticker')}: {e}")
+                            reanalyzed_top5.append(cand)
+                    else:
+                        reanalyzed_top5.append(cand)
+                top5 = reanalyzed_top5
+                # Re-sort after full analysis updated win percentages
+                top5.sort(key=lambda x: -x.get("projected_win_pct", 0))
+
             # --- INTELLIGENCE BRIEF: Top 5 Candidates by Agent Analysis ---
             if top5:
                 log.info(f"\n{'='*70}")
