@@ -5385,20 +5385,30 @@ class WinterSoldier:
 
     def _display_intelligence_brief(self, top5: list):
         """Display the top 5 candidates in a clean, app-like terminal UI."""
-        W = 72  # total width
+        IW = 68  # inner width between the two ║ characters
+
+        def L(text: str) -> str:
+            """Pad or truncate text to exactly IW chars, wrap with ║."""
+            if len(text) > IW:
+                text = text[:IW - 1] + "~"
+            return f"  ║{text:<{IW}}║"
+
+        def sep(char: str = "─") -> str:
+            return f"  ║{char * IW}║"
+
         now_str = datetime.datetime.now(datetime.timezone.utc).strftime("%Y-%m-%d %H:%M UTC")
 
-        # ── Header ──
+        # ── Top Border + Header ──
         log.info("")
-        log.info(f"  ╔{'═' * (W - 4)}╗")
-        log.info(f"  ║{'WINTER SOLDIER — INTELLIGENCE BRIEF':^{W - 4}}║")
-        log.info(f"  ║{now_str:^{W - 4}}║")
-        log.info(f"  ╠{'═' * (W - 4)}╣")
+        log.info(f"  ╔{'═' * IW}╗")
+        log.info(L(f"{'WINTER SOLDIER — INTELLIGENCE BRIEF':^{IW}}"))
+        log.info(L(f"{now_str:^{IW}}"))
+        log.info(f"  ╠{'═' * IW}╣")
 
-        # ── Leaderboard ──
-        hdr = f"  ║  {'#':<3} {'Ticker':<26} {'Win %':>8}  {'NO':>5}  {'Status':<14} ║"
-        log.info(hdr)
-        log.info(f"  ║{'─' * (W - 4)}║")
+        # ── Leaderboard Table ──
+        log.info(L(f"  {'#':<3} {'Ticker':<26} {'Win %':>8}  {'NO':>5}  {'Status':<14}"))
+        log.info(sep("─"))
+
         for i, cand in enumerate(top5):
             ticker = cand.get("ticker", "???")[:25]
             win_pct = cand.get("projected_win_pct", 0)
@@ -5412,20 +5422,16 @@ class WinterSoldier:
                 status = f">> {lock_type} LOCK"
             elif rec == "EXECUTE":
                 status = ">> EXECUTE"
-            elif is_quick or is_reanalyzed:
-                status = "  No Lock"
             else:
                 status = "  No Lock"
 
-            # Win bar — visual gauge
             bar_len = int(min(win_pct, 100) / 100 * 10)
             bar = "█" * bar_len + "░" * (10 - bar_len)
 
-            row = (f"  ║  {i+1:<3} {ticker:<26} {win_pct:>7.1f}%  "
-                   f"{no_price:>4}c  {status:<14} ║")
-            log.info(row)
-            log.info(f"  ║      {bar}                                                ║")
-        log.info(f"  ╠{'═' * (W - 4)}╣")
+            log.info(L(f"  {i+1:<3} {ticker:<26} {win_pct:>7.1f}%  {no_price:>4}c  {status:<14}"))
+            log.info(L(f"      {bar}"))
+
+        log.info(f"  ╠{'═' * IW}╣")
 
         # ── Detailed Cards ──
         for i, cand in enumerate(top5):
@@ -5441,29 +5447,28 @@ class WinterSoldier:
             lock_type = cand.get("striker_lock_type", "")
             rec = cand.get("recommendation", "REJECT")
 
-            # Card header
+            # Card title bar
+            title = f"  [{i+1}] {ticker} "
+            log.info(f"  ║{title:─<{IW}}║")
+
+            # Badge
             if rec == "EXECUTE" and lock_type:
-                badge = f"  >> {lock_type} LOCK — GUARANTEED WIN <<"
+                log.info(L(f"  >> {lock_type} LOCK — GUARANTEED WIN <<"))
             elif is_quick:
-                badge = "  Quick Estimate"
+                log.info(L("  Quick Estimate"))
             else:
-                badge = "  Full Analysis"
-            log.info(f"  ║{f'  [{i+1}] {ticker}':─<{W - 4}}║")
-            log.info(f"  ║{badge:<{W - 4}}║")
-            log.info(f"  ║  {city_name}  |  {metric.upper()}  |  "
-                     f"Strike: {threshold}°F ({direction})"
-                     f"{' ' * max(0, W - 4 - len(f'  {city_name}  |  {metric.upper()}  |  Strike: {threshold}°F ({direction})'))}║")
-            log.info(f"  ║  Win: {win_pct:.1f}%  |  NO Price: {no_price}c  |  "
-                     f"Profit: {100 - no_price}c/contract"
-                     f"{' ' * max(0, W - 4 - len(f'  Win: {win_pct:.1f}%  |  NO Price: {no_price}c  |  Profit: {100 - no_price}c/contract'))}║")
-            log.info(f"  ║{'':─<{W - 4}}║")
+                log.info(L("  Full Analysis"))
+
+            # Location + market info
+            log.info(L(f"  {city_name}  |  {metric.upper()}  |  Strike: {threshold}\u00b0F ({direction})"))
+            log.info(L(f"  Win: {win_pct:.1f}%  |  NO Price: {no_price}c  |  Profit: {100 - no_price}c/contract"))
+            log.info(sep("─"))
 
             if is_quick:
                 nws_p = cand.get("model_p_yes")
                 if nws_p is not None:
-                    log.info(f"  ║  NWS P(YES) = {nws_p:.4%}{' ' * max(0, W - 4 - len(f'  NWS P(YES) = {nws_p:.4%}'))}║")
-                log.info(f"  ║  (Fast estimate — full GEV/MC not required)"
-                         f"{' ' * max(0, W - 4 - len('  (Fast estimate — full GEV/MC not required)'))}║")
+                    log.info(L(f"  NWS P(YES) = {nws_p:.4%}"))
+                log.info(L("  (Fast estimate — full GEV/MC not required)"))
             else:
                 # Data source rows
                 sources = []
@@ -5472,79 +5477,77 @@ class WinterSoldier:
                 if gev_p is not None:
                     n_obs = cand.get("hist_n_obs", 0)
                     h_mean = cand.get("hist_mean", 0)
-                    sources.append(("GEV Historical", f"P(YES)={gev_p:.4%}", f"{n_obs} obs, mean={h_mean:.1f}°F", True))
+                    sources.append(("GEV Historical", f"P(YES)={gev_p:.4%}", f"{n_obs} obs, mean={h_mean:.1f}\u00b0F", True))
                 else:
-                    sources.append(("GEV Historical", "—", "", False))
+                    sources.append(("GEV Historical", "\u2014", "", False))
 
                 bs_med = cand.get("bootstrap_p_median")
                 bs_lo = cand.get("bootstrap_p_lower")
                 bs_hi = cand.get("bootstrap_p_upper")
                 if bs_med is not None:
-                    sources.append(("Bootstrap 95% CI", f"[{bs_lo:.4%} .. {bs_hi:.4%}]", f"median={bs_med:.4%}", True))
+                    sources.append(("Bootstrap 95% CI", f"[{bs_lo:.4%}..{bs_hi:.4%}]", f"med={bs_med:.4%}", True))
                 else:
-                    sources.append(("Bootstrap 95% CI", "—", "", False))
+                    sources.append(("Bootstrap 95% CI", "\u2014", "", False))
 
                 mc_p = cand.get("mc_p_yes")
                 if mc_p is not None:
                     sources.append(("GFS Ensemble MC", f"P(YES)={mc_p:.4%}", "31 members", True))
                 else:
-                    sources.append(("GFS Ensemble MC", "—", "", False))
+                    sources.append(("GFS Ensemble MC", "\u2014", "", False))
 
                 nws_hr_p = cand.get("nws_hourly_p_yes")
                 nws_hr_max = cand.get("nws_hourly_max")
                 if nws_hr_p is not None:
-                    sources.append(("NWS Hourly Grid", f"P(YES)={nws_hr_p:.4%}", f"max={nws_hr_max:.1f}°F", True))
+                    sources.append(("NWS Hourly Grid", f"P(YES)={nws_hr_p:.4%}", f"max={nws_hr_max:.1f}\u00b0F", True))
                 else:
-                    sources.append(("NWS Hourly Grid", "—", "", False))
+                    sources.append(("NWS Hourly Grid", "\u2014", "", False))
 
                 nws_p = cand.get("nws_p_yes")
                 if nws_p is not None:
                     sources.append(("NWS Point Fcst", f"P(YES)={nws_p:.4%}", "", True))
                 else:
-                    sources.append(("NWS Point Fcst", "—", "", False))
+                    sources.append(("NWS Point Fcst", "\u2014", "", False))
 
                 vc_p = cand.get("vc_p_yes")
                 if vc_p is not None:
                     sources.append(("Visual Crossing", f"P(YES)={vc_p:.4%}", "", True))
                 else:
-                    sources.append(("Visual Crossing", "—", "", False))
+                    sources.append(("Visual Crossing", "\u2014", "", False))
 
                 mm_count = cand.get("multi_model_count")
                 mm_mean = cand.get("multi_model_mean")
                 mm_spread = cand.get("multi_model_spread")
                 if mm_count is not None:
-                    sources.append(("Multi-Model", f"mean={mm_mean:.1f}°F", f"{mm_count} models, spread={mm_spread:.1f}°F", True))
+                    sources.append(("Multi-Model", f"mean={mm_mean:.1f}\u00b0F", f"{mm_count}mdl spread={mm_spread:.1f}\u00b0F", True))
                 else:
-                    sources.append(("Multi-Model", "—", "", False))
+                    sources.append(("Multi-Model", "\u2014", "", False))
 
                 obs_max = cand.get("observed_max")
                 if obs_max is not None:
-                    sources.append(("Station Observed", f"{obs_max:.1f}°F", "live reading", True))
+                    sources.append(("Station Observed", f"{obs_max:.1f}\u00b0F", "live", True))
                 else:
-                    sources.append(("Station Observed", "—", "", False))
+                    sources.append(("Station Observed", "\u2014", "", False))
 
                 used = sum(1 for s in sources if s[3])
-                total = len(sources)
-                log.info(f"  ║  Data Sources ({used}/{total} active):{' ' * max(0, W - 4 - len(f'  Data Sources ({used}/{total} active):'))}║")
+                total_src = len(sources)
+                log.info(L(f"  Data Sources ({used}/{total_src} active):"))
 
                 for name, value, detail, active in sources:
-                    icon = "●" if active else "○"
+                    icon = "\u25cf" if active else "\u25cb"
                     detail_str = f"  {detail}" if detail else ""
-                    line = f"  {icon} {name:<18} {value}{detail_str}"
-                    log.info(f"  ║{line:<{W - 4}}║")
+                    log.info(L(f"    {icon} {name:<18}{value}{detail_str}"))
 
-                # Orderbook + TTS on one line
+                # Orderbook + TTS
                 ob_depth = cand.get("orderbook_depth_no")
                 tts = cand.get("time_to_settlement_hours")
                 meta_parts = []
                 if ob_depth is not None:
-                    meta_parts.append(f"Book depth: {ob_depth}")
+                    meta_parts.append(f"Book: {ob_depth}")
                 if tts is not None:
-                    convergence = "CONVERGING" if tts < 16.7 else "distant"
-                    meta_parts.append(f"Settlement: {tts:.1f}h ({convergence})")
+                    tag = "CONVERGING" if tts < 16.7 else "distant"
+                    meta_parts.append(f"Settlement: {tts:.1f}h ({tag})")
                 if meta_parts:
-                    meta_line = f"  {' | '.join(meta_parts)}"
-                    log.info(f"  ║{meta_line:<{W - 4}}║")
+                    log.info(L(f"  {' | '.join(meta_parts)}"))
 
                 # Win % derivation
                 model_p_yes = cand.get("model_p_yes", 0)
@@ -5552,25 +5555,26 @@ class WinterSoldier:
                 ev = cand.get("ev_after_fees")
                 edge = cand.get("edge_pct")
 
-                log.info(f"  ║{'':─<{W - 4}}║")
-                calc1 = f"  P(YES)={model_p_yes:.4%}  ->  P(NO)={model_p_no:.4%}  ->  Win={win_pct:.1f}%"
-                log.info(f"  ║{calc1:<{W - 4}}║")
+                log.info(sep("─"))
+                log.info(L(f"  P(YES)={model_p_yes:.4%}  ->  P(NO)={model_p_no:.4%}  ->  Win={win_pct:.1f}%"))
                 if lock_type:
-                    lock_line = f"  STRIKER {lock_type} LOCK  ->  Overridden to 100.00%"
-                    log.info(f"  ║{lock_line:<{W - 4}}║")
+                    log.info(L(f"  STRIKER {lock_type} LOCK  ->  Overridden to 100.00%"))
                 extras = []
                 if ev is not None:
                     extras.append(f"EV={ev:.4f}")
                 if edge is not None:
                     extras.append(f"Edge={abs(edge):.2%}")
                 if extras:
-                    ext_line = f"  {' | '.join(extras)}"
-                    log.info(f"  ║{ext_line:<{W - 4}}║")
+                    log.info(L(f"  {' | '.join(extras)}"))
 
-            log.info(f"  ║{' ' * (W - 4)}║")
+            log.info(L(""))
 
-        # ── Footer ──
-        log.info(f"  ╚{'═' * (W - 4)}╝")
+            # Divider between cards (but not after the last one)
+            if i < len(top5) - 1:
+                log.info(f"  ╠{'═' * IW}╣")
+
+        # ── Bottom Border ──
+        log.info(f"  ╚{'═' * IW}╝")
 
         # Blacklist update
         newly_blacklisted = []
@@ -5596,16 +5600,24 @@ class WinterSoldier:
             wins = sum(1 for t in all_trades if t.get("resolved_outcome") == "win")
             total = len(all_trades)
 
+            AW = 38  # account summary inner width
+
+            def A(text: str) -> str:
+                if len(text) > AW:
+                    text = text[:AW - 1] + "~"
+                return f"  │{text:<{AW}}│"
+
             win_rate = f"{wins / total * 100:.0f}%" if total > 0 else "N/A"
-            log.info(f"")
-            log.info(f"  ┌──────────────────────────────────────┐")
-            log.info(f"  │{'ACCOUNT SUMMARY':^38}│")
-            log.info(f"  ├──────────────────────────────────────┤")
-            log.info(f"  │  Balance        ${balance_dollars:>14,.2f}      │")
-            log.info(f"  │  Trades         {total:>6}  ({wins}W / {total - wins}L)   │")
-            log.info(f"  │  Win Rate       {win_rate:>14}      │")
-            log.info(f"  │  Return         {total_return:>+13.1f}%      │")
-            log.info(f"  └──────────────────────────────────────┘")
+            losses = total - wins
+            log.info("")
+            log.info(f"  ┌{'─' * AW}┐")
+            log.info(A(f"{'ACCOUNT SUMMARY':^{AW}}"))
+            log.info(f"  ├{'─' * AW}┤")
+            log.info(A(f"  Balance     ${balance_dollars:>14,.2f}"))
+            log.info(A(f"  Trades      {total:>6}  ({wins}W / {losses}L)"))
+            log.info(A(f"  Win Rate    {win_rate:>18}"))
+            log.info(A(f"  Return      {total_return:>+17.1f}%"))
+            log.info(f"  └{'─' * AW}┘")
         except Exception as e:
             log.debug(f"Could not fetch account summary: {e}")
 
