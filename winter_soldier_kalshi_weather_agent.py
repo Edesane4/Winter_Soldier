@@ -5152,18 +5152,19 @@ class WinterSoldier:
                          f"({price_removed} at 99c+, {blacklist_removed} blacklisted)")
 
             filtered_candidates.sort(key=lambda x: -x.get("projected_win_pct", 0))
-            top5 = filtered_candidates[:5]
+            top10 = filtered_candidates[:10]
 
-            # === DEEP-ANALYZE TOP 5 FOR INTELLIGENCE BRIEF ===
+            # === DEEP-ANALYZE TOP 10 FOR INTELLIGENCE BRIEF ===
             # STRIKER fast-rejects candidates that can't lock, but we still want
             # full analysis visibility in the brief. Re-analyze any quick-estimated
             # candidates through the full pipeline (GEV/bootstrap/MC/all sources).
-            quick_count = sum(1 for c in top5 if c.get("quick_estimate", False))
+            # We analyze 10, then take the top 5 after full analysis reranking.
+            quick_count = sum(1 for c in top10 if c.get("quick_estimate", False))
             if quick_count > 0:
-                log.info(f"\n  Running full deep analysis on {quick_count} brief candidates "
+                log.info(f"\n  Running full deep analysis on {quick_count} of top 10 brief candidates "
                          f"for verification transparency...")
-                reanalyzed_top5 = []
-                for cand in top5:
+                reanalyzed = []
+                for cand in top10:
                     if cand.get("quick_estimate", False):
                         try:
                             # Build a clean analysis dict from the original candidate data
@@ -5177,17 +5178,19 @@ class WinterSoldier:
                                 dict(clean_candidate, recommendation="REJECT", rejection_reason=None))
                             if full_result and full_result.get("projected_win_pct") is not None:
                                 full_result["brief_reanalyzed"] = True
-                                reanalyzed_top5.append(full_result)
+                                reanalyzed.append(full_result)
                             else:
-                                reanalyzed_top5.append(cand)
+                                reanalyzed.append(cand)
                         except Exception as e:
                             log.warning(f"  Re-analysis failed for {cand.get('ticker')}: {e}")
-                            reanalyzed_top5.append(cand)
+                            reanalyzed.append(cand)
                     else:
-                        reanalyzed_top5.append(cand)
-                top5 = reanalyzed_top5
-                # Re-sort after full analysis updated win percentages
-                top5.sort(key=lambda x: -x.get("projected_win_pct", 0))
+                        reanalyzed.append(cand)
+                top10 = reanalyzed
+
+            # Re-sort all 10 by win % after full analysis, then take top 5
+            top10.sort(key=lambda x: -x.get("projected_win_pct", 0))
+            top5 = top10[:5]
 
             # --- INTELLIGENCE BRIEF: Top 5 Candidates by Agent Analysis ---
             if top5:
@@ -5200,18 +5203,19 @@ class WinterSoldier:
                     ticker = cand.get("ticker", "???")
                     win_pct = cand.get("projected_win_pct", 0)
                     no_price = cand.get("no_price_cents", 0)
-                    is_quick = cand.get("quick_estimate", False)
                     rec = cand.get("recommendation", "REJECT")
                     lock_type = cand.get("striker_lock_type", "")
+                    is_reanalyzed = cand.get("brief_reanalyzed", False)
+                    is_quick = cand.get("quick_estimate", False)
                     if rec == "EXECUTE" and lock_type:
                         status = f"LOCK [{lock_type}]"
                     elif rec == "EXECUTE":
                         status = "EXECUTE"
-                    elif is_quick:
-                        status = "NO LOCK"
+                    elif is_quick or is_reanalyzed:
+                        status = "NOT A LOCK"
                     else:
                         reason = cand.get("rejection_reason", "")
-                        status = reason[:20] if reason else "REJECT"
+                        status = reason[:20] if reason else "NOT A LOCK"
                     log.info(f"  {i+1:<4} {ticker:<28} {win_pct:>11.2f}%  {no_price:>8}c  {status}")
                 log.info(f"{'='*70}")
 
