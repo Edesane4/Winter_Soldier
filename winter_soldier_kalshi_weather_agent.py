@@ -439,7 +439,6 @@ class WinterSoldierDB:
     def __init__(self, db_path: Path = DB_PATH):
         self.db_path = db_path
         self._local = threading.local()
-        self._lock = threading.Lock()
         self._create_tables()
         log.info(f"Database initialized at {db_path}")
 
@@ -447,12 +446,13 @@ class WinterSoldierDB:
     def conn(self) -> sqlite3.Connection:
         """Thread-local SQLite connection — each thread gets its own connection."""
         if not hasattr(self._local, 'conn') or self._local.conn is None:
-            self._local.conn = sqlite3.connect(str(self.db_path))
+            self._local.conn = sqlite3.connect(str(self.db_path), timeout=10)
             self._local.conn.row_factory = sqlite3.Row
-            # Crash safety: WAL mode + full sync prevents data loss on power failure
+            # WAL mode allows concurrent readers + single writer without blocking
             self._local.conn.execute("PRAGMA journal_mode=WAL")
             self._local.conn.execute("PRAGMA synchronous=NORMAL")
             self._local.conn.execute("PRAGMA foreign_keys=ON")
+            self._local.conn.execute("PRAGMA busy_timeout=5000")
         return self._local.conn
 
     def _create_tables(self):
@@ -558,27 +558,25 @@ class WinterSoldierDB:
         self.conn.commit()
 
     def log_trade(self, trade_data: Dict) -> int:
-        """Insert a new trade record and return its ID. Thread-safe."""
-        with self._lock:
-            cursor = self.conn.cursor()
-            columns = ", ".join(trade_data.keys())
-            placeholders = ", ".join(["?"] * len(trade_data))
-            cursor.execute(
-                f"INSERT INTO trades ({columns}) VALUES ({placeholders})",
-                list(trade_data.values())
-            )
-            self.conn.commit()
-            return cursor.lastrowid
+        """Insert a new trade record and return its ID. Thread-safe via WAL mode."""
+        cursor = self.conn.cursor()
+        columns = ", ".join(trade_data.keys())
+        placeholders = ", ".join(["?"] * len(trade_data))
+        cursor.execute(
+            f"INSERT INTO trades ({columns}) VALUES ({placeholders})",
+            list(trade_data.values())
+        )
+        self.conn.commit()
+        return cursor.lastrowid
 
     def update_trade(self, trade_id: int, updates: Dict):
-        """Update an existing trade record. Thread-safe."""
-        with self._lock:
-            set_clause = ", ".join([f"{k} = ?" for k in updates.keys()])
-            self.conn.cursor().execute(
-                f"UPDATE trades SET {set_clause} WHERE id = ?",
-                list(updates.values()) + [trade_id]
-            )
-            self.conn.commit()
+        """Update an existing trade record. Thread-safe via WAL mode."""
+        set_clause = ", ".join([f"{k} = ?" for k in updates.keys()])
+        self.conn.cursor().execute(
+            f"UPDATE trades SET {set_clause} WHERE id = ?",
+            list(updates.values()) + [trade_id]
+        )
+        self.conn.commit()
 
     def get_pending_trades(self) -> List[Dict]:
         """Get all trades that haven't resolved yet."""
@@ -604,28 +602,26 @@ class WinterSoldierDB:
     def save_gev_params(self, city_code: str, month: int, metric: str,
                         shape: float, loc: float, scale: float, n_obs: int):
         """Upsert GEV distribution parameters for a city/month/metric."""
-        with self._lock:
-            self.conn.cursor().execute("""
-                INSERT INTO gev_params (city_code, month, metric, shape, loc, scale,
-                                         n_observations, last_updated)
-                VALUES (?, ?, ?, ?, ?, ?, ?, ?)
-                ON CONFLICT(city_code, month, metric) DO UPDATE SET
-                    shape=excluded.shape, loc=excluded.loc, scale=excluded.scale,
-                    n_observations=excluded.n_observations, last_updated=excluded.last_updated
-            """, (city_code, month, metric, shape, loc, scale, n_obs,
-                  datetime.datetime.now(datetime.timezone.utc).isoformat()))
-            self.conn.commit()
+        self.conn.cursor().execute("""
+            INSERT INTO gev_params (city_code, month, metric, shape, loc, scale,
+                                     n_observations, last_updated)
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+            ON CONFLICT(city_code, month, metric) DO UPDATE SET
+                shape=excluded.shape, loc=excluded.loc, scale=excluded.scale,
+                n_observations=excluded.n_observations, last_updated=excluded.last_updated
+        """, (city_code, month, metric, shape, loc, scale, n_obs,
+              datetime.datetime.now(datetime.timezone.utc).isoformat()))
+        self.conn.commit()
 
     def get_gev_params(self, city_code: str, month: int, metric: str) -> Optional[Dict]:
         """Retrieve stored GEV parameters if available."""
-        with self._lock:
-            cursor = self.conn.cursor()
-            cursor.execute(
-                "SELECT * FROM gev_params WHERE city_code=? AND month=? AND metric=?",
-                (city_code, month, metric)
-            )
-            row = cursor.fetchone()
-            return dict(row) if row else None
+        cursor = self.conn.cursor()
+        cursor.execute(
+            "SELECT * FROM gev_params WHERE city_code=? AND month=? AND metric=?",
+            (city_code, month, metric)
+        )
+        row = cursor.fetchone()
+        return dict(row) if row else None
 
     def log_learning(self, data: Dict):
         """Insert a daily learning log entry."""
@@ -653,18 +649,17 @@ class WinterSoldierDB:
         Get the average absolute NWS forecast error for a city/metric.
         Lower = more accurate. Returns None if no data.
         """
-        with self._lock:
-            cursor = self.conn.cursor()
-            cursor.execute(
-                """SELECT AVG(abs_err) FROM (
-                       SELECT ABS(nws_error) AS abs_err FROM signal_calibration
-                       WHERE city_code=? AND metric=? AND nws_error IS NOT NULL
-                       ORDER BY date DESC LIMIT ?
-                   )""",
-                (city_code, metric, last_n)
-            )
-            row = cursor.fetchone()
-            return float(row[0]) if row and row[0] is not None else None
+        cursor = self.conn.cursor()
+        cursor.execute(
+            """SELECT AVG(abs_err) FROM (
+                   SELECT ABS(nws_error) AS abs_err FROM signal_calibration
+                   WHERE city_code=? AND metric=? AND nws_error IS NOT NULL
+                   ORDER BY date DESC LIMIT ?
+               )""",
+            (city_code, metric, last_n)
+        )
+        row = cursor.fetchone()
+        return float(row[0]) if row and row[0] is not None else None
 
     def get_daily_pnl(self, date_str: str = None) -> Dict:
         """Get or initialize daily P&L tracking for circuit breaker."""
