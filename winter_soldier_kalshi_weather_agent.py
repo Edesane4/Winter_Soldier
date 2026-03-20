@@ -1398,9 +1398,16 @@ class WeatherDataEngine:
             return None
 
     def _extract_daily_max_from_hourly(self, periods: List[Dict]) -> Dict[str, float]:
-        """Extract daily max temperature from hourly NWS forecast periods."""
+        """Extract daily max and min temperatures from hourly NWS forecast periods.
+
+        Also tracks whether each day's forecast covers the peak heating hours (12-18)
+        and overnight cooling hours (0-6). If coverage is partial, the max/min may be
+        artificially low/high and should not be trusted for lock decisions.
+        """
         daily_max: Dict[str, float] = {}
         daily_min: Dict[str, float] = {}
+        # Track which hours we have per date for coverage validation
+        daily_hours: Dict[str, set] = {}
 
         for period in periods:
             temp = period.get("temperature")
@@ -1412,19 +1419,48 @@ class WeatherDataEngine:
             if unit == "C":
                 temp = round(temp * 9 / 5 + 32)
 
-            # Extract date from startTime (ISO format: 2026-03-18T14:00:00-05:00)
+            # Extract date and hour from startTime (ISO format: 2026-03-18T14:00:00-05:00)
             start_time = period.get("startTime", "")
             date_str = start_time[:10] if len(start_time) >= 10 else None
             if not date_str:
                 continue
+
+            # Extract hour for coverage tracking
+            try:
+                hour = int(start_time[11:13]) if len(start_time) >= 13 else -1
+            except (ValueError, IndexError):
+                hour = -1
+            if hour >= 0:
+                if date_str not in daily_hours:
+                    daily_hours[date_str] = set()
+                daily_hours[date_str].add(hour)
 
             if date_str not in daily_max or temp > daily_max[date_str]:
                 daily_max[date_str] = float(temp)
             if date_str not in daily_min or temp < daily_min[date_str]:
                 daily_min[date_str] = float(temp)
 
-        # Return both max and min in a combined structure
-        return {"daily_max": daily_max, "daily_min": daily_min}
+        # Flag dates with incomplete coverage — if forecast doesn't include
+        # afternoon peak (12-18) or overnight low (0-6), the max/min is unreliable
+        partial_dates: Dict[str, str] = {}
+        for date_str, hours in daily_hours.items():
+            has_peak = any(h in hours for h in range(12, 19))      # 12 PM - 6 PM
+            has_overnight = any(h in hours for h in range(0, 7))   # 12 AM - 6 AM
+            if not has_peak:
+                partial_dates[date_str] = "missing_peak"
+                log.warning(
+                    f"  PARTIAL HOURLY: {date_str} missing afternoon peak hours (12-18). "
+                    f"daily_max={daily_max.get(date_str)}°F may be too low."
+                )
+            if not has_overnight:
+                partial_dates[date_str] = partial_dates.get(date_str, "") + "missing_overnight"
+                log.warning(
+                    f"  PARTIAL HOURLY: {date_str} missing overnight hours (0-6). "
+                    f"daily_min={daily_min.get(date_str)}°F may be too high."
+                )
+
+        # Return both max and min in a combined structure, with partial coverage flags
+        return {"daily_max": daily_max, "daily_min": daily_min, "partial_dates": partial_dates}
 
     def get_nws_station_observations(self, city_code: str,
                                       hours: int = 48) -> Optional[Dict[str, Dict[str, float]]]:
@@ -1500,7 +1536,10 @@ class WeatherDataEngine:
                         f"(expected ~24). Min={temps['min']}°F may be unreliable."
                     )
 
-            # Freshness check: warn if newest observation is > 3 hours old
+            # Freshness check: flag stale observations so consumers can reject them
+            # for lock decisions. A 6-hour-old "daily max" is missing the entire
+            # afternoon peak; a 4-hour-old "daily min" may be from before the coldest hour.
+            stale = False
             if newest_timestamp and len(newest_timestamp) >= 19:
                 try:
                     obs_time = datetime.datetime.fromisoformat(
@@ -1508,8 +1547,14 @@ class WeatherDataEngine:
                     age_hours = (datetime.datetime.now(datetime.timezone.utc) - obs_time).total_seconds() / 3600
                     if age_hours > 3.0:
                         log.warning(f"  STALE DATA: {station_id} newest observation is {age_hours:.1f}h old")
+                        stale = True
                 except Exception:
                     pass
+
+            # Tag each day's data with staleness so lock logic can reject stale obs
+            if stale:
+                for date_str in daily_temps:
+                    daily_temps[date_str]["stale"] = True
 
             return daily_temps if daily_temps else None
 
@@ -1718,6 +1763,12 @@ class WeatherDataEngine:
 
         results = {}
 
+        # Use the city's actual timezone — hardcoding "America/New_York" caused
+        # 3-4°F systematic bias for west coast cities (LA, SEA, PHX, DEN) because
+        # Open-Meteo computes daily max/min in the requested timezone. ET peak hours
+        # don't align with PT/MT peak hours, so the returned "daily max" is wrong.
+        city_tz = cfg.get("timezone", "America/New_York")
+
         def _fetch_model(model_name):
             try:
                 url = "https://api.open-meteo.com/v1/forecast"
@@ -1726,7 +1777,7 @@ class WeatherDataEngine:
                     "longitude": cfg["lon"],
                     "daily": "temperature_2m_max,temperature_2m_min",
                     "temperature_unit": "fahrenheit",
-                    "timezone": "America/New_York",
+                    "timezone": city_tz,
                     "forecast_days": LOOKAHEAD_DAYS,
                     "models": model_name,
                 }
@@ -3106,6 +3157,16 @@ class DeepAnalysisEngine:
             hourly_key = "daily_max" if metric == "high" else "daily_min"
             if hourly_key in hourly_result:
                 nws_hourly_max = hourly_result[hourly_key].get(target_date_str)
+            # Reject partial-day forecasts: if afternoon peak hours are missing,
+            # the daily_max is artificially low and could trigger false HIGH locks.
+            # If overnight hours are missing, daily_min is unreliable for LOW locks.
+            partial = hourly_result.get("partial_dates", {}).get(target_date_str, "")
+            if metric == "high" and "missing_peak" in partial and nws_hourly_max is not None:
+                log.warning(f"  Discarding partial hourly max={nws_hourly_max}°F (missing afternoon peak)")
+                nws_hourly_max = None
+            if metric == "low" and "missing_overnight" in partial and nws_hourly_max is not None:
+                log.warning(f"  Discarding partial hourly min={nws_hourly_max}°F (missing overnight hours)")
+                nws_hourly_max = None
 
         observed_max = None
         if obs_result and target_date_str:
@@ -3121,6 +3182,15 @@ class DeepAnalysisEngine:
                     log.warning(
                         f"  Discarding sparse obs min={observed_max}°F for {target_date_str} "
                         f"({day_obs.get('obs_count', 0)} readings < 12 required)"
+                    )
+                    observed_max = None
+                # Reject stale observations for lock decisions — a 3+ hour old
+                # "daily max" is missing the afternoon peak, and a stale "daily min"
+                # may be from before the coldest overnight hour.
+                if observed_max is not None and day_obs.get("stale"):
+                    log.warning(
+                        f"  Discarding stale obs {observed_max}°F for {target_date_str} "
+                        f"(newest reading >3h old — unreliable for lock decisions)"
                     )
                     observed_max = None
 
