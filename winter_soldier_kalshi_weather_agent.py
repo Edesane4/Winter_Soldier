@@ -171,6 +171,7 @@ STRIKER_MAX_CONCURRENT = int(os.getenv("STRIKER_MAX_CONCURRENT", "10"))   # 10 s
 STRIKER_MAX_TRADES_PER_CYCLE = int(os.getenv("STRIKER_MAX_TRADES_PER_CYCLE", "20"))  # 20 trades per scan
 STRIKER_CYCLE_MINUTES = int(os.getenv("STRIKER_CYCLE_MINUTES", "3"))      # Scan every 3 minutes — speed is edge
 STRIKER_MAX_HEATING_RATE_F_PER_HR = float(os.getenv("STRIKER_MAX_HEATING_RATE", "6.0"))  # Max °F/hour heating (record events can hit 6-7°F/hr)
+STRIKER_MAX_COOLING_RATE_F_PER_HR = float(os.getenv("STRIKER_MAX_COOLING_RATE", "3.0"))  # Max °F/hour cooling (radiative cooling rate)
 STRIKER_SAFETY_BUFFER_F = float(os.getenv("STRIKER_SAFETY_BUFFER", "5.0"))  # Extra °F safety margin (covers unusual weather patterns)
 
 # --- Forecast-vs-Market Edge (YES-side) Strategy ---
@@ -415,6 +416,16 @@ def get_peak_heating_hour(city_code: str) -> int:
         return 16  # 4 PM — shoulder seasons
     else:
         return 17  # 5 PM — summer
+
+
+def get_min_cooling_hour(city_code: str) -> int:
+    """
+    Get the hour by which minimum temperature is reached (end of cooling period).
+
+    Temperatures drop overnight and reach their minimum around 5-6 AM local time,
+    just before sunrise. After this hour, temps start rising — no further cooling.
+    """
+    return 5  # 5 AM — conservative: cooling stops by dawn
 
 
 # ============================================================================
@@ -2944,47 +2955,85 @@ class DeepAnalysisEngine:
         # Check if observed temp already exceeds threshold (can't sell NO)
         if direction == "above" and observed_max is not None and observed_max >= threshold:
             return None  # Observed already exceeded — NO loses
+        # For LOW markets: if observed min already dropped to/below threshold, YES wins → NO loses
+        if direction == "below" and observed_max is not None and observed_max <= threshold:
+            return None  # Observed min already hit strike — NO loses
 
         # For striker mode: check if any lock could trigger
-        if TRADE_MODE == "striker" and direction == "above":
+        if TRADE_MODE == "striker":
             could_lock = False
             is_today = (target_date_str == today_str)
 
-            # Check OBSERVED LOCK potential (today only)
-            if is_today and observed_max is not None:
-                current_hour = get_city_local_hour(city_code)
-                peak_hour = get_peak_heating_hour(city_code)
-                hours_left = max(0, peak_hour - current_hour)
-                max_possible = (observed_max +
-                                STRIKER_MAX_HEATING_RATE_F_PER_HR * hours_left +
-                                STRIKER_SAFETY_BUFFER_F)
-                if max_possible < threshold:
-                    could_lock = True
+            if direction == "above":
+                # --- HIGH MARKET LOCK CHECKS ---
+                # Check OBSERVED LOCK potential (today only)
+                if is_today and observed_max is not None:
+                    current_hour = get_city_local_hour(city_code)
+                    peak_hour = get_peak_heating_hour(city_code)
+                    hours_left = max(0, peak_hour - current_hour)
+                    max_possible = (observed_max +
+                                    STRIKER_MAX_HEATING_RATE_F_PER_HR * hours_left +
+                                    STRIKER_SAFETY_BUFFER_F)
+                    if max_possible < threshold:
+                        could_lock = True
 
-            # Check PHYSICS LOCK potential (today only)
-            if not could_lock and is_today and nws_hourly_max is not None:
-                current_hour = get_city_local_hour(city_code)
-                peak_hour = get_peak_heating_hour(city_code)
-                hours_left = max(0, peak_hour - current_hour)
-                max_possible = (nws_hourly_max +
-                                STRIKER_MAX_HEATING_RATE_F_PER_HR * hours_left +
-                                STRIKER_SAFETY_BUFFER_F)
-                if max_possible < threshold:
-                    could_lock = True
+                # Check PHYSICS LOCK potential (today only)
+                if not could_lock and is_today and nws_hourly_max is not None:
+                    current_hour = get_city_local_hour(city_code)
+                    peak_hour = get_peak_heating_hour(city_code)
+                    hours_left = max(0, peak_hour - current_hour)
+                    max_possible = (nws_hourly_max +
+                                    STRIKER_MAX_HEATING_RATE_F_PER_HR * hours_left +
+                                    STRIKER_SAFETY_BUFFER_F)
+                    if max_possible < threshold:
+                        could_lock = True
 
-            # Check SETTLEMENT LOCK potential: need forecast temp 20°F+ below threshold
-            # For future dates, require even stronger signal (3+ sources) since we
-            # don't have observations to confirm
+            elif direction == "below":
+                # --- LOW MARKET LOCK CHECKS ---
+                # Low market: "Will low be <= X?" YES if temp drops to/below X.
+                # NO wins if temp stays ABOVE strike. Lock = temp can't drop low enough.
+                if is_today and observed_max is not None:
+                    current_hour = get_city_local_hour(city_code)
+                    min_cooling_hour = get_min_cooling_hour(city_code)
+                    hours_cooling_left = max(0, min_cooling_hour - current_hour) if current_hour < min_cooling_hour else 0
+                    min_possible = (observed_max -
+                                    STRIKER_MAX_COOLING_RATE_F_PER_HR * hours_cooling_left -
+                                    STRIKER_SAFETY_BUFFER_F)
+                    if min_possible > threshold:
+                        could_lock = True
+
+                if not could_lock and is_today and nws_hourly_max is not None:
+                    current_hour = get_city_local_hour(city_code)
+                    min_cooling_hour = get_min_cooling_hour(city_code)
+                    hours_cooling_left = max(0, min_cooling_hour - current_hour) if current_hour < min_cooling_hour else 0
+                    min_possible = (nws_hourly_max -
+                                    STRIKER_MAX_COOLING_RATE_F_PER_HR * hours_cooling_left -
+                                    STRIKER_SAFETY_BUFFER_F)
+                    if min_possible > threshold:
+                        could_lock = True
+
+            # Check SETTLEMENT LOCK potential: need forecast temp 20°F+ gap from threshold
             if not could_lock:
                 gap_sources = 0
-                if nws_temp is not None and (threshold - nws_temp) > 20:
-                    gap_sources += 1
-                if nws_hourly_max is not None and (threshold - nws_hourly_max) > 20:
-                    gap_sources += 1
-                if multi_result:
-                    model_temps = [f.get(metric) for f in multi_result.values() if f.get(metric) is not None]
-                    if model_temps and (threshold - np.mean(model_temps)) > 20:
+                if direction == "above":
+                    if nws_temp is not None and (threshold - nws_temp) > 20:
                         gap_sources += 1
+                    if nws_hourly_max is not None and (threshold - nws_hourly_max) > 20:
+                        gap_sources += 1
+                    if multi_result:
+                        model_temps = [f.get(metric) for f in multi_result.values() if f.get(metric) is not None]
+                        if model_temps and (threshold - np.mean(model_temps)) > 20:
+                            gap_sources += 1
+                else:  # below
+                    # For lows: forecast temp must be 20°F+ ABOVE strike (too warm to drop)
+                    if nws_temp is not None and (nws_temp - threshold) > 20:
+                        gap_sources += 1
+                    if nws_hourly_max is not None and (nws_hourly_max - threshold) > 20:
+                        gap_sources += 1
+                    if multi_result:
+                        model_temps = [f.get(metric) for f in multi_result.values() if f.get(metric) is not None]
+                        if model_temps and (np.mean(model_temps) - threshold) > 20:
+                            gap_sources += 1
                 # Today: 2+ sources needed. Future: 3+ sources needed.
                 min_sources = 2 if is_today else 3
                 if gap_sources >= min_sources:
@@ -3056,38 +3105,71 @@ class DeepAnalysisEngine:
                 log.debug(f"  FAST-REJECT {ticker}: {analysis['rejection_reason']}")
                 return analysis
 
-            # Check OBSERVED LOCK (today only, direction=above)
-            if target_date_str == today_str and observed_max is not None and direction == "above":
-                if observed_max >= threshold:
-                    analysis["rejection_reason"] = (
-                        f"Observed temp {observed_max}°F already >= threshold {threshold}°F"
-                    )
-                    return analysis
+            # Check OBSERVED/PHYSICS LOCK (today only)
+            if target_date_str == today_str and direction == "above":
+                # --- HIGH MARKET: temp can't reach UP to strike ---
+                if observed_max is not None:
+                    if observed_max >= threshold:
+                        analysis["rejection_reason"] = (
+                            f"Observed temp {observed_max}°F already >= threshold {threshold}°F"
+                        )
+                        return analysis
 
-                current_hour = get_city_local_hour(city_code)
-                peak_hour = get_peak_heating_hour(city_code)
-                hours_left = max(0, peak_hour - current_hour)
-                max_possible_temp = (observed_max +
-                                     STRIKER_MAX_HEATING_RATE_F_PER_HR * hours_left +
-                                     STRIKER_SAFETY_BUFFER_F)
-                if max_possible_temp < threshold:
-                    # OBSERVED LOCK confirmed! Proceed to full analysis.
-                    log.info(f"\n  FAST-LOCK {ticker}: OBSERVED max={observed_max}°F, "
-                             f"max_possible={max_possible_temp:.0f}°F < strike={threshold}°F")
-                    return self._full_analysis(candidate, prefetched, analysis)
+                    current_hour = get_city_local_hour(city_code)
+                    peak_hour = get_peak_heating_hour(city_code)
+                    hours_left = max(0, peak_hour - current_hour)
+                    max_possible_temp = (observed_max +
+                                         STRIKER_MAX_HEATING_RATE_F_PER_HR * hours_left +
+                                         STRIKER_SAFETY_BUFFER_F)
+                    if max_possible_temp < threshold:
+                        log.info(f"\n  FAST-LOCK {ticker}: OBSERVED max={observed_max}°F, "
+                                 f"max_possible={max_possible_temp:.0f}°F < strike={threshold}°F")
+                        return self._full_analysis(candidate, prefetched, analysis)
 
-            # Check PHYSICS LOCK (today only, direction=above)
-            if target_date_str == today_str and nws_hourly_max is not None and direction == "above":
-                current_hour = get_city_local_hour(city_code)
-                peak_hour = get_peak_heating_hour(city_code)
-                hours_left = max(0, peak_hour - current_hour)
-                max_possible_temp = (nws_hourly_max +
-                                     STRIKER_MAX_HEATING_RATE_F_PER_HR * hours_left +
-                                     STRIKER_SAFETY_BUFFER_F)
-                if max_possible_temp < threshold:
-                    log.info(f"\n  FAST-LOCK {ticker}: PHYSICS hourly_max={nws_hourly_max}°F, "
-                             f"max_possible={max_possible_temp:.0f}°F < strike={threshold}°F")
-                    return self._full_analysis(candidate, prefetched, analysis)
+                if nws_hourly_max is not None:
+                    current_hour = get_city_local_hour(city_code)
+                    peak_hour = get_peak_heating_hour(city_code)
+                    hours_left = max(0, peak_hour - current_hour)
+                    max_possible_temp = (nws_hourly_max +
+                                         STRIKER_MAX_HEATING_RATE_F_PER_HR * hours_left +
+                                         STRIKER_SAFETY_BUFFER_F)
+                    if max_possible_temp < threshold:
+                        log.info(f"\n  FAST-LOCK {ticker}: PHYSICS hourly_max={nws_hourly_max}°F, "
+                                 f"max_possible={max_possible_temp:.0f}°F < strike={threshold}°F")
+                        return self._full_analysis(candidate, prefetched, analysis)
+
+            elif target_date_str == today_str and direction == "below":
+                # --- LOW MARKET: temp can't drop DOWN to strike ---
+                # Low: "Will low be <= X?" NO wins if temp stays ABOVE strike.
+                if observed_max is not None:
+                    if observed_max <= threshold:
+                        analysis["rejection_reason"] = (
+                            f"Observed min {observed_max}°F already <= threshold {threshold}°F"
+                        )
+                        return analysis
+
+                    current_hour = get_city_local_hour(city_code)
+                    min_cooling_hour = get_min_cooling_hour(city_code)
+                    hours_cooling_left = max(0, min_cooling_hour - current_hour) if current_hour < min_cooling_hour else 0
+                    min_possible_temp = (observed_max -
+                                         STRIKER_MAX_COOLING_RATE_F_PER_HR * hours_cooling_left -
+                                         STRIKER_SAFETY_BUFFER_F)
+                    if min_possible_temp > threshold:
+                        log.info(f"\n  FAST-LOCK {ticker}: LOW observed_min={observed_max}°F, "
+                                 f"min_possible={min_possible_temp:.0f}°F > strike={threshold}°F")
+                        return self._full_analysis(candidate, prefetched, analysis)
+
+                if nws_hourly_max is not None:
+                    current_hour = get_city_local_hour(city_code)
+                    min_cooling_hour = get_min_cooling_hour(city_code)
+                    hours_cooling_left = max(0, min_cooling_hour - current_hour) if current_hour < min_cooling_hour else 0
+                    min_possible_temp = (nws_hourly_max -
+                                         STRIKER_MAX_COOLING_RATE_F_PER_HR * hours_cooling_left -
+                                         STRIKER_SAFETY_BUFFER_F)
+                    if min_possible_temp > threshold:
+                        log.info(f"\n  FAST-LOCK {ticker}: LOW PHYSICS hourly_min={nws_hourly_max}°F, "
+                                 f"min_possible={min_possible_temp:.0f}°F > strike={threshold}°F")
+                        return self._full_analysis(candidate, prefetched, analysis)
 
             # Check SETTLEMENT LOCK potential: quick check using prefetched data
             # Only run full analysis if settlement lock looks plausible
@@ -3096,19 +3178,36 @@ class DeepAnalysisEngine:
             vc = prefetched.get("vc")
 
             settlement_sources = 0
-            if nws_temp is not None and (threshold - nws_temp) > 20:
-                settlement_sources += 1
-            if nws_hourly_max is not None and (threshold - nws_hourly_max) > 20:
-                settlement_sources += 1
-            if multi_result:
-                model_temps = [f.get(metric) for f in multi_result.values()
-                              if f.get(metric) is not None]
-                if model_temps and (threshold - np.mean(model_temps)) > 20:
+            if direction == "above":
+                # HIGH: forecast temp must be 20°F+ BELOW strike
+                if nws_temp is not None and (threshold - nws_temp) > 20:
                     settlement_sources += 1
-            if vc:
-                vc_temp = vc.get("high") if metric == "high" else vc.get("low")
-                if vc_temp is not None and (threshold - vc_temp) > 20:
+                if nws_hourly_max is not None and (threshold - nws_hourly_max) > 20:
                     settlement_sources += 1
+                if multi_result:
+                    model_temps = [f.get(metric) for f in multi_result.values()
+                                  if f.get(metric) is not None]
+                    if model_temps and (threshold - np.mean(model_temps)) > 20:
+                        settlement_sources += 1
+                if vc:
+                    vc_temp = vc.get("high") if metric == "high" else vc.get("low")
+                    if vc_temp is not None and (threshold - vc_temp) > 20:
+                        settlement_sources += 1
+            else:
+                # LOW: forecast temp must be 20°F+ ABOVE strike (too warm to drop)
+                if nws_temp is not None and (nws_temp - threshold) > 20:
+                    settlement_sources += 1
+                if nws_hourly_max is not None and (nws_hourly_max - threshold) > 20:
+                    settlement_sources += 1
+                if multi_result:
+                    model_temps = [f.get(metric) for f in multi_result.values()
+                                  if f.get(metric) is not None]
+                    if model_temps and (np.mean(model_temps) - threshold) > 20:
+                        settlement_sources += 1
+                if vc:
+                    vc_temp = vc.get("high") if metric == "high" else vc.get("low")
+                    if vc_temp is not None and (vc_temp - threshold) > 20:
+                        settlement_sources += 1
 
             if settlement_sources >= 3:
                 log.info(f"\n  SETTLEMENT-CHECK {ticker}: {settlement_sources} sources show 20°F+ gap")
@@ -3551,23 +3650,20 @@ class DeepAnalysisEngine:
 
         # ═══════════════════════════════════════════════════════════════
         # LOCK TYPE 1: OBSERVED LOCK
-        # The station already recorded a max for today that is far below
-        # the strike. The temp is dropping. It's DONE.
+        # HIGH: Station recorded today's max far below strike. Temp dropping.
+        # LOW:  Station recorded today's min far above strike. Temp rising.
         # ═══════════════════════════════════════════════════════════════
         observed_max = analysis.get("observed_max")
+
+        # --- HIGH MARKET OBSERVED LOCK ---
         if target_date_str == today_str and observed_max is not None and direction == "above":
             gap_to_strike = threshold - observed_max
 
-            # Get current hour in the CITY'S local timezone (not server time!)
             current_hour = get_city_local_hour(city_code)
             peak_hour = get_peak_heating_hour(city_code)
 
             if gap_to_strike > STRIKER_SAFETY_BUFFER_F:
-                # How many heating hours remain today?
-                # Peak hour is seasonal: 3 PM winter, 4 PM shoulder, 5 PM summer
                 hours_of_heating_left = max(0, peak_hour - current_hour)
-
-                # Max possible future temp = observed_max + rate × hours + buffer
                 max_possible = (observed_max +
                                 STRIKER_MAX_HEATING_RATE_F_PER_HR * hours_of_heating_left +
                                 STRIKER_SAFETY_BUFFER_F)
@@ -3584,19 +3680,48 @@ class DeepAnalysisEngine:
                     )
                     log.info(f"  OBSERVED LOCK: {lock_reason}")
 
+        # --- LOW MARKET OBSERVED LOCK ---
+        # Low market: "Will low be <= X°F?" YES wins if temp drops to/below X.
+        # NO wins if temp stays ABOVE strike. Lock = observed min is well above
+        # strike and can't cool further (past dawn, temp is rising).
+        if lock_type is None and target_date_str == today_str and observed_max is not None and direction == "below":
+            # For low markets, observed_max holds the observed minimum temp
+            observed_min = observed_max  # Field reused: for lows it's the daily min observation
+            gap_above_strike = observed_min - threshold
+
+            current_hour = get_city_local_hour(city_code)
+            min_cooling_hour = get_min_cooling_hour(city_code)
+
+            if gap_above_strike > STRIKER_SAFETY_BUFFER_F:
+                hours_cooling_left = max(0, min_cooling_hour - current_hour) if current_hour < min_cooling_hour else 0
+                min_possible = (observed_min -
+                                STRIKER_MAX_COOLING_RATE_F_PER_HR * hours_cooling_left -
+                                STRIKER_SAFETY_BUFFER_F)
+
+                if min_possible > threshold:
+                    lock_type = "OBSERVED"
+                    lock_reason = (
+                        f"LOW LOCK: Station min={observed_min}°F, strike={threshold}°F, "
+                        f"gap={gap_above_strike:.0f}°F above. Min possible="
+                        f"{min_possible:.0f}°F (rate=-{STRIKER_MAX_COOLING_RATE_F_PER_HR}°/h × "
+                        f"{hours_cooling_left}h cooling left - {STRIKER_SAFETY_BUFFER_F}°F buffer). "
+                        f"City local hour={current_hour}, min_hour={min_cooling_hour}. "
+                        f"PHYSICALLY IMPOSSIBLE to drop to {threshold}°F."
+                    )
+                    log.info(f"  OBSERVED LOCK (LOW): {lock_reason}")
+
         # ═══════════════════════════════════════════════════════════════
         # LOCK TYPE 2: PHYSICS LOCK
-        # Use NWS hourly forecast to get current temp, calculate whether
-        # it's physically possible to reach the strike.
+        # HIGH: Current temp + max heating rate can't reach the strike.
+        # LOW:  Current temp - max cooling rate can't drop to the strike.
         # ═══════════════════════════════════════════════════════════════
+
+        # --- HIGH MARKET PHYSICS LOCK ---
         if lock_type is None and target_date_str == today_str and direction == "above":
             nws_hourly_max = analysis.get("nws_hourly_max")
             current_hour = get_city_local_hour(city_code)
             peak_hour = get_peak_heating_hour(city_code)
 
-            # Use the LOWER of observed max and hourly forecast as the
-            # starting point — observed is ground truth, forecast is the
-            # optimistic ceiling. Using the lower catches more valid locks.
             physics_base = nws_hourly_max
             physics_label = "NWS hourly max"
             if observed_max is not None and nws_hourly_max is not None:
@@ -3625,25 +3750,66 @@ class DeepAnalysisEngine:
                     )
                     log.info(f"  PHYSICS LOCK: {lock_reason}")
 
+        # --- LOW MARKET PHYSICS LOCK ---
+        if lock_type is None and target_date_str == today_str and direction == "below":
+            nws_hourly_min = analysis.get("nws_hourly_max")  # For low markets this is the hourly min
+            current_hour = get_city_local_hour(city_code)
+            min_cooling_hour = get_min_cooling_hour(city_code)
+
+            # Use the HIGHER of observed min and hourly forecast as the
+            # starting point — higher value is more conservative (harder to lock)
+            physics_base = nws_hourly_min
+            physics_label = "NWS hourly min"
+            if observed_max is not None and nws_hourly_min is not None:
+                if observed_max > nws_hourly_min:
+                    physics_base = observed_max
+                    physics_label = "observed min"
+            elif observed_max is not None:
+                physics_base = observed_max
+                physics_label = "observed min"
+
+            if physics_base is not None:
+                hours_cooling_left = max(0, min_cooling_hour - current_hour) if current_hour < min_cooling_hour else 0
+                min_possible = (physics_base -
+                                STRIKER_MAX_COOLING_RATE_F_PER_HR * hours_cooling_left -
+                                STRIKER_SAFETY_BUFFER_F)
+
+                if min_possible > threshold:
+                    lock_type = "PHYSICS"
+                    lock_reason = (
+                        f"LOW: {physics_label}={physics_base}°F, strike={threshold}°F. "
+                        f"Min possible={min_possible:.0f}°F "
+                        f"({physics_base} - {STRIKER_MAX_COOLING_RATE_F_PER_HR}°/h × "
+                        f"{hours_cooling_left}h - {STRIKER_SAFETY_BUFFER_F}° buffer). "
+                        f"City local hour={current_hour}, min_hour={min_cooling_hour}. "
+                        f"PHYSICS says temp can't drop to {threshold}°F."
+                    )
+                    log.info(f"  PHYSICS LOCK (LOW): {lock_reason}")
+
         # ═══════════════════════════════════════════════════════════════
         # LOCK TYPE 3: SETTLEMENT LOCK
         # ALL available data sources unanimously say NO. Every single
         # forecast, every model, every observation points the same way.
-        # The strike is so far from reality that it cannot happen.
+        # HIGH: Strike is far above all forecasts (can't reach up).
+        # LOW:  Strike is far below all forecasts (can't drop down).
         # Requires: 20°F+ gap from ALL sources to strike.
         # ═══════════════════════════════════════════════════════════════
-        if lock_type is None and direction == "above":
-            source_gaps = []  # How far below the strike each source forecasts
+        if lock_type is None:
+            source_gaps = []
 
             # NWS forecast
             nws_p = analysis.get("nws_p_yes")
-            if nws_p is not None and nws_p < 0.001:  # Essentially zero
+            if nws_p is not None and nws_p < 0.001:
                 source_gaps.append("NWS")
 
             # NWS hourly
             nws_hourly_max = analysis.get("nws_hourly_max")
-            if nws_hourly_max is not None and (threshold - nws_hourly_max) > 20:
-                source_gaps.append(f"NWS_HR(gap={threshold - nws_hourly_max:.0f}°F)")
+            if direction == "above":
+                if nws_hourly_max is not None and (threshold - nws_hourly_max) > 20:
+                    source_gaps.append(f"NWS_HR(gap={threshold - nws_hourly_max:.0f}°F)")
+            else:  # below — forecast min must be 20°F+ ABOVE strike
+                if nws_hourly_max is not None and (nws_hourly_max - threshold) > 20:
+                    source_gaps.append(f"NWS_HR(gap={nws_hourly_max - threshold:.0f}°F above)")
 
             # GEV historical
             gev_p = analysis.get("gev_p_yes")
@@ -3663,19 +3829,22 @@ class DeepAnalysisEngine:
             # Multi-model consensus
             multi_mean = analysis.get("multi_model_mean")
             multi_count = analysis.get("multi_model_count", 0)
-            if multi_mean is not None and multi_count >= 3 and (threshold - multi_mean) > 20:
-                source_gaps.append(f"MULTI({multi_count},gap={threshold - multi_mean:.0f}°F)")
+            if direction == "above":
+                if multi_mean is not None and multi_count >= 3 and (threshold - multi_mean) > 20:
+                    source_gaps.append(f"MULTI({multi_count},gap={threshold - multi_mean:.0f}°F)")
+            else:
+                if multi_mean is not None and multi_count >= 3 and (multi_mean - threshold) > 20:
+                    source_gaps.append(f"MULTI({multi_count},gap={multi_mean - threshold:.0f}°F above)")
 
             # Station observation (strongest evidence)
-            if observed_max is not None and (threshold - observed_max) > 20:
-                source_gaps.append(f"OBS(gap={threshold - observed_max:.0f}°F)")
+            if direction == "above":
+                if observed_max is not None and (threshold - observed_max) > 20:
+                    source_gaps.append(f"OBS(gap={threshold - observed_max:.0f}°F)")
+            else:
+                if observed_max is not None and (observed_max - threshold) > 20:
+                    source_gaps.append(f"OBS(gap={observed_max - threshold:.0f}°F above)")
 
-            # Need at least 3 sources ALL saying it's impossible (< 0.1% or 20°F+ gap)
-            # Lowered from 4: with 7 possible sources, requiring 4 misses legitimate
-            # locks when 1-2 APIs are down. The model_p_yes + bootstrap gate below
-            # still provides a strong safety check.
             if len(source_gaps) >= 3:
-                # Final check: model probability must be essentially zero
                 if model_p_yes < 0.005 and p_upper < 0.02:
                     lock_type = "SETTLEMENT"
                     lock_reason = (
@@ -4183,6 +4352,14 @@ class TradeExecutor:
         # NEVER hold to settlement. Post sell order so the market fills it
         # as the price converges to reality. Capital freed instantly for
         # the next lock. Minimum 1c/contract profit guaranteed.
+        # Safety: ensure sell price > buy price (guaranteed profit)
+        if SELL_LIMIT_PRICE_CENTS <= price_cents:
+            log.error(f"  SAFETY ABORT: Sell limit {SELL_LIMIT_PRICE_CENTS}c <= buy price {price_cents}c!")
+            return None
+        # Safety: Striker mode must ONLY trade NO side
+        if TRADE_MODE == "striker" and side != "no":
+            log.error(f"  SAFETY ABORT: Striker mode attempted {side} trade — must be NO only!")
+            return None
         sell_order_id = None
         try:
             sell_client_id = str(uuid.uuid4())
