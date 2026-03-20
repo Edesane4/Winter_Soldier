@@ -4209,9 +4209,11 @@ class TradeExecutor:
     which uses kelly_fraction = 0.15 (15% of full Kelly) with a 5% bankroll cap per trade.
     """
 
-    def __init__(self, kalshi: KalshiAPIClient, db: WinterSoldierDB):
+    def __init__(self, kalshi: KalshiAPIClient, db: WinterSoldierDB,
+                 weather: WeatherDataEngine = None):
         self.kalshi = kalshi
         self.db = db
+        self.weather = weather
 
     def compute_kelly_size(self, model_p_win: float, price_cents: int,
                             balance_cents: int) -> int:
@@ -4317,6 +4319,63 @@ class TradeExecutor:
         if balance_cents <= 0:
             log.error("  ABORT: Account balance is zero!")
             return None
+
+        # --- RE-VALIDATE LOCK AT EXECUTION TIME ---
+        # TOCTOU defense: the lock was validated during analysis (potentially 30-60s ago).
+        # Weather can change between analysis and execution. Re-check the critical data
+        # by fetching FRESH observations and verifying the lock premise still holds.
+        city_code = analysis.get("city_code")
+        metric = analysis.get("metric")
+        direction = analysis.get("direction")
+        threshold = analysis.get("threshold")
+        target_date_str = analysis.get("target_date")
+
+        if lock_type in ("OBSERVED", "PHYSICS") and city_code and target_date_str and self.weather:
+            fresh_obs = self.weather.get_nws_station_observations(city_code, hours=24)
+            if fresh_obs:
+                day_obs = fresh_obs.get(target_date_str)
+                if day_obs is not None:
+                    fresh_temp = day_obs["max"] if metric == "high" else day_obs["min"]
+                    # For LOW markets, discard sparse obs (same guard as analysis)
+                    obs_count = day_obs.get("obs_count", 0)
+                    if metric == "low" and obs_count < 12:
+                        fresh_temp = None
+
+                    if fresh_temp is not None:
+                        # Re-run the physics check with fresh data
+                        current_hour = get_city_local_hour(city_code)
+                        if direction == "above":
+                            peak_hour = get_peak_heating_hour(city_code)
+                            hours_left = max(0, peak_hour - current_hour)
+                            max_possible = (fresh_temp +
+                                            STRIKER_MAX_HEATING_RATE_F_PER_HR * hours_left +
+                                            STRIKER_SAFETY_BUFFER_F)
+                            if max_possible >= threshold:
+                                log.error(
+                                    f"  LOCK EXPIRED: Fresh obs={fresh_temp}°F, max_possible="
+                                    f"{max_possible:.0f}°F >= strike={threshold}°F. ABORTING."
+                                )
+                                return None
+                        else:  # below
+                            min_cooling_hour = get_min_cooling_hour(city_code)
+                            hrs_cool = hours_until_min_cooling(current_hour, min_cooling_hour)
+                            min_possible = (fresh_temp -
+                                            STRIKER_MAX_COOLING_RATE_F_PER_HR * hrs_cool -
+                                            STRIKER_SAFETY_BUFFER_F)
+                            if min_possible <= threshold:
+                                log.error(
+                                    f"  LOCK EXPIRED: Fresh obs={fresh_temp}°F, min_possible="
+                                    f"{min_possible:.0f}°F <= strike={threshold}°F. ABORTING."
+                                )
+                                return None
+
+                        log.info(f"  LOCK RE-VALIDATED: Fresh obs={fresh_temp}°F, lock still holds.")
+            else:
+                # If we can't re-fetch observations, abort for safety
+                if lock_type == "OBSERVED":
+                    log.error("  LOCK STALE: Cannot re-fetch observations for OBSERVED lock. ABORTING.")
+                    return None
+                log.warning("  Could not re-fetch observations. Proceeding with PHYSICS/SETTLEMENT lock.")
 
         # --- Fetch full NO orderbook ---
         try:
@@ -5296,7 +5355,7 @@ class WinterSoldier:
         self.stats = StatisticalEngine(self.db)
         self.scanner = MarketScanner(self.kalshi)
         self.analyzer = DeepAnalysisEngine(self.weather, self.stats, self.scanner, self.db)
-        self.executor = TradeExecutor(self.kalshi, self.db)
+        self.executor = TradeExecutor(self.kalshi, self.db, self.weather)
         self.resolver = ResolutionEngine(self.kalshi, self.db, self.stats)
         self.forecast_scanner = ForecastEdgeScanner(
             self.kalshi, self.weather, self.scanner, self.db
