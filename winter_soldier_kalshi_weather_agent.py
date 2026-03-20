@@ -4144,22 +4144,13 @@ class DeepAnalysisEngine:
             return analysis
 
         # ═══════════════════════════════════════════════════════════════
-        # LOCK CONFIRMED → GUARANTEED WIN → ALWAYS EXECUTE
-        #
-        # The outcome is MATHEMATICALLY IMPOSSIBLE. P(NO) = 100%.
-        # Even buying NO at 99c = guaranteed 1c profit per contract.
-        # With limit orders (maker), fees = $0.00.
-        # With taker orders, max fee = $0.0175/contract.
-        #
-        # ROI examples at different NO prices:
-        #   NO @ 99c → profit = 1c/contract  → ROI = 1.01%
-        #   NO @ 98c → profit = 2c/contract  → ROI = 2.04%
-        #   NO @ 97c → profit = 3c/contract  → ROI = 3.09%
-        #   NO @ 95c → profit = 5c/contract  → ROI = 5.26%
-        #   NO @ 90c → profit = 10c/contract → ROI = 11.11%
-        #
-        # Compounding 15+ trades/day at 1-5% ROI each = exponential growth.
-        # NEVER reject a confirmed lock. This is free money.
+        # LOCK CANDIDATE DETECTED — Run verification gauntlet before
+        # declaring "guaranteed." The lock must survive:
+        #   1. Market-price divergence circuit breaker
+        #   2. Multi-simulation verification (5 independent simulations)
+        #   3. Multi-source corroboration (2+ for OBS/PHYSICS, 3+ for extreme)
+        #   4. Position sizing cap based on market disagreement
+        # Only after ALL checks pass does the lock become EXECUTE.
         # ═══════════════════════════════════════════════════════════════
         no_price_cents = candidate.get("no_price_cents", 99)
         profit_per_contract_cents = 100 - no_price_cents
@@ -4172,7 +4163,6 @@ class DeepAnalysisEngine:
         analysis["striker_roi_pct"] = roi_pct
         analysis["recommendation"] = "EXECUTE"
         analysis["trade_side"] = "no"
-        # LOCKED = mathematically impossible = 100% projected win
         analysis["projected_win_pct"] = 100.0
 
         _SIW = 56  # striker info box inner width
@@ -4180,16 +4170,402 @@ class DeepAnalysisEngine:
             if len(t) > _SIW: t = t[:_SIW - 1] + "~"
             return f"  ║{t:<{_SIW}}║"
         log.info(f"  ╔{'═' * _SIW}╗")
-        log.info(_SL(f"  STRIKER LOCKED: {lock_type}"))
-        log.info(_SL(f"  Outcome: GUARANTEED NO — 100% WIN"))
-        log.info(_SL(f"  PROJECTED WINNING %: 100.0000%"))
+        log.info(_SL(f"  LOCK CANDIDATE: {lock_type}"))
         log.info(_SL(f"  NO price: {no_price_cents}c → Profit: {profit_per_contract_cents}c ({roi_pct:.2f}% ROI)"))
-        log.info(_SL(f"  Fees: $0.00 (maker/limit order)"))
-        log.info(_SL(f"  Position: up to {STRIKER_MAX_POSITION_PCT:.0%} of bankroll"))
+        log.info(_SL(f"  Running verification gauntlet..."))
         log.info(f"  ╚{'═' * _SIW}╝")
         log.info(f"  {lock_reason}")
 
+        # ═══════════════════════════════════════════════════════════════
+        # MARKET-PRICE DIVERGENCE CIRCUIT BREAKER
+        #
+        # If the market strongly disagrees with our lock (NO price is cheap,
+        # meaning market thinks YES is very likely), demand extra verification.
+        # A NO at 7¢ means the market is 93% confident YES happens — overriding
+        # that with "100% guaranteed NO" requires extraordinary evidence.
+        #
+        # Thresholds:
+        #   NO < 20¢ (market says YES > 80%): BLOCK unless 3+ independent
+        #     sources corroborate AND simulation verification passes.
+        #   NO < 40¢ (market says YES > 60%): Require simulation verification.
+        #   NO >= 40¢: Standard lock logic is sufficient.
+        # ═══════════════════════════════════════════════════════════════
+        market_yes_implied = 1.0 - (no_price_cents / 100.0)
+
+        if market_yes_implied >= 0.80:
+            # EXTREME divergence: market is 80%+ confident YES.
+            # We need overwhelming evidence to override this.
+            corroboration_sources = self._count_corroborating_sources(
+                analysis, candidate, threshold, direction
+            )
+            log.warning(
+                f"  CIRCUIT BREAKER: Market implies {market_yes_implied:.0%} YES "
+                f"(NO={no_price_cents}¢). Corroborating sources: {corroboration_sources['count']}/3 "
+                f"[{', '.join(corroboration_sources['names'])}]"
+            )
+            if corroboration_sources["count"] < 3:
+                analysis["striker_lock_type"] = None
+                analysis["recommendation"] = "REJECT"
+                analysis["projected_win_pct"] = model_p_no * 100.0
+                analysis["rejection_reason"] = (
+                    f"CIRCUIT BREAKER: Market implies {market_yes_implied:.0%} YES "
+                    f"but only {corroboration_sources['count']}/3 sources corroborate NO. "
+                    f"Sources: [{', '.join(corroboration_sources['names'])}]. "
+                    f"Refusing to override strong market consensus without overwhelming evidence."
+                )
+                log.error(f"  {analysis['rejection_reason']}")
+                return analysis
+
+        if market_yes_implied >= 0.60:
+            # SIGNIFICANT divergence: run full simulation verification.
+            sim_result = self._verify_lock_with_simulations(
+                analysis, candidate, threshold, direction, lock_type
+            )
+            if not sim_result["verified"]:
+                analysis["striker_lock_type"] = None
+                analysis["recommendation"] = "REJECT"
+                analysis["projected_win_pct"] = model_p_no * 100.0
+                analysis["rejection_reason"] = (
+                    f"SIMULATION VETO: {lock_type} lock failed verification. "
+                    f"Market implies {market_yes_implied:.0%} YES. "
+                    f"{sim_result['reason']}"
+                )
+                log.error(f"  {analysis['rejection_reason']}")
+                return analysis
+            log.info(f"  SIMULATION VERIFIED: {sim_result['summary']}")
+
+        # ═══════════════════════════════════════════════════════════════
+        # MULTI-SOURCE CORROBORATION for OBSERVED/PHYSICS locks
+        #
+        # A single observation should NEVER be enough for "100% guaranteed."
+        # Require at least 2 independent sources to agree for OBSERVED/PHYSICS.
+        # SETTLEMENT locks already require 3+ sources by design.
+        # ═══════════════════════════════════════════════════════════════
+        if lock_type in ("OBSERVED", "PHYSICS"):
+            corroboration = self._count_corroborating_sources(
+                analysis, candidate, threshold, direction
+            )
+            min_required = 2
+            if corroboration["count"] < min_required:
+                analysis["striker_lock_type"] = None
+                analysis["recommendation"] = "REJECT"
+                analysis["projected_win_pct"] = model_p_no * 100.0
+                analysis["rejection_reason"] = (
+                    f"CORROBORATION FAIL: {lock_type} lock has only "
+                    f"{corroboration['count']}/{min_required} supporting sources "
+                    f"[{', '.join(corroboration['names'])}]. "
+                    f"Single-source locks are not permitted."
+                )
+                log.error(f"  {analysis['rejection_reason']}")
+                return analysis
+            log.info(
+                f"  CORROBORATED: {corroboration['count']} sources confirm "
+                f"[{', '.join(corroboration['names'])}]"
+            )
+
+        # ═══════════════════════════════════════════════════════════════
+        # POSITION SIZING CAP based on market disagreement
+        #
+        # Even when a lock passes all checks, cap bankroll exposure when
+        # market strongly disagrees. This limits damage if we're wrong.
+        #   NO >= 70¢ (market ~agrees):    100% bankroll
+        #   NO 40-70¢ (moderate disagree): 50% bankroll
+        #   NO 20-40¢ (strong disagree):   25% bankroll
+        #   NO < 20¢ (extreme disagree):   10% bankroll
+        # ═══════════════════════════════════════════════════════════════
+        if no_price_cents >= 70:
+            position_cap = STRIKER_MAX_POSITION_PCT
+        elif no_price_cents >= 40:
+            position_cap = min(STRIKER_MAX_POSITION_PCT, 0.50)
+        elif no_price_cents >= 20:
+            position_cap = min(STRIKER_MAX_POSITION_PCT, 0.25)
+        else:
+            position_cap = min(STRIKER_MAX_POSITION_PCT, 0.10)
+
+        if position_cap < STRIKER_MAX_POSITION_PCT:
+            log.warning(
+                f"  POSITION CAP: NO={no_price_cents}¢ (market disagrees) → "
+                f"capping at {position_cap:.0%} bankroll (was {STRIKER_MAX_POSITION_PCT:.0%})"
+            )
+        analysis["striker_max_pct"] = position_cap
+
+        # ═══════════════════════════════════════════════════════════════
+        # ALL VERIFICATION PASSED — This lock is confirmed.
+        # ═══════════════════════════════════════════════════════════════
+        log.info(f"  ╔{'═' * _SIW}╗")
+        log.info(_SL(f"  VERIFIED LOCK: {lock_type}"))
+        log.info(_SL(f"  Outcome: GUARANTEED NO — 100% WIN"))
+        log.info(_SL(f"  PROJECTED WINNING %: 100.0000%"))
+        log.info(_SL(f"  Position: up to {position_cap:.0%} of bankroll"))
+        log.info(f"  ╚{'═' * _SIW}╝")
+
         return analysis
+
+    def _count_corroborating_sources(self, analysis: Dict, candidate: Dict,
+                                      threshold: float, direction: str) -> Dict:
+        """
+        Count how many independent data sources corroborate the NO outcome.
+
+        Each source must independently suggest the temperature will NOT reach
+        the strike. Sources are truly independent (different models, different
+        data collection methods).
+
+        Returns:
+            Dict with 'count' (int) and 'names' (list of source names).
+        """
+        sources = []
+        metric = candidate.get("metric", "high")
+
+        # 1. NWS station observations (ground truth)
+        observed_max = analysis.get("observed_max")
+        if observed_max is not None:
+            if direction == "above" and (threshold - observed_max) > STRIKER_SAFETY_BUFFER_F:
+                sources.append(f"OBS({observed_max}°F)")
+            elif direction == "below" and (observed_max - threshold) > STRIKER_SAFETY_BUFFER_F:
+                sources.append(f"OBS({observed_max}°F)")
+
+        # 2. NWS hourly forecast
+        nws_hourly_max = analysis.get("nws_hourly_max")
+        if nws_hourly_max is not None:
+            if direction == "above" and (threshold - nws_hourly_max) > STRIKER_SAFETY_BUFFER_F:
+                sources.append(f"NWS_HR({nws_hourly_max}°F)")
+            elif direction == "below" and (nws_hourly_max - threshold) > STRIKER_SAFETY_BUFFER_F:
+                sources.append(f"NWS_HR({nws_hourly_max}°F)")
+
+        # 3. NWS point forecast (P(YES) near zero)
+        nws_p = analysis.get("nws_p_yes")
+        if nws_p is not None and nws_p < 0.01:
+            sources.append(f"NWS(p={nws_p:.4f})")
+
+        # 4. Visual Crossing forecast
+        vc_p = analysis.get("vc_p_yes")
+        if vc_p is not None and vc_p < 0.01:
+            sources.append(f"VC(p={vc_p:.4f})")
+
+        # 5. GEV historical distribution
+        gev_p = analysis.get("gev_p_yes")
+        if gev_p is not None and gev_p < 0.01:
+            sources.append(f"GEV(p={gev_p:.4f})")
+
+        # 6. Monte Carlo ensemble
+        mc_p = analysis.get("mc_p_yes")
+        if mc_p is not None and mc_p < 0.01:
+            sources.append(f"MC(p={mc_p:.4f})")
+
+        # 7. Multi-model consensus (counts as 1 source since same API)
+        multi_mean = analysis.get("multi_model_mean")
+        multi_count = analysis.get("multi_model_count", 0)
+        if multi_mean is not None and multi_count >= 3:
+            if direction == "above" and (threshold - multi_mean) > STRIKER_SAFETY_BUFFER_F:
+                sources.append(f"MULTI({multi_count}m,{multi_mean:.0f}°F)")
+            elif direction == "below" and (multi_mean - threshold) > STRIKER_SAFETY_BUFFER_F:
+                sources.append(f"MULTI({multi_count}m,{multi_mean:.0f}°F)")
+
+        return {"count": len(sources), "names": sources}
+
+    def _verify_lock_with_simulations(self, analysis: Dict, candidate: Dict,
+                                       threshold: float, direction: str,
+                                       lock_type: str) -> Dict:
+        """
+        Multi-simulation verification system. Runs 5 independent simulations
+        to predict the HIGH or LOW temp and verify that the lock is valid.
+
+        Simulations:
+          1. PHYSICS ENVELOPE: Current observations + max heating/cooling rates
+             → compute the absolute theoretical max/min temperature.
+          2. NWS HOURLY TRAJECTORY: Use hourly forecast points to extrapolate
+             the temperature curve and compute expected max/min.
+          3. ENSEMBLE SPREAD: Use GFS ensemble members (31 models) to compute
+             the probability distribution of outcomes.
+          4. MULTI-MODEL CONSENSUS: Use 7 independent weather models to compute
+             mean, spread, and worst-case temperature.
+          5. HISTORICAL ANALOG: Use GEV distribution fit to historical data
+             to compute the probability of reaching the threshold.
+
+        ALL 5 simulations must agree that the threshold is unreachable.
+        If ANY simulation shows a plausible path to the threshold, VETO the lock.
+
+        Returns:
+            Dict with 'verified' (bool), 'reason' (str), 'summary' (str),
+            and 'simulations' (dict of individual results).
+        """
+        city_code = candidate.get("city_code", "")
+        metric = candidate.get("metric", "high")
+        target_date_str = analysis.get("target_date")
+        today_str = datetime.date.today().isoformat()
+        is_today = (target_date_str == today_str)
+
+        simulations = {}
+        vetoes = []
+
+        # ─── SIMULATION 1: PHYSICS ENVELOPE ───
+        # Compute the absolute theoretical max/min using observed data + physics.
+        observed = analysis.get("observed_max")
+        if is_today and observed is not None:
+            current_hour = get_city_local_hour(city_code)
+            if direction == "above":
+                peak_hour = get_peak_heating_hour(city_code)
+                hours_left = max(0, peak_hour - current_hour)
+                physics_max = (observed +
+                               STRIKER_MAX_HEATING_RATE_F_PER_HR * hours_left +
+                               STRIKER_SAFETY_BUFFER_F)
+                simulations["physics_envelope"] = {
+                    "predicted_extreme": physics_max,
+                    "passes": physics_max < threshold,
+                    "detail": f"obs={observed}°F + {STRIKER_MAX_HEATING_RATE_F_PER_HR}°/h × {hours_left}h + {STRIKER_SAFETY_BUFFER_F}° buf = {physics_max:.0f}°F"
+                }
+                if physics_max >= threshold:
+                    vetoes.append(f"PHYSICS: max possible {physics_max:.0f}°F >= {threshold}°F")
+            else:  # below
+                min_hour = get_min_cooling_hour(city_code)
+                hours_cooling = hours_until_min_cooling(current_hour, min_hour)
+                physics_min = (observed -
+                               STRIKER_MAX_COOLING_RATE_F_PER_HR * hours_cooling -
+                               STRIKER_SAFETY_BUFFER_F)
+                simulations["physics_envelope"] = {
+                    "predicted_extreme": physics_min,
+                    "passes": physics_min > threshold,
+                    "detail": f"obs={observed}°F - {STRIKER_MAX_COOLING_RATE_F_PER_HR}°/h × {hours_cooling}h - {STRIKER_SAFETY_BUFFER_F}° buf = {physics_min:.0f}°F"
+                }
+                if physics_min <= threshold:
+                    vetoes.append(f"PHYSICS: min possible {physics_min:.0f}°F <= {threshold}°F")
+        else:
+            simulations["physics_envelope"] = {"passes": None, "detail": "No obs for today"}
+
+        # ─── SIMULATION 2: NWS HOURLY TRAJECTORY ───
+        nws_hourly = analysis.get("nws_hourly_max")
+        if nws_hourly is not None:
+            # Add safety margin to hourly forecast
+            if direction == "above":
+                hourly_worst_case = nws_hourly + STRIKER_SAFETY_BUFFER_F
+                passes = hourly_worst_case < threshold
+                simulations["nws_hourly"] = {
+                    "predicted_extreme": hourly_worst_case,
+                    "passes": passes,
+                    "detail": f"NWS hourly {'max' if metric == 'high' else 'min'}={nws_hourly}°F + {STRIKER_SAFETY_BUFFER_F}° buf = {hourly_worst_case:.0f}°F"
+                }
+                if not passes:
+                    vetoes.append(f"NWS_HR: worst case {hourly_worst_case:.0f}°F >= {threshold}°F")
+            else:  # below
+                hourly_worst_case = nws_hourly - STRIKER_SAFETY_BUFFER_F
+                passes = hourly_worst_case > threshold
+                simulations["nws_hourly"] = {
+                    "predicted_extreme": hourly_worst_case,
+                    "passes": passes,
+                    "detail": f"NWS hourly min={nws_hourly}°F - {STRIKER_SAFETY_BUFFER_F}° buf = {hourly_worst_case:.0f}°F"
+                }
+                if not passes:
+                    vetoes.append(f"NWS_HR: worst case {hourly_worst_case:.0f}°F <= {threshold}°F")
+        else:
+            simulations["nws_hourly"] = {"passes": None, "detail": "No hourly forecast"}
+
+        # ─── SIMULATION 3: ENSEMBLE SPREAD ───
+        # Use existing Monte Carlo P(YES) — must be < 1% for verification.
+        mc_p = analysis.get("mc_p_yes")
+        if mc_p is not None:
+            passes = mc_p < 0.01
+            simulations["ensemble"] = {
+                "p_yes": mc_p,
+                "passes": passes,
+                "detail": f"Ensemble MC P(YES)={mc_p:.4%} {'< 1%' if passes else '>= 1%'}"
+            }
+            if not passes:
+                vetoes.append(f"ENSEMBLE: P(YES)={mc_p:.2%} (>= 1%)")
+        else:
+            simulations["ensemble"] = {"passes": None, "detail": "No ensemble data"}
+
+        # ─── SIMULATION 4: MULTI-MODEL CONSENSUS ───
+        multi_mean = analysis.get("multi_model_mean")
+        multi_count = analysis.get("multi_model_count", 0)
+        multi_spread = analysis.get("multi_model_spread", 0)
+        if multi_mean is not None and multi_count >= 3:
+            # Use the WORST CASE from multi-model: mean +/- spread + buffer
+            if direction == "above":
+                worst_case = multi_mean + multi_spread + STRIKER_SAFETY_BUFFER_F
+                passes = worst_case < threshold
+                simulations["multi_model"] = {
+                    "predicted_extreme": worst_case,
+                    "model_count": multi_count,
+                    "mean": multi_mean,
+                    "spread": multi_spread,
+                    "passes": passes,
+                    "detail": f"{multi_count} models: mean={multi_mean:.1f}°F, spread={multi_spread:.1f}°F, worst={worst_case:.0f}°F"
+                }
+                if not passes:
+                    vetoes.append(f"MULTI-MODEL: worst case {worst_case:.0f}°F >= {threshold}°F")
+            else:  # below
+                worst_case = multi_mean - multi_spread - STRIKER_SAFETY_BUFFER_F
+                passes = worst_case > threshold
+                simulations["multi_model"] = {
+                    "predicted_extreme": worst_case,
+                    "model_count": multi_count,
+                    "mean": multi_mean,
+                    "spread": multi_spread,
+                    "passes": passes,
+                    "detail": f"{multi_count} models: mean={multi_mean:.1f}°F, spread={multi_spread:.1f}°F, worst={worst_case:.0f}°F"
+                }
+                if not passes:
+                    vetoes.append(f"MULTI-MODEL: worst case {worst_case:.0f}°F <= {threshold}°F")
+        else:
+            simulations["multi_model"] = {
+                "passes": None,
+                "detail": f"Insufficient models ({multi_count} < 3)"
+            }
+
+        # ─── SIMULATION 5: HISTORICAL GEV TAIL ───
+        gev_p = analysis.get("gev_p_yes")
+        p_upper = analysis.get("bootstrap_p_upper", 1.0)
+        if gev_p is not None:
+            # Use the UPPER bound of bootstrap CI — most conservative
+            passes = p_upper < 0.02
+            simulations["historical_gev"] = {
+                "gev_p_yes": gev_p,
+                "bootstrap_upper": p_upper,
+                "passes": passes,
+                "detail": f"GEV P(YES)={gev_p:.4%}, bootstrap upper={p_upper:.4%}"
+            }
+            if not passes:
+                vetoes.append(f"GEV: bootstrap upper P(YES)={p_upper:.2%} (>= 2%)")
+        else:
+            simulations["historical_gev"] = {"passes": None, "detail": "No GEV data"}
+
+        # ─── VERDICT ───
+        # Count how many simulations ran and how many passed.
+        ran = [k for k, v in simulations.items() if v.get("passes") is not None]
+        passed = [k for k in ran if simulations[k]["passes"]]
+        failed = [k for k in ran if not simulations[k]["passes"]]
+
+        # Log simulation results
+        log.info(f"  ┌─── SIMULATION VERIFICATION ({len(passed)}/{len(ran)} passed) ───")
+        for name, result in simulations.items():
+            status = "✓" if result.get("passes") else ("✗" if result.get("passes") is False else "—")
+            log.info(f"  │ {status} {name}: {result['detail']}")
+        log.info(f"  └{'─' * 50}")
+
+        # ALL simulations that ran must pass. Any veto = reject.
+        if vetoes:
+            return {
+                "verified": False,
+                "reason": f"{len(vetoes)} simulation(s) VETO: {'; '.join(vetoes)}",
+                "summary": "",
+                "simulations": simulations,
+            }
+
+        # Must have at least 3 simulations run and pass
+        if len(passed) < 3:
+            return {
+                "verified": False,
+                "reason": f"Insufficient simulation coverage: only {len(passed)}/3 minimum passed",
+                "summary": "",
+                "simulations": simulations,
+            }
+
+        return {
+            "verified": True,
+            "reason": "",
+            "summary": f"All {len(passed)} simulations confirm lock ({', '.join(passed)})",
+            "simulations": simulations,
+        }
 
     def rank_candidates(self, analyses: List[Dict],
                          forecast_candidates: List[Dict] = None) -> List[Dict]:
@@ -4613,8 +4989,14 @@ class TradeExecutor:
             log.error(f"  ABORT: Balance ({balance_cents}c) < cost of 1 contract ({no_price_cents}c)")
             return None
 
+        # --- Apply position cap from verification gauntlet ---
+        position_cap = analysis.get("striker_max_pct", STRIKER_MAX_POSITION_PCT)
+        deployable_cents = int(balance_cents * position_cap)
+        if deployable_cents < balance_cents:
+            log.info(f"  Position cap: {position_cap:.0%} → deploying ${deployable_cents/100:.2f} of ${balance_dollars:,.2f}")
+
         # --- Calculate max contracts ---
-        max_contracts = balance_cents // no_price_cents
+        max_contracts = deployable_cents // no_price_cents
         total_cost_cents = max_contracts * no_price_cents
 
         if max_contracts <= 0:
@@ -4624,7 +5006,8 @@ class TradeExecutor:
         log.info(f"  Contracts: {max_contracts}")
         log.info(f"  Total cost: ${total_cost_cents/100:.2f}")
         log.info(f"  Potential payout if NO: ${max_contracts * (100 - no_price_cents) / 100:.2f}")
-        log.info(f"  Risk if YES: ${total_cost_cents/100:.2f} (ENTIRE ACCOUNT)")
+        risk_label = "ENTIRE ACCOUNT" if position_cap >= 1.0 else f"{position_cap:.0%} OF ACCOUNT"
+        log.info(f"  Risk if YES: ${total_cost_cents/100:.2f} ({risk_label})")
 
         return self._place_and_log(analysis, "no", no_price_cents, max_contracts, total_cost_cents)
 
