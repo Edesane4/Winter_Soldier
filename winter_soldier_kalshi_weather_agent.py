@@ -47,6 +47,7 @@ import os
 import sys
 import time
 import json
+import signal
 import uuid
 import base64
 import sqlite3
@@ -448,6 +449,10 @@ class WinterSoldierDB:
         if not hasattr(self._local, 'conn') or self._local.conn is None:
             self._local.conn = sqlite3.connect(str(self.db_path))
             self._local.conn.row_factory = sqlite3.Row
+            # Crash safety: WAL mode + full sync prevents data loss on power failure
+            self._local.conn.execute("PRAGMA journal_mode=WAL")
+            self._local.conn.execute("PRAGMA synchronous=FULL")
+            self._local.conn.execute("PRAGMA foreign_keys=ON")
         return self._local.conn
 
     def _create_tables(self):
@@ -553,25 +558,27 @@ class WinterSoldierDB:
         self.conn.commit()
 
     def log_trade(self, trade_data: Dict) -> int:
-        """Insert a new trade record and return its ID."""
-        cursor = self.conn.cursor()
-        columns = ", ".join(trade_data.keys())
-        placeholders = ", ".join(["?"] * len(trade_data))
-        cursor.execute(
-            f"INSERT INTO trades ({columns}) VALUES ({placeholders})",
-            list(trade_data.values())
-        )
-        self.conn.commit()
-        return cursor.lastrowid
+        """Insert a new trade record and return its ID. Thread-safe."""
+        with self._lock:
+            cursor = self.conn.cursor()
+            columns = ", ".join(trade_data.keys())
+            placeholders = ", ".join(["?"] * len(trade_data))
+            cursor.execute(
+                f"INSERT INTO trades ({columns}) VALUES ({placeholders})",
+                list(trade_data.values())
+            )
+            self.conn.commit()
+            return cursor.lastrowid
 
     def update_trade(self, trade_id: int, updates: Dict):
-        """Update an existing trade record."""
-        set_clause = ", ".join([f"{k} = ?" for k in updates.keys()])
-        self.conn.cursor().execute(
-            f"UPDATE trades SET {set_clause} WHERE id = ?",
-            list(updates.values()) + [trade_id]
-        )
-        self.conn.commit()
+        """Update an existing trade record. Thread-safe."""
+        with self._lock:
+            set_clause = ", ".join([f"{k} = ?" for k in updates.keys()])
+            self.conn.cursor().execute(
+                f"UPDATE trades SET {set_clause} WHERE id = ?",
+                list(updates.values()) + [trade_id]
+            )
+            self.conn.commit()
 
     def get_pending_trades(self) -> List[Dict]:
         """Get all trades that haven't resolved yet."""
@@ -4348,42 +4355,9 @@ class TradeExecutor:
             })
             return None
 
-        # --- Immediately place limit sell at 99c ---
-        # NEVER hold to settlement. Post sell order so the market fills it
-        # as the price converges to reality. Capital freed instantly for
-        # the next lock. Minimum 1c/contract profit guaranteed.
-        # Safety: ensure sell price > buy price (guaranteed profit)
-        if SELL_LIMIT_PRICE_CENTS <= price_cents:
-            log.error(f"  SAFETY ABORT: Sell limit {SELL_LIMIT_PRICE_CENTS}c <= buy price {price_cents}c!")
-            return None
-        # Safety: Striker mode must ONLY trade NO side
-        if TRADE_MODE == "striker" and side != "no":
-            log.error(f"  SAFETY ABORT: Striker mode attempted {side} trade — must be NO only!")
-            return None
-        sell_order_id = None
-        try:
-            sell_client_id = str(uuid.uuid4())
-            sell_response = self.kalshi.create_order(
-                ticker=ticker,
-                side=side,       # Sell the same side we bought (NO)
-                action="sell",
-                order_type="limit",
-                count=contracts,
-                price_cents=SELL_LIMIT_PRICE_CENTS,  # Sell NO at 99c
-                client_order_id=sell_client_id,
-            )
-            sell_order_id = sell_response.get("order", {}).get("order_id",
-                            sell_response.get("order_id", "unknown"))
-
-            log.info(f"  *** LIMIT SELL POSTED: {contracts}x {side.upper()} @ 99c ***")
-            log.info(f"  *** Sell Order ID: {sell_order_id} ***")
-            log.info(f"  *** Capital freed on fill — ready for next lock ***")
-
-        except Exception as e:
-            log.warning(f"  Limit sell placement failed (will hold to settlement): {e}")
-            # Not fatal — we still hold the position and win at settlement
-
-        # --- Log successful trade ---
+        # --- IMMEDIATELY log buy to DB before posting sell ---
+        # This ensures the position is tracked even if the sell order fails
+        # or the process crashes between buy and sell placement.
         trade_id = self.db.log_trade({
             "timestamp": datetime.datetime.now(datetime.timezone.utc).isoformat(),
             "ticker": ticker,
@@ -4407,7 +4381,6 @@ class TradeExecutor:
             "notes": json.dumps({
                 "trade_mode": TRADE_MODE,
                 "sizing": "kelly" if TRADE_MODE != "conservative" else "full_account",
-                "limit_sell_order_id": sell_order_id,
                 "limit_sell_price": 99,
                 "gev_p_yes": analysis.get("gev_p_yes"),
                 "mc_p_yes": analysis.get("mc_p_yes"),
@@ -4424,8 +4397,50 @@ class TradeExecutor:
                 "projected_win_pct": analysis.get("projected_win_pct"),
             }),
         })
-
         log.info(f"  Trade logged to DB with ID: {trade_id}")
+
+        # --- Now place limit sell at 99c ---
+        # Safety: ensure sell price > buy price (guaranteed profit)
+        if SELL_LIMIT_PRICE_CENTS <= price_cents:
+            log.error(f"  SAFETY ABORT: Sell limit {SELL_LIMIT_PRICE_CENTS}c <= buy price {price_cents}c!")
+            return trade_id  # Buy is already logged — position tracked
+        # Safety: Striker mode must ONLY trade NO side
+        if TRADE_MODE == "striker" and side != "no":
+            log.error(f"  SAFETY ABORT: Striker mode attempted {side} trade — must be NO only!")
+            return trade_id  # Buy is already logged — position tracked
+        try:
+            sell_client_id = str(uuid.uuid4())
+            sell_response = self.kalshi.create_order(
+                ticker=ticker,
+                side=side,       # Sell the same side we bought (NO)
+                action="sell",
+                order_type="limit",
+                count=contracts,
+                price_cents=SELL_LIMIT_PRICE_CENTS,  # Sell NO at 99c
+                client_order_id=sell_client_id,
+            )
+            sell_order_id = sell_response.get("order", {}).get("order_id",
+                            sell_response.get("order_id", "unknown"))
+
+            log.info(f"  *** LIMIT SELL POSTED: {contracts}x {side.upper()} @ 99c ***")
+            log.info(f"  *** Sell Order ID: {sell_order_id} ***")
+            log.info(f"  *** Capital freed on fill — ready for next lock ***")
+
+            # Update DB record with sell order ID
+            self.db.update_trade(trade_id, {
+                "notes": json.dumps({
+                    "trade_mode": TRADE_MODE,
+                    "limit_sell_order_id": sell_order_id,
+                    "limit_sell_price": 99,
+                    "striker_lock_type": analysis.get("striker_lock_type"),
+                    "projected_win_pct": analysis.get("projected_win_pct"),
+                }),
+            })
+
+        except Exception as e:
+            log.warning(f"  Limit sell placement failed (will hold to settlement): {e}")
+            # Not fatal — position is tracked in DB and wins at settlement
+
         return trade_id
 
 
@@ -5186,6 +5201,23 @@ class WinterSoldier:
             log.error(f"Requested mode: {TRADE_MODE}. Shutting down.")
             sys.exit(1)
 
+        # Validate Striker constants are sensible — misconfigured constants = silent losses
+        if STRIKER_MAX_HEATING_RATE_F_PER_HR < 3.0 or STRIKER_MAX_HEATING_RATE_F_PER_HR > 10.0:
+            log.error(f"FATAL: STRIKER_MAX_HEATING_RATE={STRIKER_MAX_HEATING_RATE_F_PER_HR} is outside safe range [3-10]°F/hr")
+            sys.exit(1)
+        if STRIKER_MAX_COOLING_RATE_F_PER_HR < 1.0 or STRIKER_MAX_COOLING_RATE_F_PER_HR > 6.0:
+            log.error(f"FATAL: STRIKER_MAX_COOLING_RATE={STRIKER_MAX_COOLING_RATE_F_PER_HR} is outside safe range [1-6]°F/hr")
+            sys.exit(1)
+        if STRIKER_SAFETY_BUFFER_F < 3.0 or STRIKER_SAFETY_BUFFER_F > 15.0:
+            log.error(f"FATAL: STRIKER_SAFETY_BUFFER={STRIKER_SAFETY_BUFFER_F} is outside safe range [3-15]°F")
+            sys.exit(1)
+        if MAX_NO_BUY_PRICE_CENTS > 98:
+            log.error(f"FATAL: MAX_NO_BUY_PRICE={MAX_NO_BUY_PRICE_CENTS}c > 98c — no room for 99c sell limit!")
+            sys.exit(1)
+        if SELL_LIMIT_PRICE_CENTS < 99:
+            log.error(f"FATAL: SELL_LIMIT_PRICE={SELL_LIMIT_PRICE_CENTS}c < 99c — leaving profit on table!")
+            sys.exit(1)
+
         if KALSHI_ENV == "prod":
             log.warning("\n" + "!" * 70)
             log.warning("  PRODUCTION MODE ACTIVE — REAL MONEY WILL BE TRADED!")
@@ -5878,6 +5910,26 @@ class WinterSoldier:
 
         On startup, runs immediately (no initial delay).
         """
+        # --- SIGTERM handler: graceful shutdown on systemd/docker stop ---
+        self._shutdown_requested = False
+        def _handle_sigterm(signum, frame):
+            log.info("\nWinter Soldier received SIGTERM — initiating graceful shutdown.")
+            self._shutdown_requested = True
+        signal.signal(signal.SIGTERM, _handle_sigterm)
+
+        # --- Startup position reconciliation ---
+        try:
+            active_count = self.db.count_active_positions()
+            balance_cents = self.kalshi.get_balance()
+            log.info(f"  Startup check: {active_count} active positions in DB, "
+                     f"balance=${balance_cents/100:,.2f}")
+            if active_count > 0:
+                log.info(f"  WARNING: {active_count} open positions from previous session — "
+                         f"checking settlements before new trades.")
+                self.executor.check_pending_trades()
+        except Exception as e:
+            log.warning(f"  Startup reconciliation failed (non-fatal): {e}")
+
         if TRADE_MODE == "striker":
             default_cycle_minutes = STRIKER_CYCLE_MINUTES
             log.info("\nWinter Soldier entering STRIKER autonomous loop.")
@@ -5893,7 +5945,7 @@ class WinterSoldier:
             log.info("Press Ctrl+C to stop.\n")
 
         cycle_count = 0
-        while True:
+        while not self._shutdown_requested:
             cycle_count += 1
             try:
                 # Check if we're in a burst window for logging
@@ -5941,7 +5993,14 @@ class WinterSoldier:
                 log.info("\nWinter Soldier shutting down (user interrupt during sleep).")
                 break
 
-        # Cleanup
+        # Cleanup: warn about open positions before shutdown
+        try:
+            active = self.db.count_active_positions()
+            if active > 0:
+                log.warning(f"  SHUTDOWN WARNING: {active} open positions still tracked in DB. "
+                            f"These will be reconciled on next startup.")
+        except Exception:
+            pass
         self.db.close()
         log.info("Winter Soldier terminated. Database closed.")
 
