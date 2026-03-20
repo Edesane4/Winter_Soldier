@@ -171,9 +171,9 @@ STRIKER_MAX_POSITION_PCT = float(os.getenv("STRIKER_MAX_POSITION_PCT", "1.00")) 
 STRIKER_MAX_CONCURRENT = int(os.getenv("STRIKER_MAX_CONCURRENT", "10"))   # 10 simultaneous guaranteed positions
 STRIKER_MAX_TRADES_PER_CYCLE = int(os.getenv("STRIKER_MAX_TRADES_PER_CYCLE", "20"))  # 20 trades per scan
 STRIKER_CYCLE_MINUTES = int(os.getenv("STRIKER_CYCLE_MINUTES", "3"))      # Scan every 3 minutes — speed is edge
-STRIKER_MAX_HEATING_RATE_F_PER_HR = float(os.getenv("STRIKER_MAX_HEATING_RATE", "6.0"))  # Max °F/hour heating (record events can hit 6-7°F/hr)
-STRIKER_MAX_COOLING_RATE_F_PER_HR = float(os.getenv("STRIKER_MAX_COOLING_RATE", "3.0"))  # Max °F/hour cooling (radiative cooling rate)
-STRIKER_SAFETY_BUFFER_F = float(os.getenv("STRIKER_SAFETY_BUFFER", "5.0"))  # Extra °F safety margin (covers unusual weather patterns)
+STRIKER_MAX_HEATING_RATE_F_PER_HR = float(os.getenv("STRIKER_MAX_HEATING_RATE", "7.0"))  # Max °F/hour heating — Chinook/Santa Ana winds can hit 10°F/hr; 7 covers 99.9% of events
+STRIKER_MAX_COOLING_RATE_F_PER_HR = float(os.getenv("STRIKER_MAX_COOLING_RATE", "5.0"))  # Max °F/hour cooling — cold fronts can drop 20°F in 2-3 hours (6-10°F/hr); 5 covers synoptic-scale events
+STRIKER_SAFETY_BUFFER_F = float(os.getenv("STRIKER_SAFETY_BUFFER", "8.0"))  # Extra °F safety margin — NWS forecast errors can be 5-10°F; 8°F covers model busts + microclimate effects
 
 # --- Forecast-vs-Market Edge (YES-side) Strategy ---
 # When NWS forecasts a temperature bucket but the market underprices it, buy YES.
@@ -427,6 +427,34 @@ def get_min_cooling_hour(city_code: str) -> int:
     just before sunrise. After this hour, temps start rising — no further cooling.
     """
     return 5  # 5 AM — conservative: cooling stops by dawn
+
+
+def hours_until_min_cooling(current_hour: int, min_cooling_hour: int) -> int:
+    """
+    Calculate hours of cooling remaining, correctly handling midnight crossover.
+
+    Cooling happens overnight: temps drop from evening through dawn (~5 AM).
+    At 11 PM (hour=23) with min_cooling at 5 AM, there are 6 hours of cooling left.
+    At 8 AM (hour=8) with min_cooling at 5 AM, cooling is done (0 hours).
+
+    The naive `min_cooling_hour - current_hour` fails at night because
+    23 > 5, producing a negative number that gets clamped to 0.
+
+    Cooling window is defined as: after sunset (~18:00) through min_cooling_hour.
+    Between min_cooling_hour and sunset, cooling is NOT active (daytime warming).
+    """
+    # Sunset hour: after this, cooling resumes. Conservative = 18 (6 PM).
+    sunset_hour = 18
+
+    if current_hour >= sunset_hour:
+        # Evening/night: cooling is active, wraps through midnight
+        return (24 - current_hour) + min_cooling_hour
+    elif current_hour < min_cooling_hour:
+        # Pre-dawn: still cooling, hours left until minimum
+        return min_cooling_hour - current_hour
+    else:
+        # Daytime (between min_cooling_hour and sunset): cooling is over
+        return 0
 
 
 # ============================================================================
@@ -1453,12 +1481,24 @@ class WeatherDataEngine:
                     newest_timestamp = timestamp
 
                 if date_str not in daily_temps:
-                    daily_temps[date_str] = {"max": float(temp_f), "min": float(temp_f)}
+                    daily_temps[date_str] = {"max": float(temp_f), "min": float(temp_f), "obs_count": 1}
                 else:
+                    daily_temps[date_str]["obs_count"] = daily_temps[date_str].get("obs_count", 0) + 1
                     if temp_f > daily_temps[date_str]["max"]:
                         daily_temps[date_str]["max"] = float(temp_f)
                     if temp_f < daily_temps[date_str]["min"]:
                         daily_temps[date_str]["min"] = float(temp_f)
+
+            # Warn about sparse observation days — if sensor was offline during
+            # coldest hours (2-5 AM), the "min" could be 10-15°F too high.
+            # NWS stations typically report every hour (~24 obs/day).
+            for date_str, temps in daily_temps.items():
+                obs_count = temps.get("obs_count", 0)
+                if obs_count < 12:
+                    log.warning(
+                        f"  SPARSE OBS: {station_id} {date_str} has only {obs_count} readings "
+                        f"(expected ~24). Min={temps['min']}°F may be unreliable."
+                    )
 
             # Freshness check: warn if newest observation is > 3 hours old
             if newest_timestamp and len(newest_timestamp) >= 19:
@@ -3074,6 +3114,15 @@ class DeepAnalysisEngine:
                 # Select the correct observation based on market metric:
                 # HIGH markets use the daily max, LOW markets use the daily min
                 observed_max = day_obs["max"] if metric == "high" else day_obs["min"]
+                # For LOW markets: if the station has sparse observations, the
+                # recorded min may be much higher than the true min (sensor offline
+                # during coldest hours). Do NOT trust the min for lock decisions.
+                if metric == "low" and day_obs.get("obs_count", 0) < 12:
+                    log.warning(
+                        f"  Discarding sparse obs min={observed_max}°F for {target_date_str} "
+                        f"({day_obs.get('obs_count', 0)} readings < 12 required)"
+                    )
+                    observed_max = None
 
         # Check if observed temp already exceeds threshold (can't sell NO)
         if direction == "above" and observed_max is not None and observed_max >= threshold:
@@ -3118,7 +3167,7 @@ class DeepAnalysisEngine:
                 if is_today and observed_max is not None:
                     current_hour = get_city_local_hour(city_code)
                     min_cooling_hour = get_min_cooling_hour(city_code)
-                    hours_cooling_left = max(0, min_cooling_hour - current_hour) if current_hour < min_cooling_hour else 0
+                    hours_cooling_left = hours_until_min_cooling(current_hour, min_cooling_hour)
                     min_possible = (observed_max -
                                     STRIKER_MAX_COOLING_RATE_F_PER_HR * hours_cooling_left -
                                     STRIKER_SAFETY_BUFFER_F)
@@ -3128,7 +3177,7 @@ class DeepAnalysisEngine:
                 if not could_lock and is_today and nws_hourly_max is not None:
                     current_hour = get_city_local_hour(city_code)
                     min_cooling_hour = get_min_cooling_hour(city_code)
-                    hours_cooling_left = max(0, min_cooling_hour - current_hour) if current_hour < min_cooling_hour else 0
+                    hours_cooling_left = hours_until_min_cooling(current_hour, min_cooling_hour)
                     min_possible = (nws_hourly_max -
                                     STRIKER_MAX_COOLING_RATE_F_PER_HR * hours_cooling_left -
                                     STRIKER_SAFETY_BUFFER_F)
@@ -3273,7 +3322,7 @@ class DeepAnalysisEngine:
 
                     current_hour = get_city_local_hour(city_code)
                     min_cooling_hour = get_min_cooling_hour(city_code)
-                    hours_cooling_left = max(0, min_cooling_hour - current_hour) if current_hour < min_cooling_hour else 0
+                    hours_cooling_left = hours_until_min_cooling(current_hour, min_cooling_hour)
                     min_possible_temp = (observed_max -
                                          STRIKER_MAX_COOLING_RATE_F_PER_HR * hours_cooling_left -
                                          STRIKER_SAFETY_BUFFER_F)
@@ -3285,7 +3334,7 @@ class DeepAnalysisEngine:
                 if nws_hourly_max is not None:
                     current_hour = get_city_local_hour(city_code)
                     min_cooling_hour = get_min_cooling_hour(city_code)
-                    hours_cooling_left = max(0, min_cooling_hour - current_hour) if current_hour < min_cooling_hour else 0
+                    hours_cooling_left = hours_until_min_cooling(current_hour, min_cooling_hour)
                     min_possible_temp = (nws_hourly_max -
                                          STRIKER_MAX_COOLING_RATE_F_PER_HR * hours_cooling_left -
                                          STRIKER_SAFETY_BUFFER_F)
@@ -3596,6 +3645,9 @@ class DeepAnalysisEngine:
                 day_obs = observations.get(target_date_str)
                 if day_obs is not None:
                     observed_max = day_obs["max"] if metric == "high" else day_obs["min"]
+                    # Discard sparse LOW mins (sensor offline during coldest hours)
+                    if metric == "low" and day_obs.get("obs_count", 0) < 12:
+                        observed_max = None
 
         if observed_max is not None:
             obs_label = "max" if metric == "high" else "min"
@@ -3849,7 +3901,7 @@ class DeepAnalysisEngine:
             min_cooling_hour = get_min_cooling_hour(city_code)
 
             if gap_above_strike > STRIKER_SAFETY_BUFFER_F:
-                hours_cooling_left = max(0, min_cooling_hour - current_hour) if current_hour < min_cooling_hour else 0
+                hours_cooling_left = hours_until_min_cooling(current_hour, min_cooling_hour)
                 min_possible = (observed_min -
                                 STRIKER_MAX_COOLING_RATE_F_PER_HR * hours_cooling_left -
                                 STRIKER_SAFETY_BUFFER_F)
@@ -3925,7 +3977,7 @@ class DeepAnalysisEngine:
                 physics_label = "observed min"
 
             if physics_base is not None:
-                hours_cooling_left = max(0, min_cooling_hour - current_hour) if current_hour < min_cooling_hour else 0
+                hours_cooling_left = hours_until_min_cooling(current_hour, min_cooling_hour)
                 min_possible = (physics_base -
                                 STRIKER_MAX_COOLING_RATE_F_PER_HR * hours_cooling_left -
                                 STRIKER_SAFETY_BUFFER_F)
@@ -5351,14 +5403,16 @@ class WinterSoldier:
             sys.exit(1)
 
         # Validate Striker constants are sensible — misconfigured constants = silent losses
-        if STRIKER_MAX_HEATING_RATE_F_PER_HR < 3.0 or STRIKER_MAX_HEATING_RATE_F_PER_HR > 10.0:
-            log.error(f"FATAL: STRIKER_MAX_HEATING_RATE={STRIKER_MAX_HEATING_RATE_F_PER_HR} is outside safe range [3-10]°F/hr")
+        # Lower bounds are the MINIMUM safe values; going below them means the physics
+        # model underestimates what weather can actually do → false "guaranteed" locks
+        if STRIKER_MAX_HEATING_RATE_F_PER_HR < 5.0 or STRIKER_MAX_HEATING_RATE_F_PER_HR > 12.0:
+            log.error(f"FATAL: STRIKER_MAX_HEATING_RATE={STRIKER_MAX_HEATING_RATE_F_PER_HR} is outside safe range [5-12]°F/hr")
             sys.exit(1)
-        if STRIKER_MAX_COOLING_RATE_F_PER_HR < 1.0 or STRIKER_MAX_COOLING_RATE_F_PER_HR > 6.0:
-            log.error(f"FATAL: STRIKER_MAX_COOLING_RATE={STRIKER_MAX_COOLING_RATE_F_PER_HR} is outside safe range [1-6]°F/hr")
+        if STRIKER_MAX_COOLING_RATE_F_PER_HR < 4.0 or STRIKER_MAX_COOLING_RATE_F_PER_HR > 10.0:
+            log.error(f"FATAL: STRIKER_MAX_COOLING_RATE={STRIKER_MAX_COOLING_RATE_F_PER_HR} is outside safe range [4-10]°F/hr")
             sys.exit(1)
-        if STRIKER_SAFETY_BUFFER_F < 3.0 or STRIKER_SAFETY_BUFFER_F > 15.0:
-            log.error(f"FATAL: STRIKER_SAFETY_BUFFER={STRIKER_SAFETY_BUFFER_F} is outside safe range [3-15]°F")
+        if STRIKER_SAFETY_BUFFER_F < 5.0 or STRIKER_SAFETY_BUFFER_F > 20.0:
+            log.error(f"FATAL: STRIKER_SAFETY_BUFFER={STRIKER_SAFETY_BUFFER_F} is outside safe range [5-20]°F")
             sys.exit(1)
         if MAX_NO_BUY_PRICE_CENTS > 98:
             log.error(f"FATAL: MAX_NO_BUY_PRICE={MAX_NO_BUY_PRICE_CENTS}c > 98c — no room for 99c sell limit!")
