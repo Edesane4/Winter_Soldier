@@ -858,7 +858,13 @@ class KalshiAPIClient:
                     log.error(f"API error {response.status_code}: {response.text}")
                     response.raise_for_status()
 
-                return response.json() if response.text else {}
+                if not response.text:
+                    return {}
+                try:
+                    return response.json()
+                except (ValueError, json.JSONDecodeError) as je:
+                    log.error(f"  Kalshi API returned invalid JSON: {str(response.text)[:200]}")
+                    return {}
 
             except requests.exceptions.ConnectionError as e:
                 delay = RETRY_BASE_DELAY * (2 ** attempt)
@@ -1040,8 +1046,18 @@ class WeatherDataEngine:
     def __init__(self):
         self.session = requests.Session()
         self.session.headers.update({"User-Agent": NWS_USER_AGENT})
+        # Thread-local sessions for concurrent API calls (requests.Session is NOT thread-safe)
+        self._thread_local = threading.local()
         # Cache for historical data to avoid redundant API calls within a session
         self._hist_cache: Dict[str, pd.DataFrame] = {}
+
+    @property
+    def _thread_session(self) -> requests.Session:
+        """Thread-local session for safe concurrent API calls."""
+        if not hasattr(self._thread_local, 'session'):
+            self._thread_local.session = requests.Session()
+            self._thread_local.session.headers.update({"User-Agent": NWS_USER_AGENT})
+        return self._thread_local.session
 
     # --- Historical Data (NOAA CDO or Visual Crossing fallback) ---
 
@@ -1134,7 +1150,7 @@ class WeatherDataEngine:
                 }
                 headers = {"token": NOAA_API_TOKEN}
 
-                resp = self.session.get(url, params=params, headers=headers, timeout=30)
+                resp = self._thread_session.get(url, params=params, headers=headers, timeout=30)
                 if resp.status_code == 200:
                     data = resp.json().get("results", [])
                     for r in data:
@@ -1176,7 +1192,7 @@ class WeatherDataEngine:
                 "contentType": "json",
             }
 
-            resp = self.session.get(url, params=params, timeout=60)
+            resp = self._thread_session.get(url, params=params, timeout=60)
             if resp.status_code == 200:
                 data = resp.json().get("days", [])
                 col = "tempmax" if metric == "high" else "tempmin"
@@ -1210,7 +1226,7 @@ class WeatherDataEngine:
                 "timezone": cfg.get("timezone", "America/New_York"),
             }
 
-            resp = self.session.get(url, params=params, timeout=120)
+            resp = self._thread_session.get(url, params=params, timeout=120)
             if resp.status_code == 200:
                 data = resp.json()
                 daily = data.get("daily", {})
@@ -1242,7 +1258,7 @@ class WeatherDataEngine:
         try:
             # Step 1: Get forecast office/grid from coordinates
             points_url = f"https://api.weather.gov/points/{cfg['lat']},{cfg['lon']}"
-            resp = self.session.get(points_url, timeout=15)
+            resp = self._thread_session.get(points_url, timeout=15)
             if resp.status_code != 200:
                 log.debug(f"NWS points API returned {resp.status_code}")
                 return None
@@ -1253,7 +1269,7 @@ class WeatherDataEngine:
                 return None
 
             # Step 2: Get detailed forecast
-            resp = self.session.get(forecast_url, timeout=15)
+            resp = self._thread_session.get(forecast_url, timeout=15)
             if resp.status_code != 200:
                 return None
 
@@ -1304,7 +1320,7 @@ class WeatherDataEngine:
 
         try:
             url = f"https://api.weather.gov/gridpoints/{gridpoint}/forecast/hourly"
-            resp = self.session.get(url, timeout=20)
+            resp = self._thread_session.get(url, timeout=20)
             if resp.status_code != 200:
                 log.debug(f"NWS hourly gridpoint returned {resp.status_code} for {city_code}")
                 return self._get_nws_hourly_via_points(cfg)
@@ -1323,7 +1339,7 @@ class WeatherDataEngine:
         """Fallback: fetch hourly forecast via points API when gridpoint is not configured."""
         try:
             points_url = f"https://api.weather.gov/points/{cfg['lat']},{cfg['lon']}"
-            resp = self.session.get(points_url, timeout=15)
+            resp = self._thread_session.get(points_url, timeout=15)
             if resp.status_code != 200:
                 return None
 
@@ -1331,7 +1347,7 @@ class WeatherDataEngine:
             if not hourly_url:
                 return None
 
-            resp = self.session.get(hourly_url, timeout=20)
+            resp = self._thread_session.get(hourly_url, timeout=20)
             if resp.status_code != 200:
                 return None
 
@@ -1397,7 +1413,7 @@ class WeatherDataEngine:
         try:
             url = f"https://api.weather.gov/stations/{station_id}/observations"
             params = {"limit": hours}  # Roughly 1 observation per hour
-            resp = self.session.get(url, params=params, timeout=20)
+            resp = self._thread_session.get(url, params=params, timeout=20)
             if resp.status_code != 200:
                 log.debug(f"NWS observations returned {resp.status_code} for {station_id}")
                 return None
@@ -1407,6 +1423,7 @@ class WeatherDataEngine:
                 return None
 
             daily_max: Dict[str, float] = {}
+            newest_timestamp = None
             for obs in features:
                 props = obs.get("properties", {})
                 temp_c = props.get("temperature", {}).get("value")
@@ -1419,8 +1436,23 @@ class WeatherDataEngine:
                 if not date_str:
                     continue
 
+                # Track newest observation timestamp for freshness check
+                if newest_timestamp is None or timestamp > newest_timestamp:
+                    newest_timestamp = timestamp
+
                 if date_str not in daily_max or temp_f > daily_max[date_str]:
                     daily_max[date_str] = float(temp_f)
+
+            # Freshness check: warn if newest observation is > 3 hours old
+            if newest_timestamp and len(newest_timestamp) >= 19:
+                try:
+                    obs_time = datetime.datetime.fromisoformat(
+                        newest_timestamp.replace("Z", "+00:00"))
+                    age_hours = (datetime.datetime.now(datetime.timezone.utc) - obs_time).total_seconds() / 3600
+                    if age_hours > 3.0:
+                        log.warning(f"  STALE DATA: {station_id} newest observation is {age_hours:.1f}h old")
+                except Exception:
+                    pass
 
             return daily_max if daily_max else None
 
@@ -1483,7 +1515,7 @@ class WeatherDataEngine:
             # NWS API: fetch recent CLI (Daily Climate Report) products
             # CLI is the daily report; CLM is the monthly report
             url = f"https://api.weather.gov/products/types/CLI/locations/{cli_station}"
-            resp = self.session.get(url, timeout=20)
+            resp = self._thread_session.get(url, timeout=20)
             if resp.status_code != 200:
                 log.debug(f"NWS CLI product list returned {resp.status_code} for {cli_station}")
                 return None
@@ -1508,7 +1540,7 @@ class WeatherDataEngine:
                 return None
 
             # Fetch the actual CLI report text
-            resp = self.session.get(product_url, timeout=20)
+            resp = self._thread_session.get(product_url, timeout=20)
             if resp.status_code != 200:
                 log.debug(f"NWS CLI product fetch returned {resp.status_code}")
                 return None
@@ -1642,7 +1674,7 @@ class WeatherDataEngine:
                     "models": model_name,
                 }
 
-                resp = self.session.get(url, params=params, timeout=15)
+                resp = self._thread_session.get(url, params=params, timeout=15)
                 if resp.status_code == 200:
                     data = resp.json()
                     daily = data.get("daily", {})
@@ -1738,7 +1770,7 @@ class WeatherDataEngine:
                 "models": "gfs_seamless",
             }
 
-            resp = self.session.get(url, params=params, timeout=30)
+            resp = self._thread_session.get(url, params=params, timeout=30)
             if resp.status_code == 200:
                 data = resp.json()
                 daily = data.get("daily", {})
@@ -1773,7 +1805,7 @@ class WeatherDataEngine:
                 "contentType": "json",
             }
 
-            resp = self.session.get(url, params=params, timeout=30)
+            resp = self._thread_session.get(url, params=params, timeout=30)
             if resp.status_code == 200:
                 data = resp.json()
                 days = data.get("days", [])
