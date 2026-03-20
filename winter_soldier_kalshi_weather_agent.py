@@ -1875,6 +1875,11 @@ class StatisticalEngine:
             # MLE fit of GEV distribution
             shape, loc, scale = genextreme.fit(fit_data, method="MLE")
 
+            # Validate fit quality — degenerate parameters cause downstream crashes
+            if not (np.isfinite(shape) and np.isfinite(loc) and np.isfinite(scale) and scale > 0):
+                log.warning(f"  GEV fit produced invalid params: shape={shape}, loc={loc}, scale={scale}")
+                return 0.0, float(np.mean(temps)), max(float(np.std(temps)), 1.0)
+
             # For lows, negate location back to original domain.
             # When fitting -data for minima→maxima transformation, only the location
             # parameter is negated. The shape parameter governs tail heaviness and
@@ -2000,7 +2005,7 @@ class StatisticalEngine:
 
     def bootstrap_confidence(self, temps: np.ndarray, threshold: float,
                               metric: str, direction: str = "above",
-                              n_bootstrap: int = 100) -> Tuple[float, float, float]:
+                              n_bootstrap: int = 500) -> Tuple[float, float, float]:
         """
         Compute bootstrap confidence interval on the tail probability estimate.
 
@@ -2029,6 +2034,8 @@ class StatisticalEngine:
             boot_sample = np.random.choice(temps, size=len(temps), replace=True)
             try:
                 shape, loc, scale = genextreme.fit(boot_sample if metric == "high" else -boot_sample)
+                if not (np.isfinite(shape) and np.isfinite(loc) and np.isfinite(scale) and scale > 0):
+                    continue  # Skip degenerate bootstrap sample
                 if metric == "low":
                     loc = -loc
                     # Do NOT negate shape — consistent with fit_gev(). Shape governs
@@ -2107,8 +2114,18 @@ class StatisticalEngine:
             estimates.append(multi_model_p_yes)
             weights.append(1.5)
 
-        estimates = np.array(estimates)
-        weights = np.array(weights)
+        estimates = np.array(estimates, dtype=float)
+        weights = np.array(weights, dtype=float)
+
+        # Guard against NaN/inf from upstream model failures
+        valid_mask = np.isfinite(estimates)
+        if not np.any(valid_mask):
+            log.warning("  All model estimates are NaN/inf — defaulting to 0.5")
+            return 0.5
+        if not np.all(valid_mask):
+            log.warning(f"  Filtering {(~valid_mask).sum()} NaN/inf model estimates")
+            estimates = estimates[valid_mask]
+            weights = weights[valid_mask]
 
         combined = np.average(estimates, weights=weights)
         return float(np.clip(combined, 0, 1))
