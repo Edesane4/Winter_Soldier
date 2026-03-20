@@ -1055,6 +1055,7 @@ class WeatherDataEngine:
         self._thread_local = threading.local()
         # Cache for historical data to avoid redundant API calls within a session
         self._hist_cache: Dict[str, pd.DataFrame] = {}
+        self._hist_cache_lock = threading.Lock()
 
     @property
     def _thread_session(self) -> requests.Session:
@@ -1083,19 +1084,23 @@ class WeatherDataEngine:
             DataFrame with columns ['date', 'temp'] where temp is in Fahrenheit.
         """
         cache_key = f"{city_code}_{metric}_{years_back}"
-        if cache_key in self._hist_cache:
-            return self._hist_cache[cache_key]
 
-        # Check for cached CSV on disk
-        csv_path = DATA_DIR / f"hist_{city_code}_{metric}_{years_back}y.csv"
-        if csv_path.exists():
-            # Use cached data if less than 30 days old
-            file_age_days = (time.time() - csv_path.stat().st_mtime) / 86400
-            if file_age_days < 30:
-                df = pd.read_csv(csv_path, parse_dates=["date"])
-                self._hist_cache[cache_key] = df
-                log.info(f"Loaded cached historical data: {csv_path} ({len(df)} records)")
-                return df
+        # Thread-safe cache check — prevents thundering herd where 6 threads
+        # all miss the cache and redundantly load the same 11K-row CSV
+        with self._hist_cache_lock:
+            if cache_key in self._hist_cache:
+                return self._hist_cache[cache_key]
+
+            # Check for cached CSV on disk
+            csv_path = DATA_DIR / f"hist_{city_code}_{metric}_{years_back}y.csv"
+            if csv_path.exists():
+                # Use cached data if less than 30 days old
+                file_age_days = (time.time() - csv_path.stat().st_mtime) / 86400
+                if file_age_days < 30:
+                    df = pd.read_csv(csv_path, parse_dates=["date"])
+                    self._hist_cache[cache_key] = df
+                    log.info(f"Loaded cached historical data: {csv_path} ({len(df)} records)")
+                    return df
 
         cfg = CITY_CONFIG.get(city_code)
         if not cfg:
@@ -1119,7 +1124,8 @@ class WeatherDataEngine:
         if df is not None and not df.empty:
             # Cache to disk
             df.to_csv(csv_path, index=False)
-            self._hist_cache[cache_key] = df
+            with self._hist_cache_lock:
+                self._hist_cache[cache_key] = df
             log.info(f"Fetched & cached historical data for {city_code}/{metric}: {len(df)} records")
         else:
             log.warning(f"No historical data available for {city_code}/{metric}")
@@ -2010,12 +2016,16 @@ class StatisticalEngine:
 
     def bootstrap_confidence(self, temps: np.ndarray, threshold: float,
                               metric: str, direction: str = "above",
-                              n_bootstrap: int = 500) -> Tuple[float, float, float]:
+                              n_bootstrap: int = 500,
+                              precomputed_fits: Optional[List] = None) -> Tuple[float, float, float]:
         """
         Compute bootstrap confidence interval on the tail probability estimate.
 
         Resamples the historical data, refits GEV each time, and computes the
         tail probability — giving a distribution of P(YES) estimates.
+
+        If precomputed_fits is provided, skip the expensive resampling/fitting
+        and just evaluate tail probabilities using cached (shape, loc, scale) tuples.
 
         Returns:
             Tuple of (median_p, lower_95, upper_95) probability estimates.
@@ -2033,22 +2043,29 @@ class StatisticalEngine:
             upper = float(np.clip(p + uncertainty_scale * (1.0 - p), 0.0, 1.0))
             return p, lower, upper
 
-        probabilities = []
-        for _ in range(n_bootstrap):
-            # Resample with replacement
-            boot_sample = np.random.choice(temps, size=len(temps), replace=True)
-            try:
-                shape, loc, scale = genextreme.fit(boot_sample if metric == "high" else -boot_sample)
-                if not (np.isfinite(shape) and np.isfinite(loc) and np.isfinite(scale) and scale > 0):
-                    continue  # Skip degenerate bootstrap sample
-                if metric == "low":
-                    loc = -loc
-                    # Do NOT negate shape — consistent with fit_gev(). Shape governs
-                    # tail heaviness and retains its sign after the negation transform.
+        # Use precomputed fits if available (shared across candidates with same city/metric/month)
+        if precomputed_fits is not None:
+            probabilities = []
+            for shape, loc, scale in precomputed_fits:
                 p = self.compute_tail_probability(threshold, shape, loc, scale, metric, direction)
                 probabilities.append(p)
-            except Exception:
-                continue
+        else:
+            probabilities = []
+            for _ in range(n_bootstrap):
+                # Resample with replacement
+                boot_sample = np.random.choice(temps, size=len(temps), replace=True)
+                try:
+                    shape, loc, scale = genextreme.fit(boot_sample if metric == "high" else -boot_sample)
+                    if not (np.isfinite(shape) and np.isfinite(loc) and np.isfinite(scale) and scale > 0):
+                        continue  # Skip degenerate bootstrap sample
+                    if metric == "low":
+                        loc = -loc
+                        # Do NOT negate shape — consistent with fit_gev(). Shape governs
+                        # tail heaviness and retains its sign after the negation transform.
+                    p = self.compute_tail_probability(threshold, shape, loc, scale, metric, direction)
+                    probabilities.append(p)
+                except Exception:
+                    continue
 
         if not probabilities:
             return 0.5, 0.0, 1.0
@@ -2059,6 +2076,29 @@ class StatisticalEngine:
             float(np.percentile(probs, 2.5)),
             float(np.percentile(probs, 97.5)),
         )
+
+    def bootstrap_resample_fits(self, temps: np.ndarray, metric: str,
+                                n_bootstrap: int = 500) -> List[Tuple[float, float, float]]:
+        """
+        Perform the expensive part of bootstrap: resample + fit GEV N times.
+
+        Returns a list of (shape, loc, scale) tuples that can be reused across
+        multiple candidates sharing the same city/metric/month (different thresholds).
+        This avoids fitting GEV 500× per candidate when 6 candidates share the same data.
+        """
+        fits = []
+        for _ in range(n_bootstrap):
+            boot_sample = np.random.choice(temps, size=len(temps), replace=True)
+            try:
+                shape, loc, scale = genextreme.fit(boot_sample if metric == "high" else -boot_sample)
+                if not (np.isfinite(shape) and np.isfinite(loc) and np.isfinite(scale) and scale > 0):
+                    continue
+                if metric == "low":
+                    loc = -loc
+                fits.append((shape, loc, scale))
+            except Exception:
+                continue
+        return fits
 
     def combined_model_probability(
         self,
@@ -2834,6 +2874,16 @@ class DeepAnalysisEngine:
         # Cache GEV fit parameters per city/metric/month to avoid re-fitting
         # for multiple candidates in the same city on the same date
         self._gev_cache: Dict[str, Dict] = {}
+        self._gev_cache_lock = threading.Lock()
+        # Cache bootstrap GEV fits per city/metric/month — the expensive part
+        # (500 resamples × genextreme.fit) is done ONCE and shared across all
+        # candidates with different thresholds in the same city/metric/month
+        self._bootstrap_fits_cache: Dict[str, List] = {}
+        self._bootstrap_cache_lock = threading.Lock()
+        # Per-key locks: threads for the SAME city/metric/month wait for the
+        # first thread's result; threads for DIFFERENT keys proceed in parallel
+        self._bootstrap_key_locks: Dict[str, threading.Lock] = {}
+        self._gev_key_locks: Dict[str, threading.Lock] = {}
 
     # --- Market Microstructure Analysis (inspired by cpratim/Kalshi-Weather-Trading) ---
 
@@ -3351,57 +3401,87 @@ class DeepAnalysisEngine:
             target_doy = datetime.date.today().timetuple().tm_yday
 
         # Check if we have a cached GEV fit for this city/metric/month
+        # Per-key locking: threads for the SAME city/metric/month wait for the
+        # first thread to compute; threads for DIFFERENT keys proceed in parallel
         gev_cache_key = f"{city_code}_{metric}_{target_month}"
-        cached_gev = self._gev_cache.get(gev_cache_key)
 
-        if cached_gev:
-            seasonal_temps = cached_gev["seasonal_temps"]
-            shape, loc, scale = cached_gev["shape"], cached_gev["loc"], cached_gev["scale"]
-        else:
-            hist_df = self.weather.get_historical_temps(city_code, metric, years_back=30)
-            if hist_df.empty:
-                analysis["rejection_reason"] = "No historical data available"
-                log.warning(f"  REJECTED: {analysis['rejection_reason']}")
-                return analysis
+        # Get or create per-key lock
+        with self._gev_cache_lock:
+            if gev_cache_key not in self._gev_key_locks:
+                self._gev_key_locks[gev_cache_key] = threading.Lock()
+            gev_key_lock = self._gev_key_locks[gev_cache_key]
 
-            # Filter historical data to same time of year (±15 days window)
-            hist_df["doy"] = hist_df["date"].dt.dayofyear
-            doy_window = 15
-            if target_doy <= doy_window:
-                mask = (hist_df["doy"] <= target_doy + doy_window) | \
-                       (hist_df["doy"] >= 365 + target_doy - doy_window)
-            elif target_doy >= 365 - doy_window:
-                mask = (hist_df["doy"] >= target_doy - doy_window) | \
-                       (hist_df["doy"] <= target_doy + doy_window - 365)
+        with gev_key_lock:
+            cached_gev = self._gev_cache.get(gev_cache_key)
+
+            if cached_gev:
+                seasonal_temps = cached_gev["seasonal_temps"]
+                shape, loc, scale = cached_gev["shape"], cached_gev["loc"], cached_gev["scale"]
             else:
-                mask = (hist_df["doy"] >= target_doy - doy_window) & \
-                       (hist_df["doy"] <= target_doy + doy_window)
+                hist_df = self.weather.get_historical_temps(city_code, metric, years_back=30)
+                if hist_df.empty:
+                    analysis["rejection_reason"] = "No historical data available"
+                    log.warning(f"  REJECTED: {analysis['rejection_reason']}")
+                    return analysis
 
-            seasonal_temps = hist_df.loc[mask, "temp"].dropna().values
+                # Filter historical data to same time of year (±15 days window)
+                hist_df["doy"] = hist_df["date"].dt.dayofyear
+                doy_window = 15
+                if target_doy <= doy_window:
+                    mask = (hist_df["doy"] <= target_doy + doy_window) | \
+                           (hist_df["doy"] >= 365 + target_doy - doy_window)
+                elif target_doy >= 365 - doy_window:
+                    mask = (hist_df["doy"] >= target_doy - doy_window) | \
+                           (hist_df["doy"] <= target_doy + doy_window - 365)
+                else:
+                    mask = (hist_df["doy"] >= target_doy - doy_window) & \
+                           (hist_df["doy"] <= target_doy + doy_window)
 
-            if len(seasonal_temps) < 30:
-                mask_wide = (hist_df["date"].dt.month == target_month)
-                seasonal_temps = hist_df.loc[mask_wide, "temp"].dropna().values
+                seasonal_temps = hist_df.loc[mask, "temp"].dropna().values
 
-            if len(seasonal_temps) < 20:
-                analysis["rejection_reason"] = f"Insufficient historical data ({len(seasonal_temps)} obs)"
-                log.warning(f"  REJECTED: {analysis['rejection_reason']}")
-                return analysis
+                if len(seasonal_temps) < 30:
+                    mask_wide = (hist_df["date"].dt.month == target_month)
+                    seasonal_temps = hist_df.loc[mask_wide, "temp"].dropna().values
 
-            # Fit GEV and cache it
-            shape, loc, scale = self.stats.fit_gev(seasonal_temps, city_code, target_month, metric)
-            self._gev_cache[gev_cache_key] = {
-                "seasonal_temps": seasonal_temps,
-                "shape": shape, "loc": loc, "scale": scale,
-            }
+                if len(seasonal_temps) < 20:
+                    analysis["rejection_reason"] = f"Insufficient historical data ({len(seasonal_temps)} obs)"
+                    log.warning(f"  REJECTED: {analysis['rejection_reason']}")
+                    return analysis
+
+                # Fit GEV and cache it — protected by per-key lock
+                shape, loc, scale = self.stats.fit_gev(seasonal_temps, city_code, target_month, metric)
+                self._gev_cache[gev_cache_key] = {
+                    "seasonal_temps": seasonal_temps,
+                    "shape": shape, "loc": loc, "scale": scale,
+                }
 
         gev_p_yes = self.stats.compute_tail_probability(
             threshold, shape, loc, scale, metric, direction
         )
 
-        # Bootstrap confidence interval
+        # Bootstrap confidence interval — reuse cached GEV fits across candidates
+        # that share the same city/metric/month (e.g., 6 CHI/low candidates at
+        # different thresholds). The expensive part (500 × genextreme.fit) is done
+        # ONCE by the first thread; subsequent threads reuse the cached fits and
+        # only evaluate the cheap CDF for their specific threshold.
+        bootstrap_key = gev_cache_key
+
+        # Get or create per-key lock for bootstrap
+        with self._bootstrap_cache_lock:
+            if bootstrap_key not in self._bootstrap_key_locks:
+                self._bootstrap_key_locks[bootstrap_key] = threading.Lock()
+            bs_key_lock = self._bootstrap_key_locks[bootstrap_key]
+
+        # Per-key lock: first thread computes 500 fits, others wait then reuse
+        with bs_key_lock:
+            cached_fits = self._bootstrap_fits_cache.get(bootstrap_key)
+            if cached_fits is None and len(seasonal_temps) >= 30:
+                cached_fits = self.stats.bootstrap_resample_fits(seasonal_temps, metric)
+                self._bootstrap_fits_cache[bootstrap_key] = cached_fits
+
         p_median, p_lower, p_upper = self.stats.bootstrap_confidence(
-            seasonal_temps, threshold, metric, direction
+            seasonal_temps, threshold, metric, direction,
+            precomputed_fits=cached_fits
         )
 
         analysis["gev_p_yes"] = gev_p_yes
