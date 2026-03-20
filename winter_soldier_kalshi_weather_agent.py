@@ -1399,7 +1399,7 @@ class WeatherDataEngine:
         return {"daily_max": daily_max, "daily_min": daily_min}
 
     def get_nws_station_observations(self, city_code: str,
-                                      hours: int = 48) -> Optional[Dict[str, float]]:
+                                      hours: int = 48) -> Optional[Dict[str, Dict[str, float]]]:
         """
         Fetch recent actual observations from the NWS station.
 
@@ -1411,7 +1411,8 @@ class WeatherDataEngine:
         as ground truth to confirm or refute forecast-based trades.
 
         Returns:
-            Dict mapping ISO date strings to observed max temperature (°F), or None.
+            Dict mapping ISO date strings to {"max": float, "min": float} with
+            observed daily max and min temperatures (°F), or None.
         """
         cfg = CITY_CONFIG.get(city_code)
         if not cfg:
@@ -1433,7 +1434,7 @@ class WeatherDataEngine:
             if not features:
                 return None
 
-            daily_max: Dict[str, float] = {}
+            daily_temps: Dict[str, Dict[str, float]] = {}
             newest_timestamp = None
             for obs in features:
                 props = obs.get("properties", {})
@@ -1451,8 +1452,13 @@ class WeatherDataEngine:
                 if newest_timestamp is None or timestamp > newest_timestamp:
                     newest_timestamp = timestamp
 
-                if date_str not in daily_max or temp_f > daily_max[date_str]:
-                    daily_max[date_str] = float(temp_f)
+                if date_str not in daily_temps:
+                    daily_temps[date_str] = {"max": float(temp_f), "min": float(temp_f)}
+                else:
+                    if temp_f > daily_temps[date_str]["max"]:
+                        daily_temps[date_str]["max"] = float(temp_f)
+                    if temp_f < daily_temps[date_str]["min"]:
+                        daily_temps[date_str]["min"] = float(temp_f)
 
             # Freshness check: warn if newest observation is > 3 hours old
             if newest_timestamp and len(newest_timestamp) >= 19:
@@ -1465,7 +1471,7 @@ class WeatherDataEngine:
                 except Exception:
                     pass
 
-            return daily_max if daily_max else None
+            return daily_temps if daily_temps else None
 
         except Exception as e:
             log.debug(f"NWS station observations failed for {city_code}: {e}")
@@ -2536,7 +2542,9 @@ class ForecastEdgeScanner:
                     # If we have observations for today, use the observed max as a floor
                     observed_max = None
                     if observations and day_offset == 0:
-                        observed_max = observations.get(date_str)
+                        day_obs = observations.get(date_str)
+                        if day_obs is not None:
+                            observed_max = day_obs["max"]
                         if observed_max is not None and observed_max > forecast_max:
                             log.info(f"  {city_code} {date_str}: Observed max {observed_max}°F "
                                      f"> forecast {forecast_max}°F, using observed")
@@ -3061,7 +3069,11 @@ class DeepAnalysisEngine:
 
         observed_max = None
         if obs_result and target_date_str:
-            observed_max = obs_result.get(target_date_str)
+            day_obs = obs_result.get(target_date_str)
+            if day_obs is not None:
+                # Select the correct observation based on market metric:
+                # HIGH markets use the daily max, LOW markets use the daily min
+                observed_max = day_obs["max"] if metric == "high" else day_obs["min"]
 
         # Check if observed temp already exceeds threshold (can't sell NO)
         if direction == "above" and observed_max is not None and observed_max >= threshold:
@@ -3581,10 +3593,13 @@ class DeepAnalysisEngine:
         if not prefetched and target_date_str == datetime.date.today().isoformat():
             observations = self.weather.get_nws_station_observations(city_code, hours=24)
             if observations:
-                observed_max = observations.get(target_date_str)
+                day_obs = observations.get(target_date_str)
+                if day_obs is not None:
+                    observed_max = day_obs["max"] if metric == "high" else day_obs["min"]
 
         if observed_max is not None:
-            log.info(f"  Station observed max so far: {observed_max}°F")
+            obs_label = "max" if metric == "high" else "min"
+            log.info(f"  Station observed {obs_label} so far: {observed_max}°F")
             # If observed temp already exceeds threshold, P(YES) = 1.0 for "above"
             if direction == "above" and observed_max >= threshold:
                 log.warning(f"  OBSERVED TEMP ALREADY EXCEEDS THRESHOLD! P(YES) = 100%")
@@ -3826,8 +3841,8 @@ class DeepAnalysisEngine:
         # NO wins if temp stays ABOVE strike. Lock = observed min is well above
         # strike and can't cool further (past dawn, temp is rising).
         if lock_type is None and target_date_str == today_str and observed_max is not None and direction == "below":
-            # For low markets, observed_max holds the observed minimum temp
-            observed_min = observed_max  # Field reused: for lows it's the daily min observation
+            # For low markets, observed_max already holds the daily min (metric-aware extraction upstream)
+            observed_min = observed_max
             gap_above_strike = observed_min - threshold
 
             current_hour = get_city_local_hour(city_code)
@@ -5750,7 +5765,8 @@ class WinterSoldier:
                 if hourly and "daily_max" in hourly:
                     nws_hourly_max = hourly["daily_max"].get(today)
 
-                observed = observations.get(today) if observations else None
+                today_obs = observations.get(today) if observations else None
+                observed = today_obs["max"] if today_obs else None
 
                 # Get CLI report for YESTERDAY (CLI is the NWS Daily Climate Report)
                 # This is the EXACT source Kalshi uses for settlement per CFTC filing
@@ -5762,7 +5778,8 @@ class WinterSoldier:
                     log.info(f"  CLI settlement data for {city_code} ({yesterday}): "
                              f"High={cli_high}°F, Low={cli_low}°F")
                     # Cross-check: does station observation match CLI?
-                    yesterday_obs = observations.get(yesterday) if observations else None
+                    yesterday_day_obs = observations.get(yesterday) if observations else None
+                    yesterday_obs = yesterday_day_obs["max"] if yesterday_day_obs else None
                     if yesterday_obs is not None and cli_high is not None:
                         cli_obs_diff = abs(cli_high - yesterday_obs)
                         if cli_obs_diff > 1:
