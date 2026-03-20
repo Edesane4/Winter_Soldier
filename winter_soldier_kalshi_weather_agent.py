@@ -714,6 +714,16 @@ class WinterSoldierDB:
         cursor.execute("SELECT COUNT(*) FROM trades WHERE status IN ('pending', 'placed')")
         return cursor.fetchone()[0]
 
+    def get_todays_traded_tickers(self) -> set:
+        """Get all tickers traded today (prevents double-trading same market across cycles)."""
+        today = datetime.date.today().isoformat()
+        cursor = self.conn.cursor()
+        cursor.execute(
+            "SELECT DISTINCT ticker FROM trades WHERE timestamp >= ? AND status != 'failed'",
+            (today,)
+        )
+        return {row[0] for row in cursor.fetchall()}
+
     def close(self):
         """Close the current thread's connection."""
         if hasattr(self._local, 'conn') and self._local.conn is not None:
@@ -5303,12 +5313,9 @@ class WinterSoldier:
                 return
             log.info("  Circuit breaker: OK")
 
-            # --- Phase 1: Daily Learning ---
-            log.info("\n[PHASE 1] Daily self-improvement...")
-            self.resolver.daily_learning()
-
-            # --- Phase 2: Check for Open Positions ---
-            log.info("\n[PHASE 2] Checking for unresolved positions...")
+            # --- Phase 1: Check for Open Positions ---
+            # Resolution FIRST so outcomes inform daily learning
+            log.info("\n[PHASE 1] Checking for unresolved positions...")
             resolved = self.resolver.check_pending_trades()
             if resolved:
                 for r in resolved:
@@ -5331,7 +5338,12 @@ class WinterSoldier:
                         self._print_account_summary()
                         return
 
-            # Check position limits
+            # --- Phase 2: Daily Learning ---
+            # Now informed by freshly resolved outcomes
+            log.info("\n[PHASE 2] Daily self-improvement...")
+            self.resolver.daily_learning()
+
+            # --- Phase 2b: Check position limits (before scanning) ---
             active_positions = self.db.count_active_positions()
             slots_available = 1  # Default for conservative mode
             if TRADE_MODE == "conservative":
@@ -5574,14 +5586,18 @@ class WinterSoldier:
                 slots = 1
             else:
                 slots = slots_available
-            # Deduplicate: only one trade per ticker per cycle
-            seen_tickers: set = set()
+            # Deduplicate: only one trade per ticker per DAY (not just per cycle)
+            # Prevents double-trading same market in consecutive 3-minute cycles
+            already_traded_today = self.db.get_todays_traded_tickers()
+            seen_tickers: set = set(already_traded_today)
             deduped: list = []
             for r in ranked[:slots]:
                 t = r.get("ticker", "")
                 if t not in seen_tickers:
                     seen_tickers.add(t)
                     deduped.append(r)
+                elif t in already_traded_today:
+                    log.info(f"  Skipping {t} — already traded today")
             trades_to_execute = deduped
 
             log.info(f"\n[PHASE 7] EXECUTING {len(trades_to_execute)} TRADE(S)...")
