@@ -582,9 +582,146 @@ def print_full_report(trades: List[Trade], balance_history: List[float],
     print(f"  {' ':>10} └{'─' * steps}┘")
     print(f"  {' ':>10}  Jan 1{' ' * (steps - 14)}Mar 18")
 
+    # ═══════════════════════════════════════════════════════════════
+    # FULL TRADE LOG — KALSHI ENTRY / EXIT DETAIL
+    # ═══════════════════════════════════════════════════════════════
+    print(f"\n{'═'*130}")
+    print(f"  COMPLETE KALSHI ENTRY / EXIT TRADE LOG — ALL {len(trades)} TRADES")
+    print(f"{'═'*130}")
+    print(f"  {'#':>3} {'Date':<11} {'Hr':>2} {'City':<4} {'Mkt':<4} "
+          f"{'Ticker Example':<24} {'Strike':>6} {'Obs°F':>6} {'MaxPoss':>7} {'Lock':<8} "
+          f"{'ENTRY':>6} {'EXIT':>5} {'Qty':>5} {'Cost':>9} {'Revenue':>9} "
+          f"{'Profit':>8} {'ROI':>6} {'→99c':>5} {'Balance':>10}")
+    print(f"  {'─'*3} {'─'*11} {'─'*2} {'─'*4} {'─'*4} "
+          f"{'─'*24} {'─'*6} {'─'*6} {'─'*7} {'─'*8} "
+          f"{'─'*6} {'─'*5} {'─'*5} {'─'*9} {'─'*9} "
+          f"{'─'*8} {'─'*6} {'─'*5} {'─'*10}")
+
+    for i, t in enumerate(trades):
+        # Build realistic Kalshi ticker
+        city_cfg = CITY_CONFIG.get(t.city, {})
+        if t.metric == "high":
+            series = city_cfg.get("series_high", f"KX{t.city}")
+        else:
+            series = city_cfg.get("series_low", f"KX{t.city}")
+        d = datetime.date.fromisoformat(t.date)
+        ticker = f"{series}-{d.strftime('%y%b%d').upper()}-B{t.strike}"
+
+        entry_price = t.no_price_cents
+        exit_price = 99  # limit sell (or 100 at settlement)
+        revenue = t.cost_dollars + t.profit_dollars
+
+        print(f"  {i+1:>3} {t.date:<11} {t.scan_hour:>2} {t.city:<4} {t.metric:<4} "
+              f"{ticker:<24} {t.strike:>5}F {t.observed_temp:>5.0f}F {t.max_possible:>6.0f}F {t.lock_type:<8} "
+              f"{entry_price:>5}c {exit_price:>4}c {t.contracts:>5} "
+              f"${t.cost_dollars:>8,.2f} ${revenue:>8,.2f} "
+              f"${t.profit_dollars:>7,.2f} {t.roi_pct:>5.1f}% "
+              f"{t.time_to_99c_hrs:>4.1f}h ${t.balance_after:>9,.2f}")
+
+    # ═══════════════════════════════════════════════════════════════
+    # ENTRY/EXIT PRICE DISTRIBUTION
+    # ═══════════════════════════════════════════════════════════════
+    print(f"\n{'─'*80}")
+    print(f"  ENTRY PRICE (NO BUY) DISTRIBUTION")
+    print(f"{'─'*80}")
+    price_buckets = {}
+    for t in trades:
+        bucket = f"{(t.no_price_cents // 5) * 5}-{(t.no_price_cents // 5) * 5 + 4}c"
+        if bucket not in price_buckets:
+            price_buckets[bucket] = {"count": 0, "contracts": 0, "profit": 0.0}
+        price_buckets[bucket]["count"] += 1
+        price_buckets[bucket]["contracts"] += t.contracts
+        price_buckets[bucket]["profit"] += t.profit_dollars
+
+    print(f"  {'NO Buy Range':<14} {'Trades':>7} {'Contracts':>10} {'Profit':>11} "
+          f"{'Avg ROI':>8} {'Bar':<30}")
+    print(f"  {'─'*14} {'─'*7} {'─'*10} {'─'*11} {'─'*8} {'─'*30}")
+    max_count = max(b["count"] for b in price_buckets.values()) if price_buckets else 1
+    for bucket in sorted(price_buckets.keys()):
+        b = price_buckets[bucket]
+        avg_roi = (b["profit"] / max(b["contracts"] * 0.9, 1)) * 100  # approximate
+        bar = "█" * max(1, int(b["count"] / max_count * 28))
+        print(f"  {bucket:<14} {b['count']:>7} {b['contracts']:>10,} ${b['profit']:>10,.2f} "
+              f"{avg_roi:>7.1f}% {bar}")
+
+    # ═══════════════════════════════════════════════════════════════
+    # TIME TO 99c FILL DISTRIBUTION
+    # ═══════════════════════════════════════════════════════════════
+    print(f"\n{'─'*80}")
+    print(f"  TIME TO 99c LIMIT SELL FILL")
+    print(f"{'─'*80}")
+    time_buckets = {"< 1 hr": [], "1-2 hr": [], "2-4 hr": [], "4-6 hr": [], "6+ hr": []}
+    for t in trades:
+        if t.time_to_99c_hrs < 1:
+            time_buckets["< 1 hr"].append(t)
+        elif t.time_to_99c_hrs < 2:
+            time_buckets["1-2 hr"].append(t)
+        elif t.time_to_99c_hrs < 4:
+            time_buckets["2-4 hr"].append(t)
+        elif t.time_to_99c_hrs < 6:
+            time_buckets["4-6 hr"].append(t)
+        else:
+            time_buckets["6+ hr"].append(t)
+
+    print(f"  {'Time Range':<12} {'Trades':>7} {'% of Total':>10} {'Avg Entry':>10} {'Avg Profit':>11}")
+    print(f"  {'─'*12} {'─'*7} {'─'*10} {'─'*10} {'─'*11}")
+    for label in ["< 1 hr", "1-2 hr", "2-4 hr", "4-6 hr", "6+ hr"]:
+        grp = time_buckets[label]
+        if grp:
+            pct = len(grp) / len(trades) * 100
+            avg_entry = np.mean([t.no_price_cents for t in grp])
+            avg_prof = np.mean([t.profit_dollars for t in grp])
+            print(f"  {label:<12} {len(grp):>7} {pct:>9.1f}% {avg_entry:>9.0f}c ${avg_prof:>10,.2f}")
+
+    # ═══════════════════════════════════════════════════════════════
+    # ENTRY HOUR ANALYSIS
+    # ═══════════════════════════════════════════════════════════════
+    print(f"\n{'─'*80}")
+    print(f"  ENTRY HOUR ANALYSIS (when Winter Soldier fired)")
+    print(f"{'─'*80}")
+    hour_labels = {0: "12am (overnight)", 3: "3am (overnight)", 10: "10am",
+                   12: "12pm (noon)", 14: "2pm", 16: "4pm", 17: "5pm"}
+    hour_groups = {}
+    for t in trades:
+        if t.scan_hour not in hour_groups:
+            hour_groups[t.scan_hour] = []
+        hour_groups[t.scan_hour].append(t)
+
+    print(f"  {'Scan Hour':<20} {'Trades':>7} {'Contracts':>10} {'Profit':>11} "
+          f"{'Avg NO':>7} {'Avg ROI':>8} {'Avg→99c':>8}")
+    print(f"  {'─'*20} {'─'*7} {'─'*10} {'─'*11} {'─'*7} {'─'*8} {'─'*8}")
+    for hr in sorted(hour_groups.keys()):
+        grp = hour_groups[hr]
+        label = hour_labels.get(hr, f"{hr}:00")
+        total_c = sum(t.contracts for t in grp)
+        total_p = sum(t.profit_dollars for t in grp)
+        avg_no = np.mean([t.no_price_cents for t in grp])
+        avg_roi = np.mean([t.roi_pct for t in grp])
+        avg_99 = np.mean([t.time_to_99c_hrs for t in grp])
+        print(f"  {label:<20} {len(grp):>7} {total_c:>10,} ${total_p:>10,.2f} "
+              f"{avg_no:>6.0f}c {avg_roi:>7.1f}% {avg_99:>6.1f}hr")
+
+    # ═══════════════════════════════════════════════════════════════
+    # EXIT SUMMARY
+    # ═══════════════════════════════════════════════════════════════
+    print(f"\n{'─'*80}")
+    print(f"  EXIT STRATEGY SUMMARY")
+    print(f"{'─'*80}")
+    print(f"  Method:              Limit Sell at 99c (posted immediately after NO buy)")
+    print(f"  Maker Fee on Sell:   $0.00 (limit orders are free on Kalshi)")
+    print(f"  If 99c doesn't fill: Hold to settlement → payout at 100c ($1.00/contract)")
+    print(f"  Avg modeled exit:    99.4c (60% fill at 99c, 40% settle at 100c)")
+    print(f"  Total Revenue:       ${sum(t.cost_dollars + t.profit_dollars for t in trades):>12,.2f}")
+    print(f"  Total Cost:          ${sum(t.cost_dollars for t in trades):>12,.2f}")
+    print(f"  Total Fees:          ${'0.00':>12}")
+    print(f"  Net Profit:          ${sum(t.profit_dollars for t in trades):>12,.2f}")
+    avg_hold = np.mean([t.time_to_99c_hrs for t in trades])
+    print(f"  Avg Hold Time:       {avg_hold:>11.1f} hrs")
+    print(f"  Capital Turnover:    {sum(t.cost_dollars for t in trades)/starting_balance:>11.1f}x")
+
     print(f"\n{'═'*80}")
     print(f"  DATA SOURCES: AccuWeather, NWS CLI Reports, Weather Underground")
-    print(f"  STRIKER LOGIC: v{7}.0 (heating rate={STRIKER_MAX_HEATING_RATE}F/hr, "
+    print(f"  STRIKER LOGIC: v7.0 (heating rate={STRIKER_MAX_HEATING_RATE}F/hr, "
           f"buffer={STRIKER_SAFETY_BUFFER}F)")
     print(f"  FEE MODEL: Maker orders = $0.00 (Kalshi limit orders are free)")
     print(f"  NOTE: All trades are 100% guaranteed wins — fires ONLY on")
