@@ -4241,102 +4241,108 @@ class DeepAnalysisEngine:
         log.info(f"  {lock_reason}")
 
         # ═══════════════════════════════════════════════════════════════
-        # MARKET-PRICE DIVERGENCE CIRCUIT BREAKER
+        # UNIFIED VERIFICATION GAUNTLET
         #
-        # If the market strongly disagrees with our lock (NO price is cheap,
-        # meaning market thinks YES is very likely), demand extra verification.
-        # A NO at 7¢ means the market is 93% confident YES happens — overriding
-        # that with "100% guaranteed NO" requires extraordinary evidence.
+        # Lock type is just the DETECTION mechanism (how we spotted the
+        # impossibility). The verification STANDARD is identical for all
+        # lock types. Either a candidate is a 100% guaranteed win or it
+        # isn't — the path to that conclusion doesn't change what we
+        # require to confirm it.
         #
-        # Thresholds:
-        #   NO < 20¢ (market says YES > 80%): BLOCK unless 3+ independent
-        #     sources corroborate AND simulation verification passes.
-        #   NO < 40¢ (market says YES > 60%): Require simulation verification.
-        #   NO >= 40¢: Standard lock logic is sufficient.
+        # Every lock candidate runs through ALL of these checks:
+        #   1. Multi-source corroboration (2+ independent sources)
+        #   2. 5-simulation verification (all must agree)
+        #   3. Market-price divergence escalation (extra sources if
+        #      market strongly disagrees)
+        #   4. Position sizing cap (scale exposure with market agreement)
+        #
+        # None of these checks make additional API calls — they all use
+        # data already pulled during the deep analysis phase. Zero
+        # bottleneck on the data pipeline.
         # ═══════════════════════════════════════════════════════════════
+
         market_yes_implied = 1.0 - (no_price_cents / 100.0)
 
+        # ─── CHECK 1: MULTI-SOURCE CORROBORATION (all lock types) ─────
+        # A single data source should NEVER be enough for "100% guaranteed."
+        # Every lock, regardless of type, needs at least 2 independent sources
+        # confirming that the temperature cannot reach the strike.
+        corroboration = self._count_corroborating_sources(
+            analysis, candidate, threshold, direction
+        )
+        min_corroboration = 2
+        log.info(
+            f"  CORROBORATION: {corroboration['count']}/{min_corroboration} sources "
+            f"[{', '.join(corroboration['names'])}]"
+        )
+        if corroboration["count"] < min_corroboration:
+            analysis["striker_lock_type"] = None
+            analysis["recommendation"] = "REJECT"
+            analysis["projected_win_pct"] = model_p_no * 100.0
+            analysis["rejection_reason"] = (
+                f"CORROBORATION FAIL: {lock_type} lock has only "
+                f"{corroboration['count']}/{min_corroboration} supporting sources "
+                f"[{', '.join(corroboration['names'])}]. "
+                f"Single-source locks are not permitted — every lock needs "
+                f"independent confirmation regardless of detection method."
+            )
+            log.error(f"  {analysis['rejection_reason']}")
+            return analysis
+
+        # ─── CHECK 2: 5-SIMULATION VERIFICATION (all lock types) ──────
+        # Run 5 independent simulations to confirm the lock. These use
+        # already-computed analysis data (physics envelope, NWS hourly,
+        # ensemble spread, multi-model consensus, historical GEV) — no
+        # additional API calls, no bottleneck.
+        sim_result = self._verify_lock_with_simulations(
+            analysis, candidate, threshold, direction, lock_type
+        )
+        if not sim_result["verified"]:
+            analysis["striker_lock_type"] = None
+            analysis["recommendation"] = "REJECT"
+            analysis["projected_win_pct"] = model_p_no * 100.0
+            analysis["rejection_reason"] = (
+                f"SIMULATION VETO: {lock_type} lock failed verification. "
+                f"{sim_result['reason']}"
+            )
+            log.error(f"  {analysis['rejection_reason']}")
+            return analysis
+        log.info(f"  SIMULATION VERIFIED: {sim_result['summary']}")
+
+        # ─── CHECK 3: MARKET DIVERGENCE ESCALATION ────────────────────
+        # If the market strongly disagrees (NO is cheap = market thinks
+        # YES is likely), demand EXTRA corroboration beyond the baseline.
+        # This is an additional layer on top of the uniform checks above.
+        #   NO < 20¢ (market says YES > 80%): Need 3+ corroborating sources
+        #   NO >= 20¢: Baseline corroboration (already passed) is sufficient
         if market_yes_implied >= 0.80:
-            # EXTREME divergence: market is 80%+ confident YES.
-            # We need overwhelming evidence to override this.
-            corroboration_sources = self._count_corroborating_sources(
-                analysis, candidate, threshold, direction
-            )
             log.warning(
-                f"  CIRCUIT BREAKER: Market implies {market_yes_implied:.0%} YES "
-                f"(NO={no_price_cents}¢). Corroborating sources: {corroboration_sources['count']}/3 "
-                f"[{', '.join(corroboration_sources['names'])}]"
+                f"  MARKET DIVERGENCE: Market implies {market_yes_implied:.0%} YES "
+                f"(NO={no_price_cents}¢). Escalating corroboration to 3+ sources."
             )
-            if corroboration_sources["count"] < 3:
+            if corroboration["count"] < 3:
                 analysis["striker_lock_type"] = None
                 analysis["recommendation"] = "REJECT"
                 analysis["projected_win_pct"] = model_p_no * 100.0
                 analysis["rejection_reason"] = (
-                    f"CIRCUIT BREAKER: Market implies {market_yes_implied:.0%} YES "
-                    f"but only {corroboration_sources['count']}/3 sources corroborate NO. "
-                    f"Sources: [{', '.join(corroboration_sources['names'])}]. "
+                    f"MARKET DIVERGENCE BLOCK: Market implies {market_yes_implied:.0%} YES "
+                    f"but only {corroboration['count']}/3 sources corroborate NO. "
+                    f"Sources: [{', '.join(corroboration['names'])}]. "
                     f"Refusing to override strong market consensus without overwhelming evidence."
                 )
                 log.error(f"  {analysis['rejection_reason']}")
                 return analysis
-
-        if market_yes_implied >= 0.60:
-            # SIGNIFICANT divergence: run full simulation verification.
-            sim_result = self._verify_lock_with_simulations(
-                analysis, candidate, threshold, direction, lock_type
-            )
-            if not sim_result["verified"]:
-                analysis["striker_lock_type"] = None
-                analysis["recommendation"] = "REJECT"
-                analysis["projected_win_pct"] = model_p_no * 100.0
-                analysis["rejection_reason"] = (
-                    f"SIMULATION VETO: {lock_type} lock failed verification. "
-                    f"Market implies {market_yes_implied:.0%} YES. "
-                    f"{sim_result['reason']}"
-                )
-                log.error(f"  {analysis['rejection_reason']}")
-                return analysis
-            log.info(f"  SIMULATION VERIFIED: {sim_result['summary']}")
-
-        # ═══════════════════════════════════════════════════════════════
-        # MULTI-SOURCE CORROBORATION for OBSERVED/PHYSICS locks
-        #
-        # A single observation should NEVER be enough for "100% guaranteed."
-        # Require at least 2 independent sources to agree for OBSERVED/PHYSICS.
-        # SETTLEMENT locks already require 3+ sources by design.
-        # ═══════════════════════════════════════════════════════════════
-        if lock_type in ("OBSERVED", "PHYSICS"):
-            corroboration = self._count_corroborating_sources(
-                analysis, candidate, threshold, direction
-            )
-            min_required = 2
-            if corroboration["count"] < min_required:
-                analysis["striker_lock_type"] = None
-                analysis["recommendation"] = "REJECT"
-                analysis["projected_win_pct"] = model_p_no * 100.0
-                analysis["rejection_reason"] = (
-                    f"CORROBORATION FAIL: {lock_type} lock has only "
-                    f"{corroboration['count']}/{min_required} supporting sources "
-                    f"[{', '.join(corroboration['names'])}]. "
-                    f"Single-source locks are not permitted."
-                )
-                log.error(f"  {analysis['rejection_reason']}")
-                return analysis
             log.info(
-                f"  CORROBORATED: {corroboration['count']} sources confirm "
-                f"[{', '.join(corroboration['names'])}]"
+                f"  MARKET DIVERGENCE CLEARED: {corroboration['count']}/3 sources override market"
             )
 
-        # ═══════════════════════════════════════════════════════════════
-        # POSITION SIZING CAP based on market disagreement
-        #
-        # Even when a lock passes all checks, cap bankroll exposure when
-        # market strongly disagrees. This limits damage if we're wrong.
+        # ─── CHECK 4: POSITION SIZING CAP ─────────────────────────────
+        # Even when a lock passes all checks, scale bankroll exposure
+        # with market agreement. Same rule for every lock type.
         #   NO >= 70¢ (market ~agrees):    100% bankroll
         #   NO 40-70¢ (moderate disagree): 50% bankroll
         #   NO 20-40¢ (strong disagree):   25% bankroll
         #   NO < 20¢ (extreme disagree):   10% bankroll
-        # ═══════════════════════════════════════════════════════════════
         if no_price_cents >= 70:
             position_cap = STRIKER_MAX_POSITION_PCT
         elif no_price_cents >= 40:
@@ -4355,12 +4361,15 @@ class DeepAnalysisEngine:
 
         # ═══════════════════════════════════════════════════════════════
         # ALL VERIFICATION PASSED — This lock is confirmed.
+        # Lock type was the detection path. Verification was uniform.
         # ═══════════════════════════════════════════════════════════════
         log.info(f"  ╔{'═' * _SIW}╗")
         log.info(_SL(f"  VERIFIED LOCK: {lock_type}"))
         log.info(_SL(f"  Outcome: GUARANTEED NO — 100% WIN"))
         log.info(_SL(f"  PROJECTED WINNING %: 100.0000%"))
         log.info(_SL(f"  Position: up to {position_cap:.0%} of bankroll"))
+        log.info(_SL(f"  Verification: corroboration={corroboration['count']}"))
+        log.info(_SL(f"    simulations={sim_result['summary'][:40]}"))
         log.info(f"  ╚{'═' * _SIW}╝")
 
         # Structured JSON lock summary for machine-parseable monitoring and alerting.
