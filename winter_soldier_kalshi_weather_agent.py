@@ -951,7 +951,10 @@ class KalshiAPIClient:
     def get_market(self, ticker: str) -> Dict:
         """Fetch detailed data for a single market by ticker."""
         result = self._request("GET", f"/markets/{ticker}")
-        return result.get("market", result)
+        market = result.get("market")
+        if not market or not isinstance(market, dict):
+            raise ValueError(f"Market {ticker} not found in API response: {result}")
+        return market
 
     def get_market_orderbook(self, ticker: str, depth: int = 10) -> Dict:
         """
@@ -982,8 +985,11 @@ class KalshiAPIClient:
             return normalized
 
         # Fall back to legacy integer format
-        ob = result.get("orderbook", result)
-        return ob
+        ob = result.get("orderbook")
+        if ob and isinstance(ob, dict):
+            return ob
+        # No valid orderbook found — return empty to prevent downstream crashes
+        return {"yes": [], "no": []}
 
     def get_event(self, event_ticker: str) -> Dict:
         """Fetch event details by event ticker."""
@@ -1003,9 +1009,18 @@ class KalshiAPIClient:
         return result.get("balance", 0)
 
     def get_positions(self) -> List[Dict]:
-        """Get all current open positions."""
+        """Get all current open positions with pagination."""
         result = self._request("GET", "/portfolio/positions")
-        return result.get("market_positions", result.get("positions", []))
+        positions = result.get("market_positions", result.get("positions", []))
+        next_cursor = result.get("cursor")
+        while next_cursor:
+            result = self._request("GET", "/portfolio/positions",
+                                   params={"cursor": next_cursor})
+            positions.extend(
+                result.get("market_positions", result.get("positions", []))
+            )
+            next_cursor = result.get("cursor")
+        return positions
 
     # --- Order Methods ---
 
@@ -1873,7 +1888,7 @@ class WeatherDataEngine:
                 "longitude": cfg["lon"],
                 "daily": "temperature_2m_max,temperature_2m_min",
                 "temperature_unit": "fahrenheit",
-                "timezone": "America/New_York",
+                "timezone": cfg.get("timezone", "America/New_York"),
                 "forecast_days": 7,
                 "models": "gfs_seamless",
             }
@@ -5034,7 +5049,12 @@ class TradeExecutor:
             )
 
             order_id = order_response.get("order", {}).get("order_id",
-                       order_response.get("order_id", "unknown"))
+                       order_response.get("order_id"))
+
+            if not order_id:
+                raise RuntimeError(
+                    f"Order placement returned no order_id: {order_response}"
+                )
 
             win_pct = analysis.get("projected_win_pct", analysis.get("model_p_no", 0) * 100.0)
 
@@ -5207,7 +5227,7 @@ class ResolutionEngine:
         try:
             positions = self.kalshi.get_positions()
             for pos in positions:
-                t = pos.get("ticker", "")
+                t = pos.get("ticker", "").upper()
                 # Track net NO position (what we care about in striker mode)
                 no_qty = pos.get("total_traded", 0)
                 # Kalshi returns market_positions with various fields;
@@ -5226,6 +5246,7 @@ class ResolutionEngine:
 
         for trade in pending:
             ticker = trade["ticker"]
+            ticker_upper = ticker.upper()  # Normalize for portfolio lookup
             try:
                 market = self.kalshi.get_market(ticker)
                 status = market.get("status", "").lower()
@@ -5277,7 +5298,7 @@ class ResolutionEngine:
                 # --- Method 2: Portfolio shows no exposure for this ticker ---
                 # This catches: limit sell filled (99c exit), order never filled,
                 # or market settled but API returned unexpected result format
-                if kalshi_positions and ticker not in kalshi_positions:
+                if kalshi_positions and ticker_upper not in kalshi_positions:
                     # Kalshi has no record of this position at all
                     contracts = trade["contracts"] or 0
                     cost = trade["total_cost_cents"] or 0
@@ -5320,7 +5341,7 @@ class ResolutionEngine:
                     continue
 
                 # --- Method 2b: Portfolio exists but position is zero ---
-                pos_info = kalshi_positions.get(ticker)
+                pos_info = kalshi_positions.get(ticker_upper)
                 if pos_info and not pos_info["has_exposure"]:
                     contracts = trade["contracts"] or 0
                     cost = trade["total_cost_cents"] or 0
@@ -5516,6 +5537,8 @@ class ResolutionEngine:
                         # Win — gently shrink tails back toward MLE
                         new_scale = stored["scale"] * 0.99
                         label = "win-adjusted -1%"
+                    # Bound scale to prevent runaway drift from compounding updates
+                    new_scale = max(0.5, min(new_scale, stored["scale"] * 2.0))
                     self.db.save_gev_params(
                         city_code, month, metric,
                         stored["shape"], stored["loc"], new_scale,
@@ -6359,7 +6382,12 @@ class WinterSoldier:
                 return
 
             # --- Phase 7: Execute trades ---
+            # Safety: In STRIKER mode, only execute candidates with a confirmed lock type.
+            # This prevents non-guaranteed trades from ever reaching the order stage.
             if TRADE_MODE == "striker":
+                ranked = [r for r in ranked
+                          if r.get("striker_lock_type") is not None
+                          and r.get("trade_side", "no") == "no"]
                 slots = min(slots_available, STRIKER_MAX_TRADES_PER_CYCLE)
             elif TRADE_MODE == "conservative":
                 slots = 1
