@@ -124,6 +124,7 @@ TRADE_MODE = _requested_mode
 MAX_NO_BUY_PRICE_CENTS = 98      # NEVER buy NO above 98c — must leave room for 99c sell limit
 MAX_YES_PRICE_CENTS = 98          # Scan markets where YES <= 98c (NO >= 2c, room for sell limit)
 SELL_LIMIT_PRICE_CENTS = 99       # Always post sell limit at 99c after buying NO
+MIN_NO_PRICE_CENTS = 6            # Skip NO <= 5c — market already agrees, no liquidity/edge to capture
 MIN_MODEL_EDGE_PCT = 4.0         # Minimum edge: model P(YES) must be >= 4pp below market
 MIN_EV_THRESHOLD = 0.25          # Minimum expected value threshold (25%)
 MIN_VOLUME_DOLLARS = 0           # Striker: no volume minimum — outcome is guaranteed
@@ -2238,10 +2239,10 @@ class StatisticalEngine:
         """
         Combine multiple probability estimates into a single model P(YES).
 
-        Uses inverse-variance weighting where the GEV historical model gets highest
-        weight (most data), ensemble Monte Carlo gets moderate weight, and point
-        forecasts get lower weight. NWS hourly gridpoint forecasts get elevated
-        weight since they are the most granular NWS data source.
+        Forecast-dominant weighting: live forecast sources (NWS, GFS, VC, multi-model)
+        get higher collective weight than historical climatology (GEV). GEV is
+        unconditional 30-year probability that doesn't account for today's observed
+        conditions, so it must not dominate when multiple live forecasts are available.
 
         Args:
             gev_p_yes: GEV tail probability from historical data.
@@ -2257,9 +2258,23 @@ class StatisticalEngine:
         estimates = []
         weights = []
 
-        # GEV historical — highest weight (most robust, longest data)
+        # Count how many live forecast sources are available — the more live data
+        # we have, the less we should rely on unconditional historical climatology
+        live_source_count = sum(1 for s in [mc_p_yes, nws_p_yes, vc_p_yes,
+                                             nws_hourly_p_yes, multi_model_p_yes]
+                                if s is not None)
+
+        # GEV historical — unconditional climatology (not conditioned on today's obs).
+        # Downweight when live forecasts are available: 3.0 with no live data,
+        # 1.5 with 1-2 sources, 1.0 with 3+ sources.
+        if live_source_count >= 3:
+            gev_weight = 1.0
+        elif live_source_count >= 1:
+            gev_weight = 1.5
+        else:
+            gev_weight = 3.0
         estimates.append(gev_p_yes)
-        weights.append(3.0)
+        weights.append(gev_weight)
 
         # Ensemble Monte Carlo — moderate weight
         estimates.append(mc_p_yes)
@@ -2443,6 +2458,11 @@ class MarketScanner:
             effective_yes_price = 1  # Floor at 1 cent
 
         no_price_cents = 100 - effective_yes_price
+
+        # Skip markets where NO is too cheap to be actionable.
+        # NO <= 5c: market already agrees YES is near-certain — no liquidity, no edge.
+        if no_price_cents < MIN_NO_PRICE_CENTS:
+            return None
 
         # Extract volume
         # Volume: try new fixed-point format first, fall back to legacy integer
@@ -3186,9 +3206,8 @@ class DeepAnalysisEngine:
         target_date_str = candidate.get("target_date")
         today_str = datetime.date.today().isoformat()
 
-        # With maker orders (limit orders), fees = $0.00.
-        # Even YES=1c (NO=99c) is profitable: 1c/contract guaranteed profit.
-        # Only reject if NO=100c (no profit possible) which shouldn't exist.
+        # Price-band filtering already done in _evaluate_market():
+        # NO < 6c (market agrees, no edge) are excluded at scan time.
 
         nws_result = city_forecasts.get("nws")
         hourly_result = city_forecasts.get("hourly")
@@ -3808,6 +3827,22 @@ class DeepAnalysisEngine:
                 analysis["observed_max"] = observed_max
                 analysis["rejection_reason"] = (
                     f"Observed temp {observed_max}°F already >= threshold {threshold}°F"
+                )
+                return analysis
+            # If observed LOW is already ABOVE threshold, YES outcome is impossible
+            # for "below" markets — the low has already been recorded above the strike.
+            if direction == "below" and observed_max > threshold:
+                gap = observed_max - threshold
+                log.warning(f"  OBSERVED LOW {observed_max}°F ALREADY ABOVE threshold "
+                            f"{threshold}°F by {gap:.1f}°F — P(YES) ≈ 0%")
+                analysis["observed_max"] = observed_max
+                analysis["model_p_yes"] = 0.001
+                analysis["model_p_no"] = 0.999
+                analysis["projected_win_pct"] = 99.9
+                analysis["recommendation"] = "SKIP"
+                analysis["rejection_reason"] = (
+                    f"Observed low {observed_max}°F already > threshold {threshold}°F — "
+                    f"YES outcome near-impossible"
                 )
                 return analysis
 
@@ -6459,12 +6494,13 @@ class WinterSoldier:
                 results = pool.map(_analyze_one, candidates_to_analyze)
                 analyses = [r for r in results if r is not None]
 
-            # === NEW: PRE-FILTER — REMOVE 99c+ NO CONTRACTS & BLACKLISTED TICKERS ===
+            # === PRE-FILTER — REMOVE CHEAP NO CONTRACTS & BLACKLISTED TICKERS ===
             brief_candidates = [a for a in analyses if a.get("projected_win_pct") is not None]
             pre_filter_count = len(brief_candidates)
 
-            # Filter 1: Remove any ticker with Kalshi NO price >= 99c
-            price_filtered = [a for a in brief_candidates if a.get("no_price_cents", 0) < 99]
+            # Filter 1: Remove NO < 6c (market already agrees, no edge to capture)
+            price_filtered = [a for a in brief_candidates
+                              if a.get("no_price_cents", 0) >= MIN_NO_PRICE_CENTS]
             price_removed = pre_filter_count - len(price_filtered)
 
             # Filter 2: Remove blacklisted tickers
@@ -6473,8 +6509,9 @@ class WinterSoldier:
 
             total_filtered = price_removed + blacklist_removed
             if total_filtered > 0:
-                log.info(f"\n  Blacklist active -- filtered out {total_filtered} tickers this run "
-                         f"({price_removed} at 99c+, {blacklist_removed} blacklisted)")
+                log.info(f"\n  Filtered out {total_filtered} tickers this run "
+                         f"({price_removed} with NO < {MIN_NO_PRICE_CENTS}c, "
+                         f"{blacklist_removed} blacklisted)")
 
             filtered_candidates.sort(key=lambda x: -x.get("projected_win_pct", 0))
             top10 = filtered_candidates[:10]
@@ -6581,9 +6618,11 @@ class WinterSoldier:
                           trade_candidate.get("model_p_no", 0) * 100.0)
                 lock_type = trade_candidate.get("striker_lock_type", "")
                 lock_label = f" [{lock_type} LOCK]" if lock_type else ""
+                position_pct = trade_candidate.get("striker_max_pct", 0)
                 log.info(f"\n  --- Trade {executed_count + 1}: "
                          f"{trade_candidate['ticker']} ({side.upper()}) ---")
                 log.info(f"  Current Projected Winning %%: {win_pct:.4f}%%{lock_label}")
+                log.info(f"  Position allocation: {position_pct:.0%} of bankroll")
 
                 trade_id = self.executor.execute_trade(trade_candidate)
                 if trade_id:
@@ -6591,6 +6630,13 @@ class WinterSoldier:
                     executed_count += 1
                     # Update daily trade count
                     self.db.update_daily_pnl(datetime.date.today().isoformat(), 0, 0.0, 1)
+
+                    # If this trade deployed full bankroll (100%), stop — no capital
+                    # left for remaining candidates. Concentrate on the best opportunity.
+                    if position_pct >= 1.0:
+                        log.info(f"  Full bankroll deployed on #{executed_count} — "
+                                 f"skipping remaining {len(trades_to_execute) - executed_count} candidate(s)")
+                        break
                 else:
                     log.warning("  Trade execution failed.")
 
