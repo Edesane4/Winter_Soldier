@@ -124,6 +124,8 @@ TRADE_MODE = _requested_mode
 MAX_NO_BUY_PRICE_CENTS = 98      # NEVER buy NO above 98c — must leave room for 99c sell limit
 MAX_YES_PRICE_CENTS = 98          # Scan markets where YES <= 98c (NO >= 2c, room for sell limit)
 SELL_LIMIT_PRICE_CENTS = 99       # Always post sell limit at 99c after buying NO
+MIN_NO_PRICE_CENTS = 6            # Skip NO <= 5c — market already agrees, no liquidity/edge
+MAX_NO_CANDIDATE_PRICE_CENTS = 94 # Skip NO >= 95c — profit margin too thin for STRIKER
 MIN_MODEL_EDGE_PCT = 4.0         # Minimum edge: model P(YES) must be >= 4pp below market
 MIN_EV_THRESHOLD = 0.25          # Minimum expected value threshold (25%)
 MIN_VOLUME_DOLLARS = 0           # Striker: no volume minimum — outcome is guaranteed
@@ -2444,6 +2446,12 @@ class MarketScanner:
 
         no_price_cents = 100 - effective_yes_price
 
+        # Skip markets outside the actionable NO price band.
+        # NO <= 5c: market already agrees YES is near-certain — no liquidity, no edge.
+        # NO >= 95c: profit margin too thin (5c or less) — not worth STRIKER analysis time.
+        if no_price_cents < MIN_NO_PRICE_CENTS or no_price_cents > MAX_NO_CANDIDATE_PRICE_CENTS:
+            return None
+
         # Extract volume
         # Volume: try new fixed-point format first, fall back to legacy integer
         volume = self._parse_fp_value(market, "volume")
@@ -3186,9 +3194,8 @@ class DeepAnalysisEngine:
         target_date_str = candidate.get("target_date")
         today_str = datetime.date.today().isoformat()
 
-        # With maker orders (limit orders), fees = $0.00.
-        # Even YES=1c (NO=99c) is profitable: 1c/contract guaranteed profit.
-        # Only reject if NO=100c (no profit possible) which shouldn't exist.
+        # Price-band filtering already done in _evaluate_market():
+        # NO < 6c (market agrees, no edge) and NO > 94c (margin too thin) are excluded.
 
         nws_result = city_forecasts.get("nws")
         hourly_result = city_forecasts.get("hourly")
@@ -6459,12 +6466,14 @@ class WinterSoldier:
                 results = pool.map(_analyze_one, candidates_to_analyze)
                 analyses = [r for r in results if r is not None]
 
-            # === NEW: PRE-FILTER — REMOVE 99c+ NO CONTRACTS & BLACKLISTED TICKERS ===
+            # === PRE-FILTER — REMOVE EXTREME-PRICED NO CONTRACTS & BLACKLISTED TICKERS ===
             brief_candidates = [a for a in analyses if a.get("projected_win_pct") is not None]
             pre_filter_count = len(brief_candidates)
 
-            # Filter 1: Remove any ticker with Kalshi NO price >= 99c
-            price_filtered = [a for a in brief_candidates if a.get("no_price_cents", 0) < 99]
+            # Filter 1: Remove markets outside actionable NO price band
+            # NO < 6c = market agrees (no edge), NO > 94c = margin too thin
+            price_filtered = [a for a in brief_candidates
+                              if MIN_NO_PRICE_CENTS <= a.get("no_price_cents", 0) <= MAX_NO_CANDIDATE_PRICE_CENTS]
             price_removed = pre_filter_count - len(price_filtered)
 
             # Filter 2: Remove blacklisted tickers
@@ -6473,8 +6482,9 @@ class WinterSoldier:
 
             total_filtered = price_removed + blacklist_removed
             if total_filtered > 0:
-                log.info(f"\n  Blacklist active -- filtered out {total_filtered} tickers this run "
-                         f"({price_removed} at 99c+, {blacklist_removed} blacklisted)")
+                log.info(f"\n  Filtered out {total_filtered} tickers this run "
+                         f"({price_removed} outside {MIN_NO_PRICE_CENTS}-{MAX_NO_CANDIDATE_PRICE_CENTS}c NO band, "
+                         f"{blacklist_removed} blacklisted)")
 
             filtered_candidates.sort(key=lambda x: -x.get("projected_win_pct", 0))
             top10 = filtered_candidates[:10]
