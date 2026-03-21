@@ -6649,7 +6649,7 @@ class WinterSoldier:
             if active_count > 0:
                 log.info(f"  WARNING: {active_count} open positions from previous session — "
                          f"checking settlements before new trades.")
-                self.executor.check_pending_trades()
+                self.resolver.check_pending_trades()
         except Exception as e:
             log.warning(f"  Startup reconciliation failed (non-fatal): {e}")
 
