@@ -4603,8 +4603,9 @@ class DeepAnalysisEngine:
             x.get("model_p_yes", 1) if x.get("trade_side") != "yes" else -x.get("nws_accuracy", 0),
         ))
 
-        # Cap at MAX_TRADES_PER_CYCLE
-        executable = executable[:MAX_TRADES_PER_CYCLE]
+        # Cap at trades per cycle (striker uses its own higher limit)
+        trade_cap = STRIKER_MAX_TRADES_PER_CYCLE if TRADE_MODE == "striker" else MAX_TRADES_PER_CYCLE
+        executable = executable[:trade_cap]
 
         if executable:
             log.info(f"\n  {'='*60}")
@@ -5897,7 +5898,7 @@ class WinterSoldier:
             errors.append("KALSHI_API_KEY_ID is not set")
         if not KALSHI_PRIVATE_KEY_PEM_PATH:
             errors.append("KALSHI_PRIVATE_KEY_PEM_PATH is not set")
-        if not Path(KALSHI_PRIVATE_KEY_PEM_PATH).exists() and KALSHI_PRIVATE_KEY_PEM_PATH:
+        if KALSHI_PRIVATE_KEY_PEM_PATH and not Path(KALSHI_PRIVATE_KEY_PEM_PATH).exists():
             errors.append(f"Private key file not found: {KALSHI_PRIVATE_KEY_PEM_PATH}")
 
         if errors:
@@ -5933,6 +5934,21 @@ class WinterSoldier:
             log.error(f"FATAL: SELL_LIMIT_PRICE={SELL_LIMIT_PRICE_CENTS}c < 99c — leaving profit on table!")
             sys.exit(1)
 
+        # Log all env-configurable values so mismatches are immediately visible
+        log.info("  Effective config (env overrides > code defaults):")
+        env_vars = {
+            "STRIKER_MAX_HEATING_RATE": (STRIKER_MAX_HEATING_RATE_F_PER_HR, "7.0", "[5-12]°F/hr"),
+            "STRIKER_MAX_COOLING_RATE": (STRIKER_MAX_COOLING_RATE_F_PER_HR, "5.0", "[4-10]°F/hr"),
+            "STRIKER_SAFETY_BUFFER": (STRIKER_SAFETY_BUFFER_F, "8.0", "[5-20]°F"),
+            "STRIKER_CYCLE_MINUTES": (STRIKER_CYCLE_MINUTES, "3", "minutes"),
+            "STRIKER_MAX_CONCURRENT": (STRIKER_MAX_CONCURRENT, "10", "positions"),
+            "STRIKER_MAX_TRADES_PER_CYCLE": (STRIKER_MAX_TRADES_PER_CYCLE, "20", "trades"),
+        }
+        for var_name, (actual, default, unit) in env_vars.items():
+            source = "env" if os.getenv(var_name) is not None else "default"
+            flag = " ← ENV OVERRIDE" if source == "env" and str(actual) != default else ""
+            log.info(f"    {var_name}={actual} ({source}){flag}")
+
         if KALSHI_ENV == "prod":
             log.warning("\n" + "!" * 70)
             log.warning("  PRODUCTION MODE ACTIVE — REAL MONEY WILL BE TRADED!")
@@ -5963,8 +5979,9 @@ class WinterSoldier:
                 log.warning(f"  Daily P&L: {daily_pnl.get('daily_pnl_pct', 0):.1f}%")
                 self._print_account_summary()
                 return
-            if daily_pnl.get("trades_today", 0) >= MAX_TRADES_PER_CYCLE:
-                log.info(f"  Max trades per cycle reached ({MAX_TRADES_PER_CYCLE}). Standing down.")
+            cycle_trade_cap = STRIKER_MAX_TRADES_PER_CYCLE if TRADE_MODE == "striker" else MAX_TRADES_PER_CYCLE
+            if daily_pnl.get("trades_today", 0) >= cycle_trade_cap:
+                log.info(f"  Max trades per cycle reached ({cycle_trade_cap}). Standing down.")
                 self._print_account_summary()
                 return
             log.info("  Circuit breaker: OK")
@@ -6649,14 +6666,25 @@ class WinterSoldier:
             if active_count > 0:
                 log.info(f"  WARNING: {active_count} open positions from previous session — "
                          f"checking settlements before new trades.")
-                self.resolver.check_pending_trades()
+                resolved = self.resolver.check_pending_trades()
+                if resolved:
+                    for r in resolved:
+                        log.info(f"  Reconciled: {r['ticker']} → {r.get('resolved_outcome', 'unknown').upper()}")
+                remaining = self.db.count_active_positions()
+                log.info(f"  After reconciliation: {remaining} active positions remain.")
+        except (AttributeError, TypeError) as e:
+            # Code bugs (wrong object, missing method) should crash loudly
+            log.error(f"FATAL: Startup reconciliation hit a code bug: {e}")
+            log.error("This is a programming error, not a transient failure. Fix the code.")
+            sys.exit(1)
         except Exception as e:
-            log.warning(f"  Startup reconciliation failed (non-fatal): {e}")
+            # Network/API errors are transient — warn but continue
+            log.warning(f"  Startup reconciliation failed (API/network error, will retry next cycle): {e}")
 
         if TRADE_MODE == "striker":
             default_cycle_minutes = STRIKER_CYCLE_MINUTES
             log.info("\nWinter Soldier entering STRIKER autonomous loop.")
-            log.info(f"Default cycle: every 60 seconds (RAPID COMPOUNDING)")
+            log.info(f"Default cycle: every {STRIKER_CYCLE_MINUTES * 60} seconds (RAPID COMPOUNDING)")
             log.info(f"Burst-scan: activates around weather data update times")
             log.info(f"Each cycle re-reads balance → wins compound automatically.")
             log.info("Press Ctrl+C to stop.\n")
