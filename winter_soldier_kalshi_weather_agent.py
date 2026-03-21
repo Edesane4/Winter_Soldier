@@ -2944,8 +2944,9 @@ class ForecastEdgeScanner:
             now = datetime.datetime.now(close_time.tzinfo) if close_time.tzinfo else datetime.datetime.now(datetime.timezone.utc)
             delta = (close_time - now).total_seconds() / 3600
             return max(0, delta)
-        except Exception:
-            return 24.0  # Default: assume plenty of time
+        except Exception as e:
+            log.warning(f"  Could not parse close_time '{close_time_str}': {e} — assuming 0h (skip market)")
+            return 0.0  # Fail safe: skip market rather than assume plenty of time
 
 
 # ============================================================================
@@ -3074,8 +3075,9 @@ class DeepAnalysisEngine:
             now = datetime.datetime.now(close_time.tzinfo) if close_time.tzinfo \
                 else datetime.datetime.now(datetime.timezone.utc)
             return (close_time - now).total_seconds()
-        except Exception:
-            return 86400.0  # Default: 24 hours
+        except Exception as e:
+            log.warning(f"  Could not parse settlement time '{close_time_str}': {e} — assuming 0s (skip)")
+            return 0.0  # Fail safe: skip market rather than assume 24h remaining
 
     def _fetch_city_forecasts(self, city_code: str) -> Dict:
         """
@@ -5244,7 +5246,7 @@ class ResolutionEngine:
                     log.info(f"{'='*60}")
 
             except Exception as e:
-                log.debug(f"Could not check resolution for {ticker}: {e}")
+                log.warning(f"  Could not check resolution for {ticker}: {e}")
 
         return resolved
 
@@ -5785,14 +5787,14 @@ class WinterSoldier:
             log.info(f"   Lock types: OBSERVED | PHYSICS | SETTLEMENT")
             log.info(f"   Max heating rate: {STRIKER_MAX_HEATING_RATE_F_PER_HR}°F/hr + {STRIKER_SAFETY_BUFFER_F}°F safety")
             log.info(f"   Position: {STRIKER_MAX_POSITION_PCT:.0%}/lock | Max concurrent: {STRIKER_MAX_CONCURRENT}")
-            log.info(f"   Cycle: every 60s (continuous rapid-fire) | Trades/cycle: {STRIKER_MAX_TRADES_PER_CYCLE}")
+            log.info(f"   Cycle: every {STRIKER_CYCLE_MINUTES * 60}s (continuous rapid-fire) | Trades/cycle: {STRIKER_MAX_TRADES_PER_CYCLE}")
             log.info(f"   Strategy: Fire ONLY when outcome is mathematically impossible")
         else:
             log.info(f" Kelly Fraction: {KELLY_FRACTION_MULTIPLIER:.0%} | Max Position: {MAX_POSITION_PCT:.0%}")
             log.info(f" Max Concurrent Positions: {MAX_CONCURRENT_POSITIONS}")
         log.info(f" Lookahead Days: {LOOKAHEAD_DAYS}")
         if TRADE_MODE == "striker":
-            log.info(f" Burst-Scan: ALWAYS ON — STRIKER scans every 60s regardless of data windows")
+            log.info(f" Burst-Scan: ALWAYS ON — STRIKER scans every {STRIKER_CYCLE_MINUTES * 60}s regardless of data windows")
         else:
             log.info(f" Burst-Scan: ACTIVE — scans every 60s during windows (5min before / 10min after data updates)")
         log.info(f" CLI Reports: ACTIVE — parsing Kalshi's exact settlement source (NWS Daily Climate Report)")
@@ -6269,8 +6271,9 @@ class WinterSoldier:
                 if t not in seen_tickers:
                     seen_tickers.add(t)
                     deduped.append(r)
-                elif t in already_traded_today:
-                    log.info(f"  Skipping {t} — already traded today")
+                else:
+                    reason = "already traded today" if t in already_traded_today else "duplicate in this cycle"
+                    log.info(f"  Skipping {t} — {reason}")
             trades_to_execute = deduped
 
             log.info(f"\n[PHASE 7] EXECUTING {len(trades_to_execute)} TRADE(S)...")
@@ -6638,14 +6641,14 @@ class WinterSoldier:
         Instead of blind fixed-interval polling, the scheduler knows WHEN each
         weather data source updates and scans aggressively during those windows:
           - 5 minutes BEFORE each known update time
-          - Continuously every 60 seconds THROUGH the update window
+          - Continuously every STRIKER_CYCLE_MINUTES minutes THROUGH the update window
           - 10 minutes AFTER the update time
 
         This gives Killmonger a speed edge — he's already scanning when fresh
         data drops, while human traders are still checking their screens.
 
         Between burst windows, falls back to normal cycle intervals:
-          - Striker mode: every 60 seconds (continuous rapid-fire)
+          - Striker mode: every STRIKER_CYCLE_MINUTES minutes (continuous rapid-fire)
           - Other modes: every DAILY_CYCLE_SLEEP_HOURS (default 6 hours)
 
         On startup, runs immediately (no initial delay).
@@ -6672,10 +6675,10 @@ class WinterSoldier:
                         log.info(f"  Reconciled: {r['ticker']} → {r.get('resolved_outcome', 'unknown').upper()}")
                 remaining = self.db.count_active_positions()
                 log.info(f"  After reconciliation: {remaining} active positions remain.")
-        except (AttributeError, TypeError) as e:
-            # Code bugs (wrong object, missing method) should crash loudly
-            log.error(f"FATAL: Startup reconciliation hit a code bug: {e}")
-            log.error("This is a programming error, not a transient failure. Fix the code.")
+        except (AttributeError, TypeError, KeyError, ValueError, IndexError, ZeroDivisionError) as e:
+            # Code bugs should crash loudly — not be swallowed as "transient"
+            log.error(f"FATAL: Startup reconciliation hit a code bug: {type(e).__name__}: {e}")
+            log.error(traceback.format_exc())
             sys.exit(1)
         except Exception as e:
             # Network/API errors are transient — warn but continue
@@ -6712,7 +6715,7 @@ class WinterSoldier:
                 log.error(f"Unhandled error in main loop: {e}")
                 log.error(traceback.format_exc())
 
-            # In STRIKER mode: always scan every 60 seconds for max throughput
+            # In STRIKER mode: always scan every STRIKER_CYCLE_MINUTES minutes for max throughput
             # Burst windows no longer gate scan frequency — every second counts
             if TRADE_MODE == "striker":
                 sleep_seconds = STRIKER_CYCLE_MINUTES * 60
