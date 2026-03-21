@@ -1517,11 +1517,25 @@ class WeatherDataEngine:
             newest_timestamp = None
             for obs in features:
                 props = obs.get("properties", {})
+
+                # SAFETY: Validate observation is from the expected station.
+                # NWS API can occasionally return data from nearby backup stations.
+                obs_station_url = props.get("station", "")
+                if station_id and station_id not in obs_station_url:
+                    log.debug(f"  Skipping obs from wrong station: {obs_station_url} (expected {station_id})")
+                    continue
+
                 temp_c = props.get("temperature", {}).get("value")
                 if temp_c is None:
                     continue
 
                 temp_f = round(temp_c * 9 / 5 + 32)
+
+                # SAFETY: Sanity-check converted temperature is in plausible range.
+                # Catches sensor malfunctions or unit conversion bugs.
+                if temp_f < -50 or temp_f > 150:
+                    log.warning(f"  SENSOR REJECT: {station_id} temp_f={temp_f}°F (from {temp_c}°C) — implausible")
+                    continue
                 timestamp = props.get("timestamp", "")
                 date_str = timestamp[:10] if len(timestamp) >= 10 else None
                 if not date_str:
@@ -3943,12 +3957,37 @@ class DeepAnalysisEngine:
         lock_type = None
         lock_reason = ""
 
+        # SAFETY: Temperature unit sanity check. All temps should be in Fahrenheit.
+        # If any source returned Celsius by mistake (e.g. Open-Meteo missing
+        # temperature_unit=fahrenheit), values will be in [-40, 60] Celsius range
+        # which overlaps with valid Fahrenheit. Check for suspiciously low values
+        # that could indicate Celsius data leaking into Fahrenheit calculations.
+        # US weather market temps should be in [-30°F, 130°F] range.
+        _temp_fields = ["observed_max", "nws_hourly_max", "multi_model_mean"]
+        for _tf in _temp_fields:
+            _tv = analysis.get(_tf)
+            if _tv is not None and (_tv < -40 or _tv > 140):
+                analysis["rejection_reason"] = (
+                    f"TEMP SANITY FAIL: {_tf}={_tv}°F is outside plausible range "
+                    f"[-40, 140]°F — possible unit mismatch (Celsius?). Refusing to lock."
+                )
+                log.error(f"  {analysis['rejection_reason']}")
+                return analysis
+
         # ═══════════════════════════════════════════════════════════════
         # LOCK TYPE 1: OBSERVED LOCK
         # HIGH: Station recorded today's max far below strike. Temp dropping.
         # LOW:  Station recorded today's min far above strike. Temp rising.
         # ═══════════════════════════════════════════════════════════════
         observed_max = analysis.get("observed_max")
+
+        # SAFETY: Reject OBSERVED locks if observation data is flagged as stale.
+        # A stale observation (>3 hours old) may be missing the current peak/trough,
+        # making the "max so far" unreliable for lock decisions.
+        obs_stale = analysis.get("obs_stale", False)
+        if obs_stale and observed_max is not None:
+            log.warning(f"  STALE OBS: Observation data flagged as stale — OBSERVED lock disabled")
+            observed_max = None  # Disable OBSERVED lock path, fall through to PHYSICS/SETTLEMENT
 
         # --- HIGH MARKET OBSERVED LOCK ---
         if target_date_str == today_str and observed_max is not None and direction == "above":
@@ -4139,11 +4178,19 @@ class DeepAnalysisEngine:
                 if observed_max is not None and (observed_max - threshold) > 20:
                     source_gaps.append(f"OBS(gap={observed_max - threshold:.0f}°F above)")
 
-            if len(source_gaps) >= 3:
+            # Future dates require MORE evidence than today (no observations possible).
+            # Today: 3+ sources is sufficient (observations are the strongest evidence).
+            # Future: 4+ sources required (all forecast-based, no ground truth).
+            is_future = (target_date_str != today_str)
+            min_settlement_sources = 4 if is_future else 3
+
+            if len(source_gaps) >= min_settlement_sources:
                 if model_p_yes < 0.005 and p_upper < 0.02:
                     lock_type = "SETTLEMENT"
                     lock_reason = (
-                        f"ALL sources confirm impossibility: [{', '.join(source_gaps)}]. "
+                        f"ALL sources confirm impossibility: [{', '.join(source_gaps)}] "
+                        f"({len(source_gaps)}/{min_settlement_sources} required"
+                        f"{', FUTURE DATE' if is_future else ''}). "
                         f"Model P(YES)={model_p_yes:.4%}, bootstrap upper={p_upper:.4%}. "
                         f"Strike {threshold}°F is unreachable."
                     )
@@ -4315,6 +4362,29 @@ class DeepAnalysisEngine:
         log.info(_SL(f"  PROJECTED WINNING %: 100.0000%"))
         log.info(_SL(f"  Position: up to {position_cap:.0%} of bankroll"))
         log.info(f"  ╚{'═' * _SIW}╝")
+
+        # Structured JSON lock summary for machine-parseable monitoring and alerting.
+        # Enables external dashboards, PagerDuty alerts, and post-trade auditing.
+        lock_summary = {
+            "event": "STRIKER_LOCK_VERIFIED",
+            "ticker": candidate.get("ticker"),
+            "lock_type": lock_type,
+            "city": city_code,
+            "threshold": threshold,
+            "direction": direction,
+            "target_date": target_date_str,
+            "no_price_cents": no_price_cents,
+            "profit_per_contract_cents": profit_per_contract_cents,
+            "roi_pct": roi_pct,
+            "position_cap": position_cap,
+            "model_p_yes": model_p_yes,
+            "bootstrap_p_upper": p_upper,
+            "observed_temp": analysis.get("observed_max"),
+            "nws_hourly_temp": analysis.get("nws_hourly_max"),
+            "lock_reason": lock_reason,
+            "timestamp": datetime.datetime.now(datetime.timezone.utc).isoformat(),
+        }
+        log.info(f"  LOCK_JSON: {json.dumps(lock_summary)}")
 
         return analysis
 
@@ -4856,8 +4926,10 @@ class TradeExecutor:
                             continue
         except Exception as e:
             log.error(f"  Failed to fetch orderbook: {e}")
-            # Fall back to single-level execution at the evaluated price
-            no_levels = [(analysis["no_price_cents"], analysis.get("orderbook_depth_no", 1))]
+            # SAFETY: Never use stale analysis-time prices — abort instead.
+            # Stale prices could lead to buying at prices that no longer exist.
+            log.error("  ABORT: Refusing to use stale orderbook data from analysis phase.")
+            return None
 
         if not no_levels:
             log.warning("  ABORT: No NO contracts available in orderbook")
