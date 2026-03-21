@@ -5787,14 +5787,14 @@ class WinterSoldier:
             log.info(f"   Lock types: OBSERVED | PHYSICS | SETTLEMENT")
             log.info(f"   Max heating rate: {STRIKER_MAX_HEATING_RATE_F_PER_HR}°F/hr + {STRIKER_SAFETY_BUFFER_F}°F safety")
             log.info(f"   Position: {STRIKER_MAX_POSITION_PCT:.0%}/lock | Max concurrent: {STRIKER_MAX_CONCURRENT}")
-            log.info(f"   Cycle: every {STRIKER_CYCLE_MINUTES * 60}s (continuous rapid-fire) | Trades/cycle: {STRIKER_MAX_TRADES_PER_CYCLE}")
+            log.info(f"   Cycle: every 60s (continuous rapid-fire) | Trades/cycle: {STRIKER_MAX_TRADES_PER_CYCLE}")
             log.info(f"   Strategy: Fire ONLY when outcome is mathematically impossible")
         else:
             log.info(f" Kelly Fraction: {KELLY_FRACTION_MULTIPLIER:.0%} | Max Position: {MAX_POSITION_PCT:.0%}")
             log.info(f" Max Concurrent Positions: {MAX_CONCURRENT_POSITIONS}")
         log.info(f" Lookahead Days: {LOOKAHEAD_DAYS}")
         if TRADE_MODE == "striker":
-            log.info(f" Burst-Scan: ALWAYS ON — STRIKER scans every {STRIKER_CYCLE_MINUTES * 60}s regardless of data windows")
+            log.info(f" Burst-Scan: ALWAYS ON — STRIKER scans every 60s regardless of data windows")
         else:
             log.info(f" Burst-Scan: ACTIVE — scans every 60s during windows (5min before / 10min after data updates)")
         log.info(f" CLI Reports: ACTIVE — parsing Kalshi's exact settlement source (NWS Daily Climate Report)")
@@ -6032,10 +6032,10 @@ class WinterSoldier:
                 max_concurrent = STRIKER_MAX_CONCURRENT
                 if active_positions >= max_concurrent:
                     log.info(f"  Striker: Max positions reached ({active_positions}/{max_concurrent}). "
-                             "Waiting for resolution.")
-                    self._print_account_summary()
-                    return
-                slots_available = max_concurrent - active_positions
+                             "Scanning for intelligence brief (no new trades).")
+                    slots_available = 0
+                else:
+                    slots_available = max_concurrent - active_positions
                 log.info(f"  Striker positions: {active_positions}/{max_concurrent} "
                          f"({slots_available} slots available)")
             else:
@@ -6276,7 +6276,10 @@ class WinterSoldier:
                     log.info(f"  Skipping {t} — {reason}")
             trades_to_execute = deduped
 
-            log.info(f"\n[PHASE 7] EXECUTING {len(trades_to_execute)} TRADE(S)...")
+            if slots_available == 0:
+                log.info(f"\n[PHASE 7] All {STRIKER_MAX_CONCURRENT} slots full — holding fire until positions resolve.")
+            else:
+                log.info(f"\n[PHASE 7] EXECUTING {len(trades_to_execute)} TRADE(S)...")
             executed_count = 0
             for trade_candidate in trades_to_execute:
                 side = trade_candidate.get("trade_side", "no")
@@ -6687,7 +6690,7 @@ class WinterSoldier:
         if TRADE_MODE == "striker":
             default_cycle_minutes = STRIKER_CYCLE_MINUTES
             log.info("\nWinter Soldier entering STRIKER autonomous loop.")
-            log.info(f"Default cycle: every {STRIKER_CYCLE_MINUTES * 60} seconds (RAPID COMPOUNDING)")
+            log.info(f"Default cycle: every 60 seconds (RAPID COMPOUNDING)")
             log.info(f"Burst-scan: activates around weather data update times")
             log.info(f"Each cycle re-reads balance → wins compound automatically.")
             log.info("Press Ctrl+C to stop.\n")
@@ -6715,11 +6718,11 @@ class WinterSoldier:
                 log.error(f"Unhandled error in main loop: {e}")
                 log.error(traceback.format_exc())
 
-            # In STRIKER mode: always scan every STRIKER_CYCLE_MINUTES minutes for max throughput
+            # In STRIKER mode: always scan every 60 seconds for max throughput
             # Burst windows no longer gate scan frequency — every second counts
             if TRADE_MODE == "striker":
-                sleep_seconds = STRIKER_CYCLE_MINUTES * 60
-                sleep_reason = f"STRIKER: {STRIKER_CYCLE_MINUTES * 60}s rapid-fire scan"
+                sleep_seconds = 60
+                sleep_reason = "STRIKER: 60s rapid-fire scan"
             else:
                 sleep_seconds, sleep_reason = self.burst_scheduler.get_sleep_duration(
                     default_cycle_minutes
@@ -6787,7 +6790,7 @@ def main():
         return f"    ║{t:<{_MIW}}║"
 
     if TRADE_MODE == "striker":
-        cycle_secs = STRIKER_CYCLE_MINUTES * 60
+        cycle_secs = 60
         lines = [
             f"    ╔{'═' * _MIW}╗",
             _ML(""),
