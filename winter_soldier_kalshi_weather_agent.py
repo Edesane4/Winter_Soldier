@@ -204,13 +204,13 @@ CITY_CONFIG = {
     },
     "CHI": {
         "name": "Chicago",
-        "nws_station": "KORD",          # O'Hare / Midway
-        "lat": 41.8781,
-        "lon": -87.6298,
-        "noaa_station": "USW00094846",  # Midway Airport
+        "nws_station": "KMDW",          # Midway Airport — KALSHI SETTLEMENT STATION
+        "lat": 41.7868,                  # Midway coordinates (not O'Hare)
+        "lon": -87.7522,
+        "noaa_station": "USW00094846",  # Midway Airport GHCND station
         "series_high": "KXHIGHCHI",
         "series_low": "KXLOWTCHI",
-        "nws_gridpoint": "LOT/65,76",   # NWS gridpoint for hourly forecast
+        "nws_gridpoint": "LOT/61,73",   # NWS gridpoint for Midway hourly forecast
         "timezone": "America/Chicago",
     },
     "MIA": {
@@ -1517,11 +1517,25 @@ class WeatherDataEngine:
             newest_timestamp = None
             for obs in features:
                 props = obs.get("properties", {})
+
+                # SAFETY: Validate observation is from the expected station.
+                # NWS API can occasionally return data from nearby backup stations.
+                obs_station_url = props.get("station", "")
+                if station_id and station_id not in obs_station_url:
+                    log.debug(f"  Skipping obs from wrong station: {obs_station_url} (expected {station_id})")
+                    continue
+
                 temp_c = props.get("temperature", {}).get("value")
                 if temp_c is None:
                     continue
 
                 temp_f = round(temp_c * 9 / 5 + 32)
+
+                # SAFETY: Sanity-check converted temperature is in plausible range.
+                # Catches sensor malfunctions or unit conversion bugs.
+                if temp_f < -50 or temp_f > 150:
+                    log.warning(f"  SENSOR REJECT: {station_id} temp_f={temp_f}°F (from {temp_c}°C) — implausible")
+                    continue
                 timestamp = props.get("timestamp", "")
                 date_str = timestamp[:10] if len(timestamp) >= 10 else None
                 if not date_str:
@@ -3098,8 +3112,15 @@ class DeepAnalysisEngine:
         """
         Fetch all forecast data for a city in parallel. Returns a cache dict
         that can be shared across all candidates for this city.
+
+        Includes CLI (NWS Daily Climate Report) — the EXACT source Kalshi uses
+        for settlement. CLI for today may have a preliminary version available;
+        CLI for yesterday is the final settlement record. Both are fetched to:
+          1. Cross-validate our live station observations against the official record
+          2. Detect obs-vs-CLI divergence that could cause lock failures
         """
         today_str = datetime.date.today().isoformat()
+        yesterday_str = (datetime.date.today() - datetime.timedelta(days=1)).isoformat()
 
         def fetch_nws():
             return self.weather.get_nws_forecast(city_code)
@@ -3119,13 +3140,21 @@ class DeepAnalysisEngine:
         def fetch_ensemble():
             return self.weather.get_ensemble_forecast(city_code)
 
-        with concurrent.futures.ThreadPoolExecutor(max_workers=6) as pool:
+        def fetch_cli_today():
+            return self.weather.get_nws_cli_report(city_code, target_date=today_str)
+
+        def fetch_cli_yesterday():
+            return self.weather.get_nws_cli_report(city_code, target_date=yesterday_str)
+
+        with concurrent.futures.ThreadPoolExecutor(max_workers=8) as pool:
             f_nws = pool.submit(fetch_nws)
             f_hourly = pool.submit(fetch_hourly)
             f_obs = pool.submit(fetch_obs)
             f_vc = pool.submit(fetch_vc)
             f_multi = pool.submit(fetch_multi)
             f_ensemble = pool.submit(fetch_ensemble)
+            f_cli_today = pool.submit(fetch_cli_today)
+            f_cli_yesterday = pool.submit(fetch_cli_yesterday)
 
             return {
                 "nws": f_nws.result(),
@@ -3134,6 +3163,8 @@ class DeepAnalysisEngine:
                 "vc": f_vc.result(),
                 "multi_model": f_multi.result(),
                 "ensemble": f_ensemble.result(),
+                "cli_today": f_cli_today.result(),
+                "cli_yesterday": f_cli_yesterday.result(),
             }
 
     def _quick_forecast_prescreen(self, candidate: Dict, city_forecasts: Dict) -> Optional[Dict]:
@@ -3186,6 +3217,7 @@ class DeepAnalysisEngine:
                 nws_hourly_max = None
 
         observed_max = None
+        obs_stale = False
         if obs_result and target_date_str:
             day_obs = obs_result.get(target_date_str)
             if day_obs is not None:
@@ -3209,7 +3241,34 @@ class DeepAnalysisEngine:
                         f"  Discarding stale obs {observed_max}°F for {target_date_str} "
                         f"(newest reading >3h old — unreliable for lock decisions)"
                     )
+                    obs_stale = True
                     observed_max = None
+
+        # ─── CLI CROSS-VALIDATION ────────────────────────────────────
+        # NWS CLI (Daily Climate Report) is the EXACT source Kalshi uses
+        # to settle markets. If a preliminary CLI is available for today,
+        # cross-validate our station observations against it.
+        # If CLI is available for yesterday, use it to verify our obs
+        # pipeline is aligned with the settlement source.
+        cli_temp = None
+        cli_result = city_forecasts.get("cli_today") if city_forecasts else None
+        if cli_result:
+            cli_temp = cli_result.get("high") if metric == "high" else cli_result.get("low")
+            if cli_temp is not None:
+                log.info(f"  CLI (settlement source) for today: {cli_temp}°F ({metric})")
+                # If CLI already published a value for today and our obs differs
+                # by more than 3°F, log a warning — our obs may be from a different
+                # sensor or time window than what CLI will use for settlement.
+                if observed_max is not None and abs(cli_temp - observed_max) > 3:
+                    log.warning(
+                        f"  CLI-OBS DIVERGENCE: CLI={cli_temp}°F vs obs={observed_max}°F "
+                        f"(delta={cli_temp - observed_max:+.0f}°F). CLI is the settlement "
+                        f"source — using CLI value for lock decisions."
+                    )
+                    # CLI is the settlement source — prefer it over our observations
+                    observed_max = cli_temp
+                elif observed_max is not None:
+                    log.info(f"  CLI-OBS aligned: CLI={cli_temp}°F, obs={observed_max}°F (delta={cli_temp - observed_max:+.0f}°F)")
 
         # Check if observed temp already exceeds threshold (can't sell NO)
         if direction == "above" and observed_max is not None and observed_max >= threshold:
@@ -3312,6 +3371,10 @@ class DeepAnalysisEngine:
             "nws_temp": nws_temp,
             "nws_hourly_max": nws_hourly_max,
             "observed_max": observed_max,
+            "obs_stale": obs_stale,
+            "cli_today": city_forecasts.get("cli_today"),
+            "cli_yesterday": city_forecasts.get("cli_yesterday"),
+            "cli_temp": cli_temp,
         }
 
     def analyze_candidate(self, candidate: Dict, prefetched: Dict = None) -> Dict:
@@ -3749,6 +3812,16 @@ class DeepAnalysisEngine:
                 return analysis
 
         analysis["observed_max"] = observed_max
+        analysis["obs_stale"] = prefetched.get("obs_stale", False) if prefetched else False
+
+        # --- Step 3d: CLI Cross-Validation (Kalshi Settlement Source) ---
+        # NWS Daily Climate Report is what Kalshi actually grades on.
+        # If CLI data is available, log it and store for corroboration.
+        cli_temp = prefetched.get("cli_temp") if prefetched else None
+        cli_today = prefetched.get("cli_today") if prefetched else None
+        analysis["cli_temp"] = cli_temp
+        if cli_temp is not None:
+            log.info(f"  CLI (Kalshi settlement source): {cli_temp}°F ({metric})")
 
         # --- Step 4: Visual Crossing Cross-Check (reuse prefetched data) ---
         vc = prefetched["vc"] if prefetched else self.weather.get_visual_crossing_forecast(city_code)
@@ -3943,12 +4016,37 @@ class DeepAnalysisEngine:
         lock_type = None
         lock_reason = ""
 
+        # SAFETY: Temperature unit sanity check. All temps should be in Fahrenheit.
+        # If any source returned Celsius by mistake (e.g. Open-Meteo missing
+        # temperature_unit=fahrenheit), values will be in [-40, 60] Celsius range
+        # which overlaps with valid Fahrenheit. Check for suspiciously low values
+        # that could indicate Celsius data leaking into Fahrenheit calculations.
+        # US weather market temps should be in [-30°F, 130°F] range.
+        _temp_fields = ["observed_max", "nws_hourly_max", "multi_model_mean"]
+        for _tf in _temp_fields:
+            _tv = analysis.get(_tf)
+            if _tv is not None and (_tv < -40 or _tv > 140):
+                analysis["rejection_reason"] = (
+                    f"TEMP SANITY FAIL: {_tf}={_tv}°F is outside plausible range "
+                    f"[-40, 140]°F — possible unit mismatch (Celsius?). Refusing to lock."
+                )
+                log.error(f"  {analysis['rejection_reason']}")
+                return analysis
+
         # ═══════════════════════════════════════════════════════════════
         # LOCK TYPE 1: OBSERVED LOCK
         # HIGH: Station recorded today's max far below strike. Temp dropping.
         # LOW:  Station recorded today's min far above strike. Temp rising.
         # ═══════════════════════════════════════════════════════════════
         observed_max = analysis.get("observed_max")
+
+        # SAFETY: Reject OBSERVED locks if observation data is flagged as stale.
+        # A stale observation (>3 hours old) may be missing the current peak/trough,
+        # making the "max so far" unreliable for lock decisions.
+        obs_stale = analysis.get("obs_stale", False)
+        if obs_stale and observed_max is not None:
+            log.warning(f"  STALE OBS: Observation data flagged as stale — OBSERVED lock disabled")
+            observed_max = None  # Disable OBSERVED lock path, fall through to PHYSICS/SETTLEMENT
 
         # --- HIGH MARKET OBSERVED LOCK ---
         if target_date_str == today_str and observed_max is not None and direction == "above":
@@ -4139,11 +4237,27 @@ class DeepAnalysisEngine:
                 if observed_max is not None and (observed_max - threshold) > 20:
                     source_gaps.append(f"OBS(gap={observed_max - threshold:.0f}°F above)")
 
-            if len(source_gaps) >= 3:
+            # NWS CLI — Kalshi's EXACT settlement source (strongest possible evidence)
+            cli_temp = analysis.get("cli_temp")
+            if cli_temp is not None:
+                if direction == "above" and (threshold - cli_temp) > 20:
+                    source_gaps.append(f"CLI(gap={threshold - cli_temp:.0f}°F)")
+                elif direction == "below" and (cli_temp - threshold) > 20:
+                    source_gaps.append(f"CLI(gap={cli_temp - threshold:.0f}°F above)")
+
+            # Future dates require MORE evidence than today (no observations possible).
+            # Today: 3+ sources is sufficient (observations are the strongest evidence).
+            # Future: 4+ sources required (all forecast-based, no ground truth).
+            is_future = (target_date_str != today_str)
+            min_settlement_sources = 4 if is_future else 3
+
+            if len(source_gaps) >= min_settlement_sources:
                 if model_p_yes < 0.005 and p_upper < 0.02:
                     lock_type = "SETTLEMENT"
                     lock_reason = (
-                        f"ALL sources confirm impossibility: [{', '.join(source_gaps)}]. "
+                        f"ALL sources confirm impossibility: [{', '.join(source_gaps)}] "
+                        f"({len(source_gaps)}/{min_settlement_sources} required"
+                        f"{', FUTURE DATE' if is_future else ''}). "
                         f"Model P(YES)={model_p_yes:.4%}, bootstrap upper={p_upper:.4%}. "
                         f"Strike {threshold}°F is unreachable."
                     )
@@ -4194,102 +4308,108 @@ class DeepAnalysisEngine:
         log.info(f"  {lock_reason}")
 
         # ═══════════════════════════════════════════════════════════════
-        # MARKET-PRICE DIVERGENCE CIRCUIT BREAKER
+        # UNIFIED VERIFICATION GAUNTLET
         #
-        # If the market strongly disagrees with our lock (NO price is cheap,
-        # meaning market thinks YES is very likely), demand extra verification.
-        # A NO at 7¢ means the market is 93% confident YES happens — overriding
-        # that with "100% guaranteed NO" requires extraordinary evidence.
+        # Lock type is just the DETECTION mechanism (how we spotted the
+        # impossibility). The verification STANDARD is identical for all
+        # lock types. Either a candidate is a 100% guaranteed win or it
+        # isn't — the path to that conclusion doesn't change what we
+        # require to confirm it.
         #
-        # Thresholds:
-        #   NO < 20¢ (market says YES > 80%): BLOCK unless 3+ independent
-        #     sources corroborate AND simulation verification passes.
-        #   NO < 40¢ (market says YES > 60%): Require simulation verification.
-        #   NO >= 40¢: Standard lock logic is sufficient.
+        # Every lock candidate runs through ALL of these checks:
+        #   1. Multi-source corroboration (2+ independent sources)
+        #   2. 5-simulation verification (all must agree)
+        #   3. Market-price divergence escalation (extra sources if
+        #      market strongly disagrees)
+        #   4. Position sizing cap (scale exposure with market agreement)
+        #
+        # None of these checks make additional API calls — they all use
+        # data already pulled during the deep analysis phase. Zero
+        # bottleneck on the data pipeline.
         # ═══════════════════════════════════════════════════════════════
+
         market_yes_implied = 1.0 - (no_price_cents / 100.0)
 
+        # ─── CHECK 1: MULTI-SOURCE CORROBORATION (all lock types) ─────
+        # A single data source should NEVER be enough for "100% guaranteed."
+        # Every lock, regardless of type, needs at least 2 independent sources
+        # confirming that the temperature cannot reach the strike.
+        corroboration = self._count_corroborating_sources(
+            analysis, candidate, threshold, direction
+        )
+        min_corroboration = 2
+        log.info(
+            f"  CORROBORATION: {corroboration['count']}/{min_corroboration} sources "
+            f"[{', '.join(corroboration['names'])}]"
+        )
+        if corroboration["count"] < min_corroboration:
+            analysis["striker_lock_type"] = None
+            analysis["recommendation"] = "REJECT"
+            analysis["projected_win_pct"] = model_p_no * 100.0
+            analysis["rejection_reason"] = (
+                f"CORROBORATION FAIL: {lock_type} lock has only "
+                f"{corroboration['count']}/{min_corroboration} supporting sources "
+                f"[{', '.join(corroboration['names'])}]. "
+                f"Single-source locks are not permitted — every lock needs "
+                f"independent confirmation regardless of detection method."
+            )
+            log.error(f"  {analysis['rejection_reason']}")
+            return analysis
+
+        # ─── CHECK 2: 5-SIMULATION VERIFICATION (all lock types) ──────
+        # Run 5 independent simulations to confirm the lock. These use
+        # already-computed analysis data (physics envelope, NWS hourly,
+        # ensemble spread, multi-model consensus, historical GEV) — no
+        # additional API calls, no bottleneck.
+        sim_result = self._verify_lock_with_simulations(
+            analysis, candidate, threshold, direction, lock_type
+        )
+        if not sim_result["verified"]:
+            analysis["striker_lock_type"] = None
+            analysis["recommendation"] = "REJECT"
+            analysis["projected_win_pct"] = model_p_no * 100.0
+            analysis["rejection_reason"] = (
+                f"SIMULATION VETO: {lock_type} lock failed verification. "
+                f"{sim_result['reason']}"
+            )
+            log.error(f"  {analysis['rejection_reason']}")
+            return analysis
+        log.info(f"  SIMULATION VERIFIED: {sim_result['summary']}")
+
+        # ─── CHECK 3: MARKET DIVERGENCE ESCALATION ────────────────────
+        # If the market strongly disagrees (NO is cheap = market thinks
+        # YES is likely), demand EXTRA corroboration beyond the baseline.
+        # This is an additional layer on top of the uniform checks above.
+        #   NO < 20¢ (market says YES > 80%): Need 3+ corroborating sources
+        #   NO >= 20¢: Baseline corroboration (already passed) is sufficient
         if market_yes_implied >= 0.80:
-            # EXTREME divergence: market is 80%+ confident YES.
-            # We need overwhelming evidence to override this.
-            corroboration_sources = self._count_corroborating_sources(
-                analysis, candidate, threshold, direction
-            )
             log.warning(
-                f"  CIRCUIT BREAKER: Market implies {market_yes_implied:.0%} YES "
-                f"(NO={no_price_cents}¢). Corroborating sources: {corroboration_sources['count']}/3 "
-                f"[{', '.join(corroboration_sources['names'])}]"
+                f"  MARKET DIVERGENCE: Market implies {market_yes_implied:.0%} YES "
+                f"(NO={no_price_cents}¢). Escalating corroboration to 3+ sources."
             )
-            if corroboration_sources["count"] < 3:
+            if corroboration["count"] < 3:
                 analysis["striker_lock_type"] = None
                 analysis["recommendation"] = "REJECT"
                 analysis["projected_win_pct"] = model_p_no * 100.0
                 analysis["rejection_reason"] = (
-                    f"CIRCUIT BREAKER: Market implies {market_yes_implied:.0%} YES "
-                    f"but only {corroboration_sources['count']}/3 sources corroborate NO. "
-                    f"Sources: [{', '.join(corroboration_sources['names'])}]. "
+                    f"MARKET DIVERGENCE BLOCK: Market implies {market_yes_implied:.0%} YES "
+                    f"but only {corroboration['count']}/3 sources corroborate NO. "
+                    f"Sources: [{', '.join(corroboration['names'])}]. "
                     f"Refusing to override strong market consensus without overwhelming evidence."
                 )
                 log.error(f"  {analysis['rejection_reason']}")
                 return analysis
-
-        if market_yes_implied >= 0.60:
-            # SIGNIFICANT divergence: run full simulation verification.
-            sim_result = self._verify_lock_with_simulations(
-                analysis, candidate, threshold, direction, lock_type
-            )
-            if not sim_result["verified"]:
-                analysis["striker_lock_type"] = None
-                analysis["recommendation"] = "REJECT"
-                analysis["projected_win_pct"] = model_p_no * 100.0
-                analysis["rejection_reason"] = (
-                    f"SIMULATION VETO: {lock_type} lock failed verification. "
-                    f"Market implies {market_yes_implied:.0%} YES. "
-                    f"{sim_result['reason']}"
-                )
-                log.error(f"  {analysis['rejection_reason']}")
-                return analysis
-            log.info(f"  SIMULATION VERIFIED: {sim_result['summary']}")
-
-        # ═══════════════════════════════════════════════════════════════
-        # MULTI-SOURCE CORROBORATION for OBSERVED/PHYSICS locks
-        #
-        # A single observation should NEVER be enough for "100% guaranteed."
-        # Require at least 2 independent sources to agree for OBSERVED/PHYSICS.
-        # SETTLEMENT locks already require 3+ sources by design.
-        # ═══════════════════════════════════════════════════════════════
-        if lock_type in ("OBSERVED", "PHYSICS"):
-            corroboration = self._count_corroborating_sources(
-                analysis, candidate, threshold, direction
-            )
-            min_required = 2
-            if corroboration["count"] < min_required:
-                analysis["striker_lock_type"] = None
-                analysis["recommendation"] = "REJECT"
-                analysis["projected_win_pct"] = model_p_no * 100.0
-                analysis["rejection_reason"] = (
-                    f"CORROBORATION FAIL: {lock_type} lock has only "
-                    f"{corroboration['count']}/{min_required} supporting sources "
-                    f"[{', '.join(corroboration['names'])}]. "
-                    f"Single-source locks are not permitted."
-                )
-                log.error(f"  {analysis['rejection_reason']}")
-                return analysis
             log.info(
-                f"  CORROBORATED: {corroboration['count']} sources confirm "
-                f"[{', '.join(corroboration['names'])}]"
+                f"  MARKET DIVERGENCE CLEARED: {corroboration['count']}/3 sources override market"
             )
 
-        # ═══════════════════════════════════════════════════════════════
-        # POSITION SIZING CAP based on market disagreement
-        #
-        # Even when a lock passes all checks, cap bankroll exposure when
-        # market strongly disagrees. This limits damage if we're wrong.
+        # ─── CHECK 4: POSITION SIZING CAP ─────────────────────────────
+        # Even when a lock passes all checks, scale bankroll exposure
+        # with market agreement. Same rule for every lock type.
         #   NO >= 70¢ (market ~agrees):    100% bankroll
         #   NO 40-70¢ (moderate disagree): 50% bankroll
         #   NO 20-40¢ (strong disagree):   25% bankroll
         #   NO < 20¢ (extreme disagree):   10% bankroll
-        # ═══════════════════════════════════════════════════════════════
         if no_price_cents >= 70:
             position_cap = STRIKER_MAX_POSITION_PCT
         elif no_price_cents >= 40:
@@ -4308,13 +4428,39 @@ class DeepAnalysisEngine:
 
         # ═══════════════════════════════════════════════════════════════
         # ALL VERIFICATION PASSED — This lock is confirmed.
+        # Lock type was the detection path. Verification was uniform.
         # ═══════════════════════════════════════════════════════════════
         log.info(f"  ╔{'═' * _SIW}╗")
         log.info(_SL(f"  VERIFIED LOCK: {lock_type}"))
         log.info(_SL(f"  Outcome: GUARANTEED NO — 100% WIN"))
         log.info(_SL(f"  PROJECTED WINNING %: 100.0000%"))
         log.info(_SL(f"  Position: up to {position_cap:.0%} of bankroll"))
+        log.info(_SL(f"  Verification: corroboration={corroboration['count']}"))
+        log.info(_SL(f"    simulations={sim_result['summary'][:40]}"))
         log.info(f"  ╚{'═' * _SIW}╝")
+
+        # Structured JSON lock summary for machine-parseable monitoring and alerting.
+        # Enables external dashboards, PagerDuty alerts, and post-trade auditing.
+        lock_summary = {
+            "event": "STRIKER_LOCK_VERIFIED",
+            "ticker": candidate.get("ticker"),
+            "lock_type": lock_type,
+            "city": city_code,
+            "threshold": threshold,
+            "direction": direction,
+            "target_date": target_date_str,
+            "no_price_cents": no_price_cents,
+            "profit_per_contract_cents": profit_per_contract_cents,
+            "roi_pct": roi_pct,
+            "position_cap": position_cap,
+            "model_p_yes": model_p_yes,
+            "bootstrap_p_upper": p_upper,
+            "observed_temp": analysis.get("observed_max"),
+            "nws_hourly_temp": analysis.get("nws_hourly_max"),
+            "lock_reason": lock_reason,
+            "timestamp": datetime.datetime.now(datetime.timezone.utc).isoformat(),
+        }
+        log.info(f"  LOCK_JSON: {json.dumps(lock_summary)}")
 
         return analysis
 
@@ -4377,6 +4523,16 @@ class DeepAnalysisEngine:
                 sources.append(f"MULTI({multi_count}m,{multi_mean:.0f}°F)")
             elif direction == "below" and (multi_mean - threshold) > STRIKER_SAFETY_BUFFER_F:
                 sources.append(f"MULTI({multi_count}m,{multi_mean:.0f}°F)")
+
+        # 8. NWS CLI (Daily Climate Report) — KALSHI'S EXACT SETTLEMENT SOURCE
+        # If a preliminary or final CLI is available, it's the strongest possible
+        # corroboration because it IS what Kalshi grades on.
+        cli_temp = analysis.get("cli_temp")
+        if cli_temp is not None:
+            if direction == "above" and (threshold - cli_temp) > STRIKER_SAFETY_BUFFER_F:
+                sources.append(f"CLI({cli_temp}°F)")
+            elif direction == "below" and (cli_temp - threshold) > STRIKER_SAFETY_BUFFER_F:
+                sources.append(f"CLI({cli_temp}°F)")
 
         return {"count": len(sources), "names": sources}
 
@@ -4856,8 +5012,10 @@ class TradeExecutor:
                             continue
         except Exception as e:
             log.error(f"  Failed to fetch orderbook: {e}")
-            # Fall back to single-level execution at the evaluated price
-            no_levels = [(analysis["no_price_cents"], analysis.get("orderbook_depth_no", 1))]
+            # SAFETY: Never use stale analysis-time prices — abort instead.
+            # Stale prices could lead to buying at prices that no longer exist.
+            log.error("  ABORT: Refusing to use stale orderbook data from analysis phase.")
+            return None
 
         if not no_levels:
             log.warning("  ABORT: No NO contracts available in orderbook")
@@ -6108,9 +6266,13 @@ class WinterSoldier:
                 log.warning(f"  Daily P&L: {daily_pnl.get('daily_pnl_pct', 0):.1f}%")
                 self._print_account_summary()
                 return
-            cycle_trade_cap = STRIKER_MAX_TRADES_PER_CYCLE if TRADE_MODE == "striker" else MAX_TRADES_PER_CYCLE
-            if daily_pnl.get("trades_today", 0) >= cycle_trade_cap:
-                log.info(f"  Max trades per cycle reached ({cycle_trade_cap}). Standing down.")
+            # Per-cycle cap is enforced in Phase 7 (STRIKER_MAX_TRADES_PER_CYCLE per scan).
+            # This is the DAILY safety cap — a much higher ceiling that prevents runaway
+            # execution across all cycles while allowing the compounding machine to fire
+            # on every valid lock it finds throughout the day.
+            daily_trade_cap = STRIKER_MAX_TRADES_PER_CYCLE * 30 if TRADE_MODE == "striker" else MAX_TRADES_PER_CYCLE * 5
+            if daily_pnl.get("trades_today", 0) >= daily_trade_cap:
+                log.info(f"  Daily trade safety cap reached ({daily_trade_cap}). Standing down.")
                 self._print_account_summary()
                 return
             log.info("  Circuit breaker: OK")
