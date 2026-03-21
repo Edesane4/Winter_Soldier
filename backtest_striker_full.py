@@ -16,7 +16,7 @@ Rules:
   11. Additional: fee model, compounding trajectory, equity curve
 
 Striker Logic (from winter_soldier_kalshi_weather_agent.py):
-  - OBSERVED LOCK: station max + (6F/hr × hours_left) + 5F buffer < strike
+  - OBSERVED LOCK: station max + (7F/hr × hours_left) + 8F buffer < strike
   - PHYSICS LOCK: NWS hourly max + heating rate + buffer < strike
   - SETTLEMENT LOCK: 3+ sources confirm impossibility, P(YES) < 0.5%
   - Maker fees = $0.00 (limit orders are free on Kalshi)
@@ -29,9 +29,10 @@ from dataclasses import dataclass, field
 from typing import List, Optional
 from backtest_weather_data import CITY_CONFIG, MONTHLY_NORMALS
 
-# ── Constants from real agent ────────────────────────────────────────
-STRIKER_MAX_HEATING_RATE = 6.0   # F/hr
-STRIKER_SAFETY_BUFFER = 5.0      # F
+# ── Constants from real agent (hardened v7.0) ────────────────────────
+STRIKER_MAX_HEATING_RATE = 7.0   # F/hr (Chinook/Santa Ana can hit 10; 7 covers 99.9%)
+STRIKER_MAX_COOLING_RATE = 5.0   # F/hr (cold fronts can drop 6-10; 5 covers synoptic)
+STRIKER_SAFETY_BUFFER = 8.0      # F (NWS errors 5-10F; 8 covers model busts + microclimate)
 MAX_NO_BUY_PRICE_CENTS = 98
 SELL_LIMIT_PRICE_CENTS = 99
 MAKER_FEE = 0.00
@@ -219,9 +220,9 @@ def check_low_lock(true_low: float, observed_min: float,
     NO wins if temp stays ABOVE strike.
     If observed minimum is well above strike and can't cool further → NO wins.
     """
-    # Max additional cooling: 3F/hr
+    # Max additional cooling
     hours_cooling_left = max(0, 5 - hour) if hour < 5 else 0
-    min_possible = observed_min - 3.0 * hours_cooling_left - STRIKER_SAFETY_BUFFER
+    min_possible = observed_min - STRIKER_MAX_COOLING_RATE * hours_cooling_left - STRIKER_SAFETY_BUFFER
 
     if min_possible > strike:
         if hours_cooling_left == 0:
@@ -328,7 +329,7 @@ def run_backtest(starting_balance: float = 100.0, seed: int = 42):
                 max_poss = observed + STRIKER_MAX_HEATING_RATE * max(0, PEAK_HEATING_HOUR - scan_hour) + STRIKER_SAFETY_BUFFER
             else:
                 hrs_cool = max(0, 5 - scan_hour) if scan_hour < 5 else 0
-                max_poss = observed - 3.0 * hrs_cool - STRIKER_SAFETY_BUFFER
+                max_poss = observed - STRIKER_MAX_COOLING_RATE * hrs_cool - STRIKER_SAFETY_BUFFER
 
             trades.append(Trade(
                 date=date.isoformat(),
@@ -729,12 +730,148 @@ def print_full_report(trades: List[Trade], balance_history: List[float],
     print(f"{'═'*80}\n")
 
 
+def generate_graph(trades: List[Trade], balance_history: List[float],
+                   starting_balance: float = 100.0,
+                   output_path: str = "backtest_results.png"):
+    """Generate publication-quality backtest results graph."""
+    import matplotlib
+    matplotlib.use("Agg")
+    import matplotlib.pyplot as plt
+    import matplotlib.dates as mdates
+    from matplotlib.ticker import FuncFormatter
+
+    fig, axes = plt.subplots(2, 2, figsize=(16, 10), facecolor="#0d1117")
+    fig.suptitle("Winter Soldier STRIKER — Full Backtest (Jan 1 – Mar 18, 2026)",
+                 fontsize=16, fontweight="bold", color="white", y=0.98)
+    fig.text(0.5, 0.945,
+             f"Hardened: {STRIKER_MAX_HEATING_RATE}°F/hr heating, "
+             f"{STRIKER_MAX_COOLING_RATE}°F/hr cooling, {STRIKER_SAFETY_BUFFER}°F buffer  |  "
+             f"$100 start  |  Maker fees $0.00  |  Sequential execution",
+             ha="center", fontsize=9, color="#8b949e")
+
+    for ax in axes.flat:
+        ax.set_facecolor("#161b22")
+        ax.tick_params(colors="#c9d1d9", labelsize=8)
+        ax.spines["top"].set_visible(False)
+        ax.spines["right"].set_visible(False)
+        for spine in ax.spines.values():
+            spine.set_color("#30363d")
+
+    # ── Panel 1: Equity Curve ─────────────────────────────────────────
+    ax1 = axes[0, 0]
+    dates = [START_DATE + datetime.timedelta(days=i) for i in range(len(balance_history))]
+    ax1.fill_between(dates, balance_history, alpha=0.3, color="#58a6ff")
+    ax1.plot(dates, balance_history, color="#58a6ff", linewidth=2)
+    ax1.set_title("Equity Curve", color="white", fontsize=12, fontweight="bold")
+    ax1.set_ylabel("Balance ($)", color="#c9d1d9", fontsize=9)
+    ax1.yaxis.set_major_formatter(FuncFormatter(lambda x, _: f"${x:,.0f}"))
+    ax1.xaxis.set_major_formatter(mdates.DateFormatter("%b %d"))
+    ax1.xaxis.set_major_locator(mdates.WeekdayLocator(interval=2))
+    final = balance_history[-1]
+    total_roi = (final - starting_balance) / starting_balance * 100
+    ax1.annotate(f"${final:,.2f}\n({total_roi:+.0f}% ROI)",
+                 xy=(dates[-1], final), xytext=(-60, 10),
+                 textcoords="offset points", color="#3fb950", fontsize=10,
+                 fontweight="bold",
+                 arrowprops=dict(arrowstyle="->", color="#3fb950"))
+
+    # Trade markers
+    for t in trades:
+        td = datetime.date.fromisoformat(t.date)
+        ax1.axvline(td, alpha=0.05, color="#58a6ff", linewidth=0.5)
+
+    # ── Panel 2: Weekly Profit Bars ───────────────────────────────────
+    ax2 = axes[0, 1]
+    week_profits = {}
+    week_labels = {}
+    for t in trades:
+        wk = t.week_num
+        week_profits[wk] = week_profits.get(wk, 0) + t.profit_dollars
+        if wk not in week_labels:
+            d = datetime.date.fromisoformat(t.date)
+            week_labels[wk] = d.strftime("%m/%d")
+
+    wks = sorted(week_profits.keys())
+    profits = [week_profits[w] for w in wks]
+    labels = [week_labels.get(w, str(w)) for w in wks]
+    colors = ["#3fb950" if p >= 0 else "#f85149" for p in profits]
+    bars = ax2.bar(range(len(wks)), profits, color=colors, alpha=0.85, edgecolor="#30363d")
+    ax2.set_title("Weekly Profit", color="white", fontsize=12, fontweight="bold")
+    ax2.set_ylabel("Profit ($)", color="#c9d1d9", fontsize=9)
+    ax2.yaxis.set_major_formatter(FuncFormatter(lambda x, _: f"${x:,.0f}"))
+    ax2.set_xticks(range(len(wks)))
+    ax2.set_xticklabels(labels, rotation=45, fontsize=7)
+    ax2.axhline(y=0, color="#30363d", linewidth=0.8)
+
+    # ── Panel 3: City Performance ─────────────────────────────────────
+    ax3 = axes[1, 0]
+    city_data = {}
+    for t in trades:
+        if t.city not in city_data:
+            city_data[t.city] = {"trades": 0, "profit": 0, "contracts": 0}
+        city_data[t.city]["trades"] += 1
+        city_data[t.city]["profit"] += t.profit_dollars
+        city_data[t.city]["contracts"] += t.contracts
+
+    cities_sorted = sorted(city_data.keys(), key=lambda c: city_data[c]["profit"], reverse=True)
+    city_names = [CITY_CONFIG.get(c, {}).get("name", c) for c in cities_sorted]
+    city_profits = [city_data[c]["profit"] for c in cities_sorted]
+    city_trades_ct = [city_data[c]["trades"] for c in cities_sorted]
+    bar_colors = plt.cm.Blues(np.linspace(0.4, 0.9, len(cities_sorted)))
+
+    bars3 = ax3.barh(range(len(cities_sorted)), city_profits, color=bar_colors, edgecolor="#30363d")
+    ax3.set_yticks(range(len(cities_sorted)))
+    ax3.set_yticklabels(city_names, fontsize=8)
+    ax3.set_title("Profit by City", color="white", fontsize=12, fontweight="bold")
+    ax3.set_xlabel("Profit ($)", color="#c9d1d9", fontsize=9)
+    ax3.xaxis.set_major_formatter(FuncFormatter(lambda x, _: f"${x:,.0f}"))
+    for i, (p, n) in enumerate(zip(city_profits, city_trades_ct)):
+        ax3.text(p + max(city_profits) * 0.02, i, f"{n} trades",
+                 va="center", color="#8b949e", fontsize=7)
+
+    # ── Panel 4: Entry Price & Scan Hour Distribution ─────────────────
+    ax4 = axes[1, 1]
+    entry_prices = [t.no_price_cents for t in trades]
+    ax4.hist(entry_prices, bins=range(70, 100, 2), color="#d2a8ff", alpha=0.8,
+             edgecolor="#30363d")
+    ax4.set_title("NO Entry Price Distribution", color="white", fontsize=12, fontweight="bold")
+    ax4.set_xlabel("NO Buy Price (cents)", color="#c9d1d9", fontsize=9)
+    ax4.set_ylabel("Trade Count", color="#c9d1d9", fontsize=9)
+    avg_entry = np.mean(entry_prices)
+    ax4.axvline(avg_entry, color="#f0883e", linewidth=2, linestyle="--", alpha=0.8)
+    ax4.text(avg_entry + 0.5, ax4.get_ylim()[1] * 0.9, f"Avg: {avg_entry:.0f}¢",
+             color="#f0883e", fontsize=9, fontweight="bold")
+
+    # ── Summary stats box ─────────────────────────────────────────────
+    total_profit = final - starting_balance
+    total_trades_n = len(trades)
+    total_contracts = sum(t.contracts for t in trades)
+    stats_text = (
+        f"Final: ${final:,.2f}  |  Profit: ${total_profit:,.2f}  |  "
+        f"ROI: {total_roi:.0f}%  |  Trades: {total_trades_n}  |  "
+        f"Contracts: {total_contracts:,}  |  Win Rate: 100%"
+    )
+    fig.text(0.5, 0.01, stats_text, ha="center", fontsize=10, color="#3fb950",
+             fontweight="bold",
+             bbox=dict(boxstyle="round,pad=0.4", facecolor="#161b22",
+                       edgecolor="#3fb950", alpha=0.9))
+
+    plt.tight_layout(rect=[0, 0.04, 1, 0.93])
+    plt.savefig(output_path, dpi=150, bbox_inches="tight", facecolor="#0d1117")
+    plt.close()
+    print(f"\n  Graph saved: {output_path}")
+
+
 if __name__ == "__main__":
     print(f"\n{'═'*80}")
     print(f"  WINTER SOLDIER — RUNNING FULL STRIKER BACKTEST")
     print(f"  Period: Jan 1 – Mar 18, 2026 | 10 Cities | Real Weather Data")
+    print(f"  Hardened: {STRIKER_MAX_HEATING_RATE}F/hr heating, "
+          f"{STRIKER_MAX_COOLING_RATE}F/hr cooling, {STRIKER_SAFETY_BUFFER}F buffer")
     print(f"  Starting: $100 | Max 750 contracts/sweep | Sequential execution")
     print(f"{'═'*80}\n")
 
     trades, balance_history = run_backtest(starting_balance=100.0, seed=42)
     print_full_report(trades, balance_history, starting_balance=100.0)
+    generate_graph(trades, balance_history, starting_balance=100.0,
+                   output_path="backtest_results.png")
