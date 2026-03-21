@@ -171,9 +171,9 @@ STRIKER_MAX_POSITION_PCT = float(os.getenv("STRIKER_MAX_POSITION_PCT", "1.00")) 
 STRIKER_MAX_CONCURRENT = int(os.getenv("STRIKER_MAX_CONCURRENT", "10"))   # 10 simultaneous guaranteed positions
 STRIKER_MAX_TRADES_PER_CYCLE = int(os.getenv("STRIKER_MAX_TRADES_PER_CYCLE", "20"))  # 20 trades per scan
 STRIKER_CYCLE_MINUTES = int(os.getenv("STRIKER_CYCLE_MINUTES", "3"))      # Scan every 3 minutes — speed is edge
-STRIKER_MAX_HEATING_RATE_F_PER_HR = float(os.getenv("STRIKER_MAX_HEATING_RATE", "6.0"))  # Max °F/hour heating (record events can hit 6-7°F/hr)
-STRIKER_MAX_COOLING_RATE_F_PER_HR = float(os.getenv("STRIKER_MAX_COOLING_RATE", "3.0"))  # Max °F/hour cooling (radiative cooling rate)
-STRIKER_SAFETY_BUFFER_F = float(os.getenv("STRIKER_SAFETY_BUFFER", "5.0"))  # Extra °F safety margin (covers unusual weather patterns)
+STRIKER_MAX_HEATING_RATE_F_PER_HR = float(os.getenv("STRIKER_MAX_HEATING_RATE", "7.0"))  # Max °F/hour heating — Chinook/Santa Ana winds can hit 10°F/hr; 7 covers 99.9% of events
+STRIKER_MAX_COOLING_RATE_F_PER_HR = float(os.getenv("STRIKER_MAX_COOLING_RATE", "5.0"))  # Max °F/hour cooling — cold fronts can drop 20°F in 2-3 hours (6-10°F/hr); 5 covers synoptic-scale events
+STRIKER_SAFETY_BUFFER_F = float(os.getenv("STRIKER_SAFETY_BUFFER", "8.0"))  # Extra °F safety margin — NWS forecast errors can be 5-10°F; 8°F covers model busts + microclimate effects
 
 # --- Forecast-vs-Market Edge (YES-side) Strategy ---
 # When NWS forecasts a temperature bucket but the market underprices it, buy YES.
@@ -429,6 +429,34 @@ def get_min_cooling_hour(city_code: str) -> int:
     return 5  # 5 AM — conservative: cooling stops by dawn
 
 
+def hours_until_min_cooling(current_hour: int, min_cooling_hour: int) -> int:
+    """
+    Calculate hours of cooling remaining, correctly handling midnight crossover.
+
+    Cooling happens overnight: temps drop from evening through dawn (~5 AM).
+    At 11 PM (hour=23) with min_cooling at 5 AM, there are 6 hours of cooling left.
+    At 8 AM (hour=8) with min_cooling at 5 AM, cooling is done (0 hours).
+
+    The naive `min_cooling_hour - current_hour` fails at night because
+    23 > 5, producing a negative number that gets clamped to 0.
+
+    Cooling window is defined as: after sunset (~18:00) through min_cooling_hour.
+    Between min_cooling_hour and sunset, cooling is NOT active (daytime warming).
+    """
+    # Sunset hour: after this, cooling resumes. Conservative = 18 (6 PM).
+    sunset_hour = 18
+
+    if current_hour >= sunset_hour:
+        # Evening/night: cooling is active, wraps through midnight
+        return (24 - current_hour) + min_cooling_hour
+    elif current_hour < min_cooling_hour:
+        # Pre-dawn: still cooling, hours left until minimum
+        return min_cooling_hour - current_hour
+    else:
+        # Daytime (between min_cooling_hour and sunset): cooling is over
+        return 0
+
+
 # ============================================================================
 # DATABASE (SQLite) — Trade Log, Model Parameters, Daily Learning
 # ============================================================================
@@ -439,7 +467,6 @@ class WinterSoldierDB:
     def __init__(self, db_path: Path = DB_PATH):
         self.db_path = db_path
         self._local = threading.local()
-        self._lock = threading.Lock()
         self._create_tables()
         log.info(f"Database initialized at {db_path}")
 
@@ -447,12 +474,13 @@ class WinterSoldierDB:
     def conn(self) -> sqlite3.Connection:
         """Thread-local SQLite connection — each thread gets its own connection."""
         if not hasattr(self._local, 'conn') or self._local.conn is None:
-            self._local.conn = sqlite3.connect(str(self.db_path))
+            self._local.conn = sqlite3.connect(str(self.db_path), timeout=10)
             self._local.conn.row_factory = sqlite3.Row
-            # Crash safety: WAL mode + full sync prevents data loss on power failure
+            # WAL mode allows concurrent readers + single writer without blocking
             self._local.conn.execute("PRAGMA journal_mode=WAL")
-            self._local.conn.execute("PRAGMA synchronous=FULL")
+            self._local.conn.execute("PRAGMA synchronous=NORMAL")
             self._local.conn.execute("PRAGMA foreign_keys=ON")
+            self._local.conn.execute("PRAGMA busy_timeout=5000")
         return self._local.conn
 
     def _create_tables(self):
@@ -558,27 +586,25 @@ class WinterSoldierDB:
         self.conn.commit()
 
     def log_trade(self, trade_data: Dict) -> int:
-        """Insert a new trade record and return its ID. Thread-safe."""
-        with self._lock:
-            cursor = self.conn.cursor()
-            columns = ", ".join(trade_data.keys())
-            placeholders = ", ".join(["?"] * len(trade_data))
-            cursor.execute(
-                f"INSERT INTO trades ({columns}) VALUES ({placeholders})",
-                list(trade_data.values())
-            )
-            self.conn.commit()
-            return cursor.lastrowid
+        """Insert a new trade record and return its ID. Thread-safe via WAL mode."""
+        cursor = self.conn.cursor()
+        columns = ", ".join(trade_data.keys())
+        placeholders = ", ".join(["?"] * len(trade_data))
+        cursor.execute(
+            f"INSERT INTO trades ({columns}) VALUES ({placeholders})",
+            list(trade_data.values())
+        )
+        self.conn.commit()
+        return cursor.lastrowid
 
     def update_trade(self, trade_id: int, updates: Dict):
-        """Update an existing trade record. Thread-safe."""
-        with self._lock:
-            set_clause = ", ".join([f"{k} = ?" for k in updates.keys()])
-            self.conn.cursor().execute(
-                f"UPDATE trades SET {set_clause} WHERE id = ?",
-                list(updates.values()) + [trade_id]
-            )
-            self.conn.commit()
+        """Update an existing trade record. Thread-safe via WAL mode."""
+        set_clause = ", ".join([f"{k} = ?" for k in updates.keys()])
+        self.conn.cursor().execute(
+            f"UPDATE trades SET {set_clause} WHERE id = ?",
+            list(updates.values()) + [trade_id]
+        )
+        self.conn.commit()
 
     def get_pending_trades(self) -> List[Dict]:
         """Get all trades that haven't resolved yet."""
@@ -604,28 +630,26 @@ class WinterSoldierDB:
     def save_gev_params(self, city_code: str, month: int, metric: str,
                         shape: float, loc: float, scale: float, n_obs: int):
         """Upsert GEV distribution parameters for a city/month/metric."""
-        with self._lock:
-            self.conn.cursor().execute("""
-                INSERT INTO gev_params (city_code, month, metric, shape, loc, scale,
-                                         n_observations, last_updated)
-                VALUES (?, ?, ?, ?, ?, ?, ?, ?)
-                ON CONFLICT(city_code, month, metric) DO UPDATE SET
-                    shape=excluded.shape, loc=excluded.loc, scale=excluded.scale,
-                    n_observations=excluded.n_observations, last_updated=excluded.last_updated
-            """, (city_code, month, metric, shape, loc, scale, n_obs,
-                  datetime.datetime.now(datetime.timezone.utc).isoformat()))
-            self.conn.commit()
+        self.conn.cursor().execute("""
+            INSERT INTO gev_params (city_code, month, metric, shape, loc, scale,
+                                     n_observations, last_updated)
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+            ON CONFLICT(city_code, month, metric) DO UPDATE SET
+                shape=excluded.shape, loc=excluded.loc, scale=excluded.scale,
+                n_observations=excluded.n_observations, last_updated=excluded.last_updated
+        """, (city_code, month, metric, shape, loc, scale, n_obs,
+              datetime.datetime.now(datetime.timezone.utc).isoformat()))
+        self.conn.commit()
 
     def get_gev_params(self, city_code: str, month: int, metric: str) -> Optional[Dict]:
         """Retrieve stored GEV parameters if available."""
-        with self._lock:
-            cursor = self.conn.cursor()
-            cursor.execute(
-                "SELECT * FROM gev_params WHERE city_code=? AND month=? AND metric=?",
-                (city_code, month, metric)
-            )
-            row = cursor.fetchone()
-            return dict(row) if row else None
+        cursor = self.conn.cursor()
+        cursor.execute(
+            "SELECT * FROM gev_params WHERE city_code=? AND month=? AND metric=?",
+            (city_code, month, metric)
+        )
+        row = cursor.fetchone()
+        return dict(row) if row else None
 
     def log_learning(self, data: Dict):
         """Insert a daily learning log entry."""
@@ -653,18 +677,17 @@ class WinterSoldierDB:
         Get the average absolute NWS forecast error for a city/metric.
         Lower = more accurate. Returns None if no data.
         """
-        with self._lock:
-            cursor = self.conn.cursor()
-            cursor.execute(
-                """SELECT AVG(abs_err) FROM (
-                       SELECT ABS(nws_error) AS abs_err FROM signal_calibration
-                       WHERE city_code=? AND metric=? AND nws_error IS NOT NULL
-                       ORDER BY date DESC LIMIT ?
-                   )""",
-                (city_code, metric, last_n)
-            )
-            row = cursor.fetchone()
-            return float(row[0]) if row and row[0] is not None else None
+        cursor = self.conn.cursor()
+        cursor.execute(
+            """SELECT AVG(abs_err) FROM (
+                   SELECT ABS(nws_error) AS abs_err FROM signal_calibration
+                   WHERE city_code=? AND metric=? AND nws_error IS NOT NULL
+                   ORDER BY date DESC LIMIT ?
+               )""",
+            (city_code, metric, last_n)
+        )
+        row = cursor.fetchone()
+        return float(row[0]) if row and row[0] is not None else None
 
     def get_daily_pnl(self, date_str: str = None) -> Dict:
         """Get or initialize daily P&L tracking for circuit breaker."""
@@ -928,7 +951,10 @@ class KalshiAPIClient:
     def get_market(self, ticker: str) -> Dict:
         """Fetch detailed data for a single market by ticker."""
         result = self._request("GET", f"/markets/{ticker}")
-        return result.get("market", result)
+        market = result.get("market")
+        if not market or not isinstance(market, dict):
+            raise ValueError(f"Market {ticker} not found in API response: {result}")
+        return market
 
     def get_market_orderbook(self, ticker: str, depth: int = 10) -> Dict:
         """
@@ -959,8 +985,11 @@ class KalshiAPIClient:
             return normalized
 
         # Fall back to legacy integer format
-        ob = result.get("orderbook", result)
-        return ob
+        ob = result.get("orderbook")
+        if ob and isinstance(ob, dict):
+            return ob
+        # No valid orderbook found — return empty to prevent downstream crashes
+        return {"yes": [], "no": []}
 
     def get_event(self, event_ticker: str) -> Dict:
         """Fetch event details by event ticker."""
@@ -980,9 +1009,18 @@ class KalshiAPIClient:
         return result.get("balance", 0)
 
     def get_positions(self) -> List[Dict]:
-        """Get all current open positions."""
+        """Get all current open positions with pagination."""
         result = self._request("GET", "/portfolio/positions")
-        return result.get("market_positions", result.get("positions", []))
+        positions = result.get("market_positions", result.get("positions", []))
+        next_cursor = result.get("cursor")
+        while next_cursor:
+            result = self._request("GET", "/portfolio/positions",
+                                   params={"cursor": next_cursor})
+            positions.extend(
+                result.get("market_positions", result.get("positions", []))
+            )
+            next_cursor = result.get("cursor")
+        return positions
 
     # --- Order Methods ---
 
@@ -1060,6 +1098,7 @@ class WeatherDataEngine:
         self._thread_local = threading.local()
         # Cache for historical data to avoid redundant API calls within a session
         self._hist_cache: Dict[str, pd.DataFrame] = {}
+        self._hist_cache_lock = threading.Lock()
 
     @property
     def _thread_session(self) -> requests.Session:
@@ -1088,19 +1127,23 @@ class WeatherDataEngine:
             DataFrame with columns ['date', 'temp'] where temp is in Fahrenheit.
         """
         cache_key = f"{city_code}_{metric}_{years_back}"
-        if cache_key in self._hist_cache:
-            return self._hist_cache[cache_key]
 
-        # Check for cached CSV on disk
-        csv_path = DATA_DIR / f"hist_{city_code}_{metric}_{years_back}y.csv"
-        if csv_path.exists():
-            # Use cached data if less than 30 days old
-            file_age_days = (time.time() - csv_path.stat().st_mtime) / 86400
-            if file_age_days < 30:
-                df = pd.read_csv(csv_path, parse_dates=["date"])
-                self._hist_cache[cache_key] = df
-                log.info(f"Loaded cached historical data: {csv_path} ({len(df)} records)")
-                return df
+        # Thread-safe cache check — prevents thundering herd where 6 threads
+        # all miss the cache and redundantly load the same 11K-row CSV
+        with self._hist_cache_lock:
+            if cache_key in self._hist_cache:
+                return self._hist_cache[cache_key]
+
+            # Check for cached CSV on disk
+            csv_path = DATA_DIR / f"hist_{city_code}_{metric}_{years_back}y.csv"
+            if csv_path.exists():
+                # Use cached data if less than 30 days old
+                file_age_days = (time.time() - csv_path.stat().st_mtime) / 86400
+                if file_age_days < 30:
+                    df = pd.read_csv(csv_path, parse_dates=["date"])
+                    self._hist_cache[cache_key] = df
+                    log.info(f"Loaded cached historical data: {csv_path} ({len(df)} records)")
+                    return df
 
         cfg = CITY_CONFIG.get(city_code)
         if not cfg:
@@ -1124,7 +1167,8 @@ class WeatherDataEngine:
         if df is not None and not df.empty:
             # Cache to disk
             df.to_csv(csv_path, index=False)
-            self._hist_cache[cache_key] = df
+            with self._hist_cache_lock:
+                self._hist_cache[cache_key] = df
             log.info(f"Fetched & cached historical data for {city_code}/{metric}: {len(df)} records")
         else:
             log.warning(f"No historical data available for {city_code}/{metric}")
@@ -1369,9 +1413,16 @@ class WeatherDataEngine:
             return None
 
     def _extract_daily_max_from_hourly(self, periods: List[Dict]) -> Dict[str, float]:
-        """Extract daily max temperature from hourly NWS forecast periods."""
+        """Extract daily max and min temperatures from hourly NWS forecast periods.
+
+        Also tracks whether each day's forecast covers the peak heating hours (12-18)
+        and overnight cooling hours (0-6). If coverage is partial, the max/min may be
+        artificially low/high and should not be trusted for lock decisions.
+        """
         daily_max: Dict[str, float] = {}
         daily_min: Dict[str, float] = {}
+        # Track which hours we have per date for coverage validation
+        daily_hours: Dict[str, set] = {}
 
         for period in periods:
             temp = period.get("temperature")
@@ -1383,22 +1434,51 @@ class WeatherDataEngine:
             if unit == "C":
                 temp = round(temp * 9 / 5 + 32)
 
-            # Extract date from startTime (ISO format: 2026-03-18T14:00:00-05:00)
+            # Extract date and hour from startTime (ISO format: 2026-03-18T14:00:00-05:00)
             start_time = period.get("startTime", "")
             date_str = start_time[:10] if len(start_time) >= 10 else None
             if not date_str:
                 continue
+
+            # Extract hour for coverage tracking
+            try:
+                hour = int(start_time[11:13]) if len(start_time) >= 13 else -1
+            except (ValueError, IndexError):
+                hour = -1
+            if hour >= 0:
+                if date_str not in daily_hours:
+                    daily_hours[date_str] = set()
+                daily_hours[date_str].add(hour)
 
             if date_str not in daily_max or temp > daily_max[date_str]:
                 daily_max[date_str] = float(temp)
             if date_str not in daily_min or temp < daily_min[date_str]:
                 daily_min[date_str] = float(temp)
 
-        # Return both max and min in a combined structure
-        return {"daily_max": daily_max, "daily_min": daily_min}
+        # Flag dates with incomplete coverage — if forecast doesn't include
+        # afternoon peak (12-18) or overnight low (0-6), the max/min is unreliable
+        partial_dates: Dict[str, str] = {}
+        for date_str, hours in daily_hours.items():
+            has_peak = any(h in hours for h in range(12, 19))      # 12 PM - 6 PM
+            has_overnight = any(h in hours for h in range(0, 7))   # 12 AM - 6 AM
+            if not has_peak:
+                partial_dates[date_str] = "missing_peak"
+                log.warning(
+                    f"  PARTIAL HOURLY: {date_str} missing afternoon peak hours (12-18). "
+                    f"daily_max={daily_max.get(date_str)}°F may be too low."
+                )
+            if not has_overnight:
+                partial_dates[date_str] = partial_dates.get(date_str, "") + "missing_overnight"
+                log.warning(
+                    f"  PARTIAL HOURLY: {date_str} missing overnight hours (0-6). "
+                    f"daily_min={daily_min.get(date_str)}°F may be too high."
+                )
+
+        # Return both max and min in a combined structure, with partial coverage flags
+        return {"daily_max": daily_max, "daily_min": daily_min, "partial_dates": partial_dates}
 
     def get_nws_station_observations(self, city_code: str,
-                                      hours: int = 48) -> Optional[Dict[str, float]]:
+                                      hours: int = 48) -> Optional[Dict[str, Dict[str, float]]]:
         """
         Fetch recent actual observations from the NWS station.
 
@@ -1410,7 +1490,8 @@ class WeatherDataEngine:
         as ground truth to confirm or refute forecast-based trades.
 
         Returns:
-            Dict mapping ISO date strings to observed max temperature (°F), or None.
+            Dict mapping ISO date strings to {"max": float, "min": float} with
+            observed daily max and min temperatures (°F), or None.
         """
         cfg = CITY_CONFIG.get(city_code)
         if not cfg:
@@ -1432,7 +1513,7 @@ class WeatherDataEngine:
             if not features:
                 return None
 
-            daily_max: Dict[str, float] = {}
+            daily_temps: Dict[str, Dict[str, float]] = {}
             newest_timestamp = None
             for obs in features:
                 props = obs.get("properties", {})
@@ -1450,10 +1531,30 @@ class WeatherDataEngine:
                 if newest_timestamp is None or timestamp > newest_timestamp:
                     newest_timestamp = timestamp
 
-                if date_str not in daily_max or temp_f > daily_max[date_str]:
-                    daily_max[date_str] = float(temp_f)
+                if date_str not in daily_temps:
+                    daily_temps[date_str] = {"max": float(temp_f), "min": float(temp_f), "obs_count": 1}
+                else:
+                    daily_temps[date_str]["obs_count"] = daily_temps[date_str].get("obs_count", 0) + 1
+                    if temp_f > daily_temps[date_str]["max"]:
+                        daily_temps[date_str]["max"] = float(temp_f)
+                    if temp_f < daily_temps[date_str]["min"]:
+                        daily_temps[date_str]["min"] = float(temp_f)
 
-            # Freshness check: warn if newest observation is > 3 hours old
+            # Warn about sparse observation days — if sensor was offline during
+            # coldest hours (2-5 AM), the "min" could be 10-15°F too high.
+            # NWS stations typically report every hour (~24 obs/day).
+            for date_str, temps in daily_temps.items():
+                obs_count = temps.get("obs_count", 0)
+                if obs_count < 12:
+                    log.warning(
+                        f"  SPARSE OBS: {station_id} {date_str} has only {obs_count} readings "
+                        f"(expected ~24). Min={temps['min']}°F may be unreliable."
+                    )
+
+            # Freshness check: flag stale observations so consumers can reject them
+            # for lock decisions. A 6-hour-old "daily max" is missing the entire
+            # afternoon peak; a 4-hour-old "daily min" may be from before the coldest hour.
+            stale = False
             if newest_timestamp and len(newest_timestamp) >= 19:
                 try:
                     obs_time = datetime.datetime.fromisoformat(
@@ -1461,10 +1562,16 @@ class WeatherDataEngine:
                     age_hours = (datetime.datetime.now(datetime.timezone.utc) - obs_time).total_seconds() / 3600
                     if age_hours > 3.0:
                         log.warning(f"  STALE DATA: {station_id} newest observation is {age_hours:.1f}h old")
+                        stale = True
                 except Exception:
                     pass
 
-            return daily_max if daily_max else None
+            # Tag each day's data with staleness so lock logic can reject stale obs
+            if stale:
+                for date_str in daily_temps:
+                    daily_temps[date_str]["stale"] = True
+
+            return daily_temps if daily_temps else None
 
         except Exception as e:
             log.debug(f"NWS station observations failed for {city_code}: {e}")
@@ -1671,6 +1778,12 @@ class WeatherDataEngine:
 
         results = {}
 
+        # Use the city's actual timezone — hardcoding "America/New_York" caused
+        # 3-4°F systematic bias for west coast cities (LA, SEA, PHX, DEN) because
+        # Open-Meteo computes daily max/min in the requested timezone. ET peak hours
+        # don't align with PT/MT peak hours, so the returned "daily max" is wrong.
+        city_tz = cfg.get("timezone", "America/New_York")
+
         def _fetch_model(model_name):
             try:
                 url = "https://api.open-meteo.com/v1/forecast"
@@ -1679,7 +1792,7 @@ class WeatherDataEngine:
                     "longitude": cfg["lon"],
                     "daily": "temperature_2m_max,temperature_2m_min",
                     "temperature_unit": "fahrenheit",
-                    "timezone": "America/New_York",
+                    "timezone": city_tz,
                     "forecast_days": LOOKAHEAD_DAYS,
                     "models": model_name,
                 }
@@ -1775,7 +1888,7 @@ class WeatherDataEngine:
                 "longitude": cfg["lon"],
                 "daily": "temperature_2m_max,temperature_2m_min",
                 "temperature_unit": "fahrenheit",
-                "timezone": "America/New_York",
+                "timezone": cfg.get("timezone", "America/New_York"),
                 "forecast_days": 7,
                 "models": "gfs_seamless",
             }
@@ -2015,12 +2128,16 @@ class StatisticalEngine:
 
     def bootstrap_confidence(self, temps: np.ndarray, threshold: float,
                               metric: str, direction: str = "above",
-                              n_bootstrap: int = 500) -> Tuple[float, float, float]:
+                              n_bootstrap: int = 500,
+                              precomputed_fits: Optional[List] = None) -> Tuple[float, float, float]:
         """
         Compute bootstrap confidence interval on the tail probability estimate.
 
         Resamples the historical data, refits GEV each time, and computes the
         tail probability — giving a distribution of P(YES) estimates.
+
+        If precomputed_fits is provided, skip the expensive resampling/fitting
+        and just evaluate tail probabilities using cached (shape, loc, scale) tuples.
 
         Returns:
             Tuple of (median_p, lower_95, upper_95) probability estimates.
@@ -2038,22 +2155,29 @@ class StatisticalEngine:
             upper = float(np.clip(p + uncertainty_scale * (1.0 - p), 0.0, 1.0))
             return p, lower, upper
 
-        probabilities = []
-        for _ in range(n_bootstrap):
-            # Resample with replacement
-            boot_sample = np.random.choice(temps, size=len(temps), replace=True)
-            try:
-                shape, loc, scale = genextreme.fit(boot_sample if metric == "high" else -boot_sample)
-                if not (np.isfinite(shape) and np.isfinite(loc) and np.isfinite(scale) and scale > 0):
-                    continue  # Skip degenerate bootstrap sample
-                if metric == "low":
-                    loc = -loc
-                    # Do NOT negate shape — consistent with fit_gev(). Shape governs
-                    # tail heaviness and retains its sign after the negation transform.
+        # Use precomputed fits if available (shared across candidates with same city/metric/month)
+        if precomputed_fits is not None:
+            probabilities = []
+            for shape, loc, scale in precomputed_fits:
                 p = self.compute_tail_probability(threshold, shape, loc, scale, metric, direction)
                 probabilities.append(p)
-            except Exception:
-                continue
+        else:
+            probabilities = []
+            for _ in range(n_bootstrap):
+                # Resample with replacement
+                boot_sample = np.random.choice(temps, size=len(temps), replace=True)
+                try:
+                    shape, loc, scale = genextreme.fit(boot_sample if metric == "high" else -boot_sample)
+                    if not (np.isfinite(shape) and np.isfinite(loc) and np.isfinite(scale) and scale > 0):
+                        continue  # Skip degenerate bootstrap sample
+                    if metric == "low":
+                        loc = -loc
+                        # Do NOT negate shape — consistent with fit_gev(). Shape governs
+                        # tail heaviness and retains its sign after the negation transform.
+                    p = self.compute_tail_probability(threshold, shape, loc, scale, metric, direction)
+                    probabilities.append(p)
+                except Exception:
+                    continue
 
         if not probabilities:
             return 0.5, 0.0, 1.0
@@ -2064,6 +2188,29 @@ class StatisticalEngine:
             float(np.percentile(probs, 2.5)),
             float(np.percentile(probs, 97.5)),
         )
+
+    def bootstrap_resample_fits(self, temps: np.ndarray, metric: str,
+                                n_bootstrap: int = 500) -> List[Tuple[float, float, float]]:
+        """
+        Perform the expensive part of bootstrap: resample + fit GEV N times.
+
+        Returns a list of (shape, loc, scale) tuples that can be reused across
+        multiple candidates sharing the same city/metric/month (different thresholds).
+        This avoids fitting GEV 500× per candidate when 6 candidates share the same data.
+        """
+        fits = []
+        for _ in range(n_bootstrap):
+            boot_sample = np.random.choice(temps, size=len(temps), replace=True)
+            try:
+                shape, loc, scale = genextreme.fit(boot_sample if metric == "high" else -boot_sample)
+                if not (np.isfinite(shape) and np.isfinite(loc) and np.isfinite(scale) and scale > 0):
+                    continue
+                if metric == "low":
+                    loc = -loc
+                fits.append((shape, loc, scale))
+            except Exception:
+                continue
+        return fits
 
     def combined_model_probability(
         self,
@@ -2501,7 +2648,9 @@ class ForecastEdgeScanner:
                     # If we have observations for today, use the observed max as a floor
                     observed_max = None
                     if observations and day_offset == 0:
-                        observed_max = observations.get(date_str)
+                        day_obs = observations.get(date_str)
+                        if day_obs is not None:
+                            observed_max = day_obs["max"]
                         if observed_max is not None and observed_max > forecast_max:
                             log.info(f"  {city_code} {date_str}: Observed max {observed_max}°F "
                                      f"> forecast {forecast_max}°F, using observed")
@@ -2810,8 +2959,9 @@ class ForecastEdgeScanner:
             now = datetime.datetime.now(close_time.tzinfo) if close_time.tzinfo else datetime.datetime.now(datetime.timezone.utc)
             delta = (close_time - now).total_seconds() / 3600
             return max(0, delta)
-        except Exception:
-            return 24.0  # Default: assume plenty of time
+        except Exception as e:
+            log.warning(f"  Could not parse close_time '{close_time_str}': {e} — assuming 0h (skip market)")
+            return 0.0  # Fail safe: skip market rather than assume plenty of time
 
 
 # ============================================================================
@@ -2839,6 +2989,16 @@ class DeepAnalysisEngine:
         # Cache GEV fit parameters per city/metric/month to avoid re-fitting
         # for multiple candidates in the same city on the same date
         self._gev_cache: Dict[str, Dict] = {}
+        self._gev_cache_lock = threading.Lock()
+        # Cache bootstrap GEV fits per city/metric/month — the expensive part
+        # (500 resamples × genextreme.fit) is done ONCE and shared across all
+        # candidates with different thresholds in the same city/metric/month
+        self._bootstrap_fits_cache: Dict[str, List] = {}
+        self._bootstrap_cache_lock = threading.Lock()
+        # Per-key locks: threads for the SAME city/metric/month wait for the
+        # first thread's result; threads for DIFFERENT keys proceed in parallel
+        self._bootstrap_key_locks: Dict[str, threading.Lock] = {}
+        self._gev_key_locks: Dict[str, threading.Lock] = {}
 
     # --- Market Microstructure Analysis (inspired by cpratim/Kalshi-Weather-Trading) ---
 
@@ -2930,8 +3090,9 @@ class DeepAnalysisEngine:
             now = datetime.datetime.now(close_time.tzinfo) if close_time.tzinfo \
                 else datetime.datetime.now(datetime.timezone.utc)
             return (close_time - now).total_seconds()
-        except Exception:
-            return 86400.0  # Default: 24 hours
+        except Exception as e:
+            log.warning(f"  Could not parse settlement time '{close_time_str}': {e} — assuming 0s (skip)")
+            return 0.0  # Fail safe: skip market rather than assume 24h remaining
 
     def _fetch_city_forecasts(self, city_code: str) -> Dict:
         """
@@ -3013,10 +3174,42 @@ class DeepAnalysisEngine:
             hourly_key = "daily_max" if metric == "high" else "daily_min"
             if hourly_key in hourly_result:
                 nws_hourly_max = hourly_result[hourly_key].get(target_date_str)
+            # Reject partial-day forecasts: if afternoon peak hours are missing,
+            # the daily_max is artificially low and could trigger false HIGH locks.
+            # If overnight hours are missing, daily_min is unreliable for LOW locks.
+            partial = hourly_result.get("partial_dates", {}).get(target_date_str, "")
+            if metric == "high" and "missing_peak" in partial and nws_hourly_max is not None:
+                log.warning(f"  Discarding partial hourly max={nws_hourly_max}°F (missing afternoon peak)")
+                nws_hourly_max = None
+            if metric == "low" and "missing_overnight" in partial and nws_hourly_max is not None:
+                log.warning(f"  Discarding partial hourly min={nws_hourly_max}°F (missing overnight hours)")
+                nws_hourly_max = None
 
         observed_max = None
         if obs_result and target_date_str:
-            observed_max = obs_result.get(target_date_str)
+            day_obs = obs_result.get(target_date_str)
+            if day_obs is not None:
+                # Select the correct observation based on market metric:
+                # HIGH markets use the daily max, LOW markets use the daily min
+                observed_max = day_obs["max"] if metric == "high" else day_obs["min"]
+                # For LOW markets: if the station has sparse observations, the
+                # recorded min may be much higher than the true min (sensor offline
+                # during coldest hours). Do NOT trust the min for lock decisions.
+                if metric == "low" and day_obs.get("obs_count", 0) < 12:
+                    log.warning(
+                        f"  Discarding sparse obs min={observed_max}°F for {target_date_str} "
+                        f"({day_obs.get('obs_count', 0)} readings < 12 required)"
+                    )
+                    observed_max = None
+                # Reject stale observations for lock decisions — a 3+ hour old
+                # "daily max" is missing the afternoon peak, and a stale "daily min"
+                # may be from before the coldest overnight hour.
+                if observed_max is not None and day_obs.get("stale"):
+                    log.warning(
+                        f"  Discarding stale obs {observed_max}°F for {target_date_str} "
+                        f"(newest reading >3h old — unreliable for lock decisions)"
+                    )
+                    observed_max = None
 
         # Check if observed temp already exceeds threshold (can't sell NO)
         if direction == "above" and observed_max is not None and observed_max >= threshold:
@@ -3061,7 +3254,7 @@ class DeepAnalysisEngine:
                 if is_today and observed_max is not None:
                     current_hour = get_city_local_hour(city_code)
                     min_cooling_hour = get_min_cooling_hour(city_code)
-                    hours_cooling_left = max(0, min_cooling_hour - current_hour) if current_hour < min_cooling_hour else 0
+                    hours_cooling_left = hours_until_min_cooling(current_hour, min_cooling_hour)
                     min_possible = (observed_max -
                                     STRIKER_MAX_COOLING_RATE_F_PER_HR * hours_cooling_left -
                                     STRIKER_SAFETY_BUFFER_F)
@@ -3071,7 +3264,7 @@ class DeepAnalysisEngine:
                 if not could_lock and is_today and nws_hourly_max is not None:
                     current_hour = get_city_local_hour(city_code)
                     min_cooling_hour = get_min_cooling_hour(city_code)
-                    hours_cooling_left = max(0, min_cooling_hour - current_hour) if current_hour < min_cooling_hour else 0
+                    hours_cooling_left = hours_until_min_cooling(current_hour, min_cooling_hour)
                     min_possible = (nws_hourly_max -
                                     STRIKER_MAX_COOLING_RATE_F_PER_HR * hours_cooling_left -
                                     STRIKER_SAFETY_BUFFER_F)
@@ -3216,7 +3409,7 @@ class DeepAnalysisEngine:
 
                     current_hour = get_city_local_hour(city_code)
                     min_cooling_hour = get_min_cooling_hour(city_code)
-                    hours_cooling_left = max(0, min_cooling_hour - current_hour) if current_hour < min_cooling_hour else 0
+                    hours_cooling_left = hours_until_min_cooling(current_hour, min_cooling_hour)
                     min_possible_temp = (observed_max -
                                          STRIKER_MAX_COOLING_RATE_F_PER_HR * hours_cooling_left -
                                          STRIKER_SAFETY_BUFFER_F)
@@ -3228,7 +3421,7 @@ class DeepAnalysisEngine:
                 if nws_hourly_max is not None:
                     current_hour = get_city_local_hour(city_code)
                     min_cooling_hour = get_min_cooling_hour(city_code)
-                    hours_cooling_left = max(0, min_cooling_hour - current_hour) if current_hour < min_cooling_hour else 0
+                    hours_cooling_left = hours_until_min_cooling(current_hour, min_cooling_hour)
                     min_possible_temp = (nws_hourly_max -
                                          STRIKER_MAX_COOLING_RATE_F_PER_HR * hours_cooling_left -
                                          STRIKER_SAFETY_BUFFER_F)
@@ -3356,57 +3549,87 @@ class DeepAnalysisEngine:
             target_doy = datetime.date.today().timetuple().tm_yday
 
         # Check if we have a cached GEV fit for this city/metric/month
+        # Per-key locking: threads for the SAME city/metric/month wait for the
+        # first thread to compute; threads for DIFFERENT keys proceed in parallel
         gev_cache_key = f"{city_code}_{metric}_{target_month}"
-        cached_gev = self._gev_cache.get(gev_cache_key)
 
-        if cached_gev:
-            seasonal_temps = cached_gev["seasonal_temps"]
-            shape, loc, scale = cached_gev["shape"], cached_gev["loc"], cached_gev["scale"]
-        else:
-            hist_df = self.weather.get_historical_temps(city_code, metric, years_back=30)
-            if hist_df.empty:
-                analysis["rejection_reason"] = "No historical data available"
-                log.warning(f"  REJECTED: {analysis['rejection_reason']}")
-                return analysis
+        # Get or create per-key lock
+        with self._gev_cache_lock:
+            if gev_cache_key not in self._gev_key_locks:
+                self._gev_key_locks[gev_cache_key] = threading.Lock()
+            gev_key_lock = self._gev_key_locks[gev_cache_key]
 
-            # Filter historical data to same time of year (±15 days window)
-            hist_df["doy"] = hist_df["date"].dt.dayofyear
-            doy_window = 15
-            if target_doy <= doy_window:
-                mask = (hist_df["doy"] <= target_doy + doy_window) | \
-                       (hist_df["doy"] >= 365 + target_doy - doy_window)
-            elif target_doy >= 365 - doy_window:
-                mask = (hist_df["doy"] >= target_doy - doy_window) | \
-                       (hist_df["doy"] <= target_doy + doy_window - 365)
+        with gev_key_lock:
+            cached_gev = self._gev_cache.get(gev_cache_key)
+
+            if cached_gev:
+                seasonal_temps = cached_gev["seasonal_temps"]
+                shape, loc, scale = cached_gev["shape"], cached_gev["loc"], cached_gev["scale"]
             else:
-                mask = (hist_df["doy"] >= target_doy - doy_window) & \
-                       (hist_df["doy"] <= target_doy + doy_window)
+                hist_df = self.weather.get_historical_temps(city_code, metric, years_back=30)
+                if hist_df.empty:
+                    analysis["rejection_reason"] = "No historical data available"
+                    log.warning(f"  REJECTED: {analysis['rejection_reason']}")
+                    return analysis
 
-            seasonal_temps = hist_df.loc[mask, "temp"].dropna().values
+                # Filter historical data to same time of year (±15 days window)
+                hist_df["doy"] = hist_df["date"].dt.dayofyear
+                doy_window = 15
+                if target_doy <= doy_window:
+                    mask = (hist_df["doy"] <= target_doy + doy_window) | \
+                           (hist_df["doy"] >= 365 + target_doy - doy_window)
+                elif target_doy >= 365 - doy_window:
+                    mask = (hist_df["doy"] >= target_doy - doy_window) | \
+                           (hist_df["doy"] <= target_doy + doy_window - 365)
+                else:
+                    mask = (hist_df["doy"] >= target_doy - doy_window) & \
+                           (hist_df["doy"] <= target_doy + doy_window)
 
-            if len(seasonal_temps) < 30:
-                mask_wide = (hist_df["date"].dt.month == target_month)
-                seasonal_temps = hist_df.loc[mask_wide, "temp"].dropna().values
+                seasonal_temps = hist_df.loc[mask, "temp"].dropna().values
 
-            if len(seasonal_temps) < 20:
-                analysis["rejection_reason"] = f"Insufficient historical data ({len(seasonal_temps)} obs)"
-                log.warning(f"  REJECTED: {analysis['rejection_reason']}")
-                return analysis
+                if len(seasonal_temps) < 30:
+                    mask_wide = (hist_df["date"].dt.month == target_month)
+                    seasonal_temps = hist_df.loc[mask_wide, "temp"].dropna().values
 
-            # Fit GEV and cache it
-            shape, loc, scale = self.stats.fit_gev(seasonal_temps, city_code, target_month, metric)
-            self._gev_cache[gev_cache_key] = {
-                "seasonal_temps": seasonal_temps,
-                "shape": shape, "loc": loc, "scale": scale,
-            }
+                if len(seasonal_temps) < 20:
+                    analysis["rejection_reason"] = f"Insufficient historical data ({len(seasonal_temps)} obs)"
+                    log.warning(f"  REJECTED: {analysis['rejection_reason']}")
+                    return analysis
+
+                # Fit GEV and cache it — protected by per-key lock
+                shape, loc, scale = self.stats.fit_gev(seasonal_temps, city_code, target_month, metric)
+                self._gev_cache[gev_cache_key] = {
+                    "seasonal_temps": seasonal_temps,
+                    "shape": shape, "loc": loc, "scale": scale,
+                }
 
         gev_p_yes = self.stats.compute_tail_probability(
             threshold, shape, loc, scale, metric, direction
         )
 
-        # Bootstrap confidence interval
+        # Bootstrap confidence interval — reuse cached GEV fits across candidates
+        # that share the same city/metric/month (e.g., 6 CHI/low candidates at
+        # different thresholds). The expensive part (500 × genextreme.fit) is done
+        # ONCE by the first thread; subsequent threads reuse the cached fits and
+        # only evaluate the cheap CDF for their specific threshold.
+        bootstrap_key = gev_cache_key
+
+        # Get or create per-key lock for bootstrap
+        with self._bootstrap_cache_lock:
+            if bootstrap_key not in self._bootstrap_key_locks:
+                self._bootstrap_key_locks[bootstrap_key] = threading.Lock()
+            bs_key_lock = self._bootstrap_key_locks[bootstrap_key]
+
+        # Per-key lock: first thread computes 500 fits, others wait then reuse
+        with bs_key_lock:
+            cached_fits = self._bootstrap_fits_cache.get(bootstrap_key)
+            if cached_fits is None and len(seasonal_temps) >= 30:
+                cached_fits = self.stats.bootstrap_resample_fits(seasonal_temps, metric)
+                self._bootstrap_fits_cache[bootstrap_key] = cached_fits
+
         p_median, p_lower, p_upper = self.stats.bootstrap_confidence(
-            seasonal_temps, threshold, metric, direction
+            seasonal_temps, threshold, metric, direction,
+            precomputed_fits=cached_fits
         )
 
         analysis["gev_p_yes"] = gev_p_yes
@@ -3506,10 +3729,16 @@ class DeepAnalysisEngine:
         if not prefetched and target_date_str == datetime.date.today().isoformat():
             observations = self.weather.get_nws_station_observations(city_code, hours=24)
             if observations:
-                observed_max = observations.get(target_date_str)
+                day_obs = observations.get(target_date_str)
+                if day_obs is not None:
+                    observed_max = day_obs["max"] if metric == "high" else day_obs["min"]
+                    # Discard sparse LOW mins (sensor offline during coldest hours)
+                    if metric == "low" and day_obs.get("obs_count", 0) < 12:
+                        observed_max = None
 
         if observed_max is not None:
-            log.info(f"  Station observed max so far: {observed_max}°F")
+            obs_label = "max" if metric == "high" else "min"
+            log.info(f"  Station observed {obs_label} so far: {observed_max}°F")
             # If observed temp already exceeds threshold, P(YES) = 1.0 for "above"
             if direction == "above" and observed_max >= threshold:
                 log.warning(f"  OBSERVED TEMP ALREADY EXCEEDS THRESHOLD! P(YES) = 100%")
@@ -3751,15 +3980,15 @@ class DeepAnalysisEngine:
         # NO wins if temp stays ABOVE strike. Lock = observed min is well above
         # strike and can't cool further (past dawn, temp is rising).
         if lock_type is None and target_date_str == today_str and observed_max is not None and direction == "below":
-            # For low markets, observed_max holds the observed minimum temp
-            observed_min = observed_max  # Field reused: for lows it's the daily min observation
+            # For low markets, observed_max already holds the daily min (metric-aware extraction upstream)
+            observed_min = observed_max
             gap_above_strike = observed_min - threshold
 
             current_hour = get_city_local_hour(city_code)
             min_cooling_hour = get_min_cooling_hour(city_code)
 
             if gap_above_strike > STRIKER_SAFETY_BUFFER_F:
-                hours_cooling_left = max(0, min_cooling_hour - current_hour) if current_hour < min_cooling_hour else 0
+                hours_cooling_left = hours_until_min_cooling(current_hour, min_cooling_hour)
                 min_possible = (observed_min -
                                 STRIKER_MAX_COOLING_RATE_F_PER_HR * hours_cooling_left -
                                 STRIKER_SAFETY_BUFFER_F)
@@ -3835,7 +4064,7 @@ class DeepAnalysisEngine:
                 physics_label = "observed min"
 
             if physics_base is not None:
-                hours_cooling_left = max(0, min_cooling_hour - current_hour) if current_hour < min_cooling_hour else 0
+                hours_cooling_left = hours_until_min_cooling(current_hour, min_cooling_hour)
                 min_possible = (physics_base -
                                 STRIKER_MAX_COOLING_RATE_F_PER_HR * hours_cooling_left -
                                 STRIKER_SAFETY_BUFFER_F)
@@ -3932,22 +4161,13 @@ class DeepAnalysisEngine:
             return analysis
 
         # ═══════════════════════════════════════════════════════════════
-        # LOCK CONFIRMED → GUARANTEED WIN → ALWAYS EXECUTE
-        #
-        # The outcome is MATHEMATICALLY IMPOSSIBLE. P(NO) = 100%.
-        # Even buying NO at 99c = guaranteed 1c profit per contract.
-        # With limit orders (maker), fees = $0.00.
-        # With taker orders, max fee = $0.0175/contract.
-        #
-        # ROI examples at different NO prices:
-        #   NO @ 99c → profit = 1c/contract  → ROI = 1.01%
-        #   NO @ 98c → profit = 2c/contract  → ROI = 2.04%
-        #   NO @ 97c → profit = 3c/contract  → ROI = 3.09%
-        #   NO @ 95c → profit = 5c/contract  → ROI = 5.26%
-        #   NO @ 90c → profit = 10c/contract → ROI = 11.11%
-        #
-        # Compounding 15+ trades/day at 1-5% ROI each = exponential growth.
-        # NEVER reject a confirmed lock. This is free money.
+        # LOCK CANDIDATE DETECTED — Run verification gauntlet before
+        # declaring "guaranteed." The lock must survive:
+        #   1. Market-price divergence circuit breaker
+        #   2. Multi-simulation verification (5 independent simulations)
+        #   3. Multi-source corroboration (2+ for OBS/PHYSICS, 3+ for extreme)
+        #   4. Position sizing cap based on market disagreement
+        # Only after ALL checks pass does the lock become EXECUTE.
         # ═══════════════════════════════════════════════════════════════
         no_price_cents = candidate.get("no_price_cents", 99)
         profit_per_contract_cents = 100 - no_price_cents
@@ -3960,7 +4180,6 @@ class DeepAnalysisEngine:
         analysis["striker_roi_pct"] = roi_pct
         analysis["recommendation"] = "EXECUTE"
         analysis["trade_side"] = "no"
-        # LOCKED = mathematically impossible = 100% projected win
         analysis["projected_win_pct"] = 100.0
 
         _SIW = 56  # striker info box inner width
@@ -3968,16 +4187,402 @@ class DeepAnalysisEngine:
             if len(t) > _SIW: t = t[:_SIW - 1] + "~"
             return f"  ║{t:<{_SIW}}║"
         log.info(f"  ╔{'═' * _SIW}╗")
-        log.info(_SL(f"  STRIKER LOCKED: {lock_type}"))
-        log.info(_SL(f"  Outcome: GUARANTEED NO — 100% WIN"))
-        log.info(_SL(f"  PROJECTED WINNING %: 100.0000%"))
+        log.info(_SL(f"  LOCK CANDIDATE: {lock_type}"))
         log.info(_SL(f"  NO price: {no_price_cents}c → Profit: {profit_per_contract_cents}c ({roi_pct:.2f}% ROI)"))
-        log.info(_SL(f"  Fees: $0.00 (maker/limit order)"))
-        log.info(_SL(f"  Position: up to {STRIKER_MAX_POSITION_PCT:.0%} of bankroll"))
+        log.info(_SL(f"  Running verification gauntlet..."))
         log.info(f"  ╚{'═' * _SIW}╝")
         log.info(f"  {lock_reason}")
 
+        # ═══════════════════════════════════════════════════════════════
+        # MARKET-PRICE DIVERGENCE CIRCUIT BREAKER
+        #
+        # If the market strongly disagrees with our lock (NO price is cheap,
+        # meaning market thinks YES is very likely), demand extra verification.
+        # A NO at 7¢ means the market is 93% confident YES happens — overriding
+        # that with "100% guaranteed NO" requires extraordinary evidence.
+        #
+        # Thresholds:
+        #   NO < 20¢ (market says YES > 80%): BLOCK unless 3+ independent
+        #     sources corroborate AND simulation verification passes.
+        #   NO < 40¢ (market says YES > 60%): Require simulation verification.
+        #   NO >= 40¢: Standard lock logic is sufficient.
+        # ═══════════════════════════════════════════════════════════════
+        market_yes_implied = 1.0 - (no_price_cents / 100.0)
+
+        if market_yes_implied >= 0.80:
+            # EXTREME divergence: market is 80%+ confident YES.
+            # We need overwhelming evidence to override this.
+            corroboration_sources = self._count_corroborating_sources(
+                analysis, candidate, threshold, direction
+            )
+            log.warning(
+                f"  CIRCUIT BREAKER: Market implies {market_yes_implied:.0%} YES "
+                f"(NO={no_price_cents}¢). Corroborating sources: {corroboration_sources['count']}/3 "
+                f"[{', '.join(corroboration_sources['names'])}]"
+            )
+            if corroboration_sources["count"] < 3:
+                analysis["striker_lock_type"] = None
+                analysis["recommendation"] = "REJECT"
+                analysis["projected_win_pct"] = model_p_no * 100.0
+                analysis["rejection_reason"] = (
+                    f"CIRCUIT BREAKER: Market implies {market_yes_implied:.0%} YES "
+                    f"but only {corroboration_sources['count']}/3 sources corroborate NO. "
+                    f"Sources: [{', '.join(corroboration_sources['names'])}]. "
+                    f"Refusing to override strong market consensus without overwhelming evidence."
+                )
+                log.error(f"  {analysis['rejection_reason']}")
+                return analysis
+
+        if market_yes_implied >= 0.60:
+            # SIGNIFICANT divergence: run full simulation verification.
+            sim_result = self._verify_lock_with_simulations(
+                analysis, candidate, threshold, direction, lock_type
+            )
+            if not sim_result["verified"]:
+                analysis["striker_lock_type"] = None
+                analysis["recommendation"] = "REJECT"
+                analysis["projected_win_pct"] = model_p_no * 100.0
+                analysis["rejection_reason"] = (
+                    f"SIMULATION VETO: {lock_type} lock failed verification. "
+                    f"Market implies {market_yes_implied:.0%} YES. "
+                    f"{sim_result['reason']}"
+                )
+                log.error(f"  {analysis['rejection_reason']}")
+                return analysis
+            log.info(f"  SIMULATION VERIFIED: {sim_result['summary']}")
+
+        # ═══════════════════════════════════════════════════════════════
+        # MULTI-SOURCE CORROBORATION for OBSERVED/PHYSICS locks
+        #
+        # A single observation should NEVER be enough for "100% guaranteed."
+        # Require at least 2 independent sources to agree for OBSERVED/PHYSICS.
+        # SETTLEMENT locks already require 3+ sources by design.
+        # ═══════════════════════════════════════════════════════════════
+        if lock_type in ("OBSERVED", "PHYSICS"):
+            corroboration = self._count_corroborating_sources(
+                analysis, candidate, threshold, direction
+            )
+            min_required = 2
+            if corroboration["count"] < min_required:
+                analysis["striker_lock_type"] = None
+                analysis["recommendation"] = "REJECT"
+                analysis["projected_win_pct"] = model_p_no * 100.0
+                analysis["rejection_reason"] = (
+                    f"CORROBORATION FAIL: {lock_type} lock has only "
+                    f"{corroboration['count']}/{min_required} supporting sources "
+                    f"[{', '.join(corroboration['names'])}]. "
+                    f"Single-source locks are not permitted."
+                )
+                log.error(f"  {analysis['rejection_reason']}")
+                return analysis
+            log.info(
+                f"  CORROBORATED: {corroboration['count']} sources confirm "
+                f"[{', '.join(corroboration['names'])}]"
+            )
+
+        # ═══════════════════════════════════════════════════════════════
+        # POSITION SIZING CAP based on market disagreement
+        #
+        # Even when a lock passes all checks, cap bankroll exposure when
+        # market strongly disagrees. This limits damage if we're wrong.
+        #   NO >= 70¢ (market ~agrees):    100% bankroll
+        #   NO 40-70¢ (moderate disagree): 50% bankroll
+        #   NO 20-40¢ (strong disagree):   25% bankroll
+        #   NO < 20¢ (extreme disagree):   10% bankroll
+        # ═══════════════════════════════════════════════════════════════
+        if no_price_cents >= 70:
+            position_cap = STRIKER_MAX_POSITION_PCT
+        elif no_price_cents >= 40:
+            position_cap = min(STRIKER_MAX_POSITION_PCT, 0.50)
+        elif no_price_cents >= 20:
+            position_cap = min(STRIKER_MAX_POSITION_PCT, 0.25)
+        else:
+            position_cap = min(STRIKER_MAX_POSITION_PCT, 0.10)
+
+        if position_cap < STRIKER_MAX_POSITION_PCT:
+            log.warning(
+                f"  POSITION CAP: NO={no_price_cents}¢ (market disagrees) → "
+                f"capping at {position_cap:.0%} bankroll (was {STRIKER_MAX_POSITION_PCT:.0%})"
+            )
+        analysis["striker_max_pct"] = position_cap
+
+        # ═══════════════════════════════════════════════════════════════
+        # ALL VERIFICATION PASSED — This lock is confirmed.
+        # ═══════════════════════════════════════════════════════════════
+        log.info(f"  ╔{'═' * _SIW}╗")
+        log.info(_SL(f"  VERIFIED LOCK: {lock_type}"))
+        log.info(_SL(f"  Outcome: GUARANTEED NO — 100% WIN"))
+        log.info(_SL(f"  PROJECTED WINNING %: 100.0000%"))
+        log.info(_SL(f"  Position: up to {position_cap:.0%} of bankroll"))
+        log.info(f"  ╚{'═' * _SIW}╝")
+
         return analysis
+
+    def _count_corroborating_sources(self, analysis: Dict, candidate: Dict,
+                                      threshold: float, direction: str) -> Dict:
+        """
+        Count how many independent data sources corroborate the NO outcome.
+
+        Each source must independently suggest the temperature will NOT reach
+        the strike. Sources are truly independent (different models, different
+        data collection methods).
+
+        Returns:
+            Dict with 'count' (int) and 'names' (list of source names).
+        """
+        sources = []
+        metric = candidate.get("metric", "high")
+
+        # 1. NWS station observations (ground truth)
+        observed_max = analysis.get("observed_max")
+        if observed_max is not None:
+            if direction == "above" and (threshold - observed_max) > STRIKER_SAFETY_BUFFER_F:
+                sources.append(f"OBS({observed_max}°F)")
+            elif direction == "below" and (observed_max - threshold) > STRIKER_SAFETY_BUFFER_F:
+                sources.append(f"OBS({observed_max}°F)")
+
+        # 2. NWS hourly forecast
+        nws_hourly_max = analysis.get("nws_hourly_max")
+        if nws_hourly_max is not None:
+            if direction == "above" and (threshold - nws_hourly_max) > STRIKER_SAFETY_BUFFER_F:
+                sources.append(f"NWS_HR({nws_hourly_max}°F)")
+            elif direction == "below" and (nws_hourly_max - threshold) > STRIKER_SAFETY_BUFFER_F:
+                sources.append(f"NWS_HR({nws_hourly_max}°F)")
+
+        # 3. NWS point forecast (P(YES) near zero)
+        nws_p = analysis.get("nws_p_yes")
+        if nws_p is not None and nws_p < 0.01:
+            sources.append(f"NWS(p={nws_p:.4f})")
+
+        # 4. Visual Crossing forecast
+        vc_p = analysis.get("vc_p_yes")
+        if vc_p is not None and vc_p < 0.01:
+            sources.append(f"VC(p={vc_p:.4f})")
+
+        # 5. GEV historical distribution
+        gev_p = analysis.get("gev_p_yes")
+        if gev_p is not None and gev_p < 0.01:
+            sources.append(f"GEV(p={gev_p:.4f})")
+
+        # 6. Monte Carlo ensemble
+        mc_p = analysis.get("mc_p_yes")
+        if mc_p is not None and mc_p < 0.01:
+            sources.append(f"MC(p={mc_p:.4f})")
+
+        # 7. Multi-model consensus (counts as 1 source since same API)
+        multi_mean = analysis.get("multi_model_mean")
+        multi_count = analysis.get("multi_model_count", 0)
+        if multi_mean is not None and multi_count >= 3:
+            if direction == "above" and (threshold - multi_mean) > STRIKER_SAFETY_BUFFER_F:
+                sources.append(f"MULTI({multi_count}m,{multi_mean:.0f}°F)")
+            elif direction == "below" and (multi_mean - threshold) > STRIKER_SAFETY_BUFFER_F:
+                sources.append(f"MULTI({multi_count}m,{multi_mean:.0f}°F)")
+
+        return {"count": len(sources), "names": sources}
+
+    def _verify_lock_with_simulations(self, analysis: Dict, candidate: Dict,
+                                       threshold: float, direction: str,
+                                       lock_type: str) -> Dict:
+        """
+        Multi-simulation verification system. Runs 5 independent simulations
+        to predict the HIGH or LOW temp and verify that the lock is valid.
+
+        Simulations:
+          1. PHYSICS ENVELOPE: Current observations + max heating/cooling rates
+             → compute the absolute theoretical max/min temperature.
+          2. NWS HOURLY TRAJECTORY: Use hourly forecast points to extrapolate
+             the temperature curve and compute expected max/min.
+          3. ENSEMBLE SPREAD: Use GFS ensemble members (31 models) to compute
+             the probability distribution of outcomes.
+          4. MULTI-MODEL CONSENSUS: Use 7 independent weather models to compute
+             mean, spread, and worst-case temperature.
+          5. HISTORICAL ANALOG: Use GEV distribution fit to historical data
+             to compute the probability of reaching the threshold.
+
+        ALL 5 simulations must agree that the threshold is unreachable.
+        If ANY simulation shows a plausible path to the threshold, VETO the lock.
+
+        Returns:
+            Dict with 'verified' (bool), 'reason' (str), 'summary' (str),
+            and 'simulations' (dict of individual results).
+        """
+        city_code = candidate.get("city_code", "")
+        metric = candidate.get("metric", "high")
+        target_date_str = analysis.get("target_date")
+        today_str = datetime.date.today().isoformat()
+        is_today = (target_date_str == today_str)
+
+        simulations = {}
+        vetoes = []
+
+        # ─── SIMULATION 1: PHYSICS ENVELOPE ───
+        # Compute the absolute theoretical max/min using observed data + physics.
+        observed = analysis.get("observed_max")
+        if is_today and observed is not None:
+            current_hour = get_city_local_hour(city_code)
+            if direction == "above":
+                peak_hour = get_peak_heating_hour(city_code)
+                hours_left = max(0, peak_hour - current_hour)
+                physics_max = (observed +
+                               STRIKER_MAX_HEATING_RATE_F_PER_HR * hours_left +
+                               STRIKER_SAFETY_BUFFER_F)
+                simulations["physics_envelope"] = {
+                    "predicted_extreme": physics_max,
+                    "passes": physics_max < threshold,
+                    "detail": f"obs={observed}°F + {STRIKER_MAX_HEATING_RATE_F_PER_HR}°/h × {hours_left}h + {STRIKER_SAFETY_BUFFER_F}° buf = {physics_max:.0f}°F"
+                }
+                if physics_max >= threshold:
+                    vetoes.append(f"PHYSICS: max possible {physics_max:.0f}°F >= {threshold}°F")
+            else:  # below
+                min_hour = get_min_cooling_hour(city_code)
+                hours_cooling = hours_until_min_cooling(current_hour, min_hour)
+                physics_min = (observed -
+                               STRIKER_MAX_COOLING_RATE_F_PER_HR * hours_cooling -
+                               STRIKER_SAFETY_BUFFER_F)
+                simulations["physics_envelope"] = {
+                    "predicted_extreme": physics_min,
+                    "passes": physics_min > threshold,
+                    "detail": f"obs={observed}°F - {STRIKER_MAX_COOLING_RATE_F_PER_HR}°/h × {hours_cooling}h - {STRIKER_SAFETY_BUFFER_F}° buf = {physics_min:.0f}°F"
+                }
+                if physics_min <= threshold:
+                    vetoes.append(f"PHYSICS: min possible {physics_min:.0f}°F <= {threshold}°F")
+        else:
+            simulations["physics_envelope"] = {"passes": None, "detail": "No obs for today"}
+
+        # ─── SIMULATION 2: NWS HOURLY TRAJECTORY ───
+        nws_hourly = analysis.get("nws_hourly_max")
+        if nws_hourly is not None:
+            # Add safety margin to hourly forecast
+            if direction == "above":
+                hourly_worst_case = nws_hourly + STRIKER_SAFETY_BUFFER_F
+                passes = hourly_worst_case < threshold
+                simulations["nws_hourly"] = {
+                    "predicted_extreme": hourly_worst_case,
+                    "passes": passes,
+                    "detail": f"NWS hourly {'max' if metric == 'high' else 'min'}={nws_hourly}°F + {STRIKER_SAFETY_BUFFER_F}° buf = {hourly_worst_case:.0f}°F"
+                }
+                if not passes:
+                    vetoes.append(f"NWS_HR: worst case {hourly_worst_case:.0f}°F >= {threshold}°F")
+            else:  # below
+                hourly_worst_case = nws_hourly - STRIKER_SAFETY_BUFFER_F
+                passes = hourly_worst_case > threshold
+                simulations["nws_hourly"] = {
+                    "predicted_extreme": hourly_worst_case,
+                    "passes": passes,
+                    "detail": f"NWS hourly min={nws_hourly}°F - {STRIKER_SAFETY_BUFFER_F}° buf = {hourly_worst_case:.0f}°F"
+                }
+                if not passes:
+                    vetoes.append(f"NWS_HR: worst case {hourly_worst_case:.0f}°F <= {threshold}°F")
+        else:
+            simulations["nws_hourly"] = {"passes": None, "detail": "No hourly forecast"}
+
+        # ─── SIMULATION 3: ENSEMBLE SPREAD ───
+        # Use existing Monte Carlo P(YES) — must be < 1% for verification.
+        mc_p = analysis.get("mc_p_yes")
+        if mc_p is not None:
+            passes = mc_p < 0.01
+            simulations["ensemble"] = {
+                "p_yes": mc_p,
+                "passes": passes,
+                "detail": f"Ensemble MC P(YES)={mc_p:.4%} {'< 1%' if passes else '>= 1%'}"
+            }
+            if not passes:
+                vetoes.append(f"ENSEMBLE: P(YES)={mc_p:.2%} (>= 1%)")
+        else:
+            simulations["ensemble"] = {"passes": None, "detail": "No ensemble data"}
+
+        # ─── SIMULATION 4: MULTI-MODEL CONSENSUS ───
+        multi_mean = analysis.get("multi_model_mean")
+        multi_count = analysis.get("multi_model_count", 0)
+        multi_spread = analysis.get("multi_model_spread", 0)
+        if multi_mean is not None and multi_count >= 3:
+            # Use the WORST CASE from multi-model: mean +/- spread + buffer
+            if direction == "above":
+                worst_case = multi_mean + multi_spread + STRIKER_SAFETY_BUFFER_F
+                passes = worst_case < threshold
+                simulations["multi_model"] = {
+                    "predicted_extreme": worst_case,
+                    "model_count": multi_count,
+                    "mean": multi_mean,
+                    "spread": multi_spread,
+                    "passes": passes,
+                    "detail": f"{multi_count} models: mean={multi_mean:.1f}°F, spread={multi_spread:.1f}°F, worst={worst_case:.0f}°F"
+                }
+                if not passes:
+                    vetoes.append(f"MULTI-MODEL: worst case {worst_case:.0f}°F >= {threshold}°F")
+            else:  # below
+                worst_case = multi_mean - multi_spread - STRIKER_SAFETY_BUFFER_F
+                passes = worst_case > threshold
+                simulations["multi_model"] = {
+                    "predicted_extreme": worst_case,
+                    "model_count": multi_count,
+                    "mean": multi_mean,
+                    "spread": multi_spread,
+                    "passes": passes,
+                    "detail": f"{multi_count} models: mean={multi_mean:.1f}°F, spread={multi_spread:.1f}°F, worst={worst_case:.0f}°F"
+                }
+                if not passes:
+                    vetoes.append(f"MULTI-MODEL: worst case {worst_case:.0f}°F <= {threshold}°F")
+        else:
+            simulations["multi_model"] = {
+                "passes": None,
+                "detail": f"Insufficient models ({multi_count} < 3)"
+            }
+
+        # ─── SIMULATION 5: HISTORICAL GEV TAIL ───
+        gev_p = analysis.get("gev_p_yes")
+        p_upper = analysis.get("bootstrap_p_upper", 1.0)
+        if gev_p is not None:
+            # Use the UPPER bound of bootstrap CI — most conservative
+            passes = p_upper < 0.02
+            simulations["historical_gev"] = {
+                "gev_p_yes": gev_p,
+                "bootstrap_upper": p_upper,
+                "passes": passes,
+                "detail": f"GEV P(YES)={gev_p:.4%}, bootstrap upper={p_upper:.4%}"
+            }
+            if not passes:
+                vetoes.append(f"GEV: bootstrap upper P(YES)={p_upper:.2%} (>= 2%)")
+        else:
+            simulations["historical_gev"] = {"passes": None, "detail": "No GEV data"}
+
+        # ─── VERDICT ───
+        # Count how many simulations ran and how many passed.
+        ran = [k for k, v in simulations.items() if v.get("passes") is not None]
+        passed = [k for k in ran if simulations[k]["passes"]]
+        failed = [k for k in ran if not simulations[k]["passes"]]
+
+        # Log simulation results
+        log.info(f"  ┌─── SIMULATION VERIFICATION ({len(passed)}/{len(ran)} passed) ───")
+        for name, result in simulations.items():
+            status = "✓" if result.get("passes") else ("✗" if result.get("passes") is False else "—")
+            log.info(f"  │ {status} {name}: {result['detail']}")
+        log.info(f"  └{'─' * 50}")
+
+        # ALL simulations that ran must pass. Any veto = reject.
+        if vetoes:
+            return {
+                "verified": False,
+                "reason": f"{len(vetoes)} simulation(s) VETO: {'; '.join(vetoes)}",
+                "summary": "",
+                "simulations": simulations,
+            }
+
+        # Must have at least 3 simulations run and pass
+        if len(passed) < 3:
+            return {
+                "verified": False,
+                "reason": f"Insufficient simulation coverage: only {len(passed)}/3 minimum passed",
+                "summary": "",
+                "simulations": simulations,
+            }
+
+        return {
+            "verified": True,
+            "reason": "",
+            "summary": f"All {len(passed)} simulations confirm lock ({', '.join(passed)})",
+            "simulations": simulations,
+        }
 
     def rank_candidates(self, analyses: List[Dict],
                          forecast_candidates: List[Dict] = None) -> List[Dict]:
@@ -4015,8 +4620,9 @@ class DeepAnalysisEngine:
             x.get("model_p_yes", 1) if x.get("trade_side") != "yes" else -x.get("nws_accuracy", 0),
         ))
 
-        # Cap at MAX_TRADES_PER_CYCLE
-        executable = executable[:MAX_TRADES_PER_CYCLE]
+        # Cap at trades per cycle (striker uses its own higher limit)
+        trade_cap = STRIKER_MAX_TRADES_PER_CYCLE if TRADE_MODE == "striker" else MAX_TRADES_PER_CYCLE
+        executable = executable[:trade_cap]
 
         if executable:
             log.info(f"\n  {'='*60}")
@@ -4067,9 +4673,11 @@ class TradeExecutor:
     which uses kelly_fraction = 0.15 (15% of full Kelly) with a 5% bankroll cap per trade.
     """
 
-    def __init__(self, kalshi: KalshiAPIClient, db: WinterSoldierDB):
+    def __init__(self, kalshi: KalshiAPIClient, db: WinterSoldierDB,
+                 weather: WeatherDataEngine = None):
         self.kalshi = kalshi
         self.db = db
+        self.weather = weather
 
     def compute_kelly_size(self, model_p_win: float, price_cents: int,
                             balance_cents: int) -> int:
@@ -4175,6 +4783,63 @@ class TradeExecutor:
         if balance_cents <= 0:
             log.error("  ABORT: Account balance is zero!")
             return None
+
+        # --- RE-VALIDATE LOCK AT EXECUTION TIME ---
+        # TOCTOU defense: the lock was validated during analysis (potentially 30-60s ago).
+        # Weather can change between analysis and execution. Re-check the critical data
+        # by fetching FRESH observations and verifying the lock premise still holds.
+        city_code = analysis.get("city_code")
+        metric = analysis.get("metric")
+        direction = analysis.get("direction")
+        threshold = analysis.get("threshold")
+        target_date_str = analysis.get("target_date")
+
+        if lock_type in ("OBSERVED", "PHYSICS") and city_code and target_date_str and self.weather:
+            fresh_obs = self.weather.get_nws_station_observations(city_code, hours=24)
+            if fresh_obs:
+                day_obs = fresh_obs.get(target_date_str)
+                if day_obs is not None:
+                    fresh_temp = day_obs["max"] if metric == "high" else day_obs["min"]
+                    # For LOW markets, discard sparse obs (same guard as analysis)
+                    obs_count = day_obs.get("obs_count", 0)
+                    if metric == "low" and obs_count < 12:
+                        fresh_temp = None
+
+                    if fresh_temp is not None:
+                        # Re-run the physics check with fresh data
+                        current_hour = get_city_local_hour(city_code)
+                        if direction == "above":
+                            peak_hour = get_peak_heating_hour(city_code)
+                            hours_left = max(0, peak_hour - current_hour)
+                            max_possible = (fresh_temp +
+                                            STRIKER_MAX_HEATING_RATE_F_PER_HR * hours_left +
+                                            STRIKER_SAFETY_BUFFER_F)
+                            if max_possible >= threshold:
+                                log.error(
+                                    f"  LOCK EXPIRED: Fresh obs={fresh_temp}°F, max_possible="
+                                    f"{max_possible:.0f}°F >= strike={threshold}°F. ABORTING."
+                                )
+                                return None
+                        else:  # below
+                            min_cooling_hour = get_min_cooling_hour(city_code)
+                            hrs_cool = hours_until_min_cooling(current_hour, min_cooling_hour)
+                            min_possible = (fresh_temp -
+                                            STRIKER_MAX_COOLING_RATE_F_PER_HR * hrs_cool -
+                                            STRIKER_SAFETY_BUFFER_F)
+                            if min_possible <= threshold:
+                                log.error(
+                                    f"  LOCK EXPIRED: Fresh obs={fresh_temp}°F, min_possible="
+                                    f"{min_possible:.0f}°F <= strike={threshold}°F. ABORTING."
+                                )
+                                return None
+
+                        log.info(f"  LOCK RE-VALIDATED: Fresh obs={fresh_temp}°F, lock still holds.")
+            else:
+                # If we can't re-fetch observations, abort for safety
+                if lock_type == "OBSERVED":
+                    log.error("  LOCK STALE: Cannot re-fetch observations for OBSERVED lock. ABORTING.")
+                    return None
+                log.warning("  Could not re-fetch observations. Proceeding with PHYSICS/SETTLEMENT lock.")
 
         # --- Fetch full NO orderbook ---
         try:
@@ -4342,8 +5007,14 @@ class TradeExecutor:
             log.error(f"  ABORT: Balance ({balance_cents}c) < cost of 1 contract ({no_price_cents}c)")
             return None
 
+        # --- Apply position cap from verification gauntlet ---
+        position_cap = analysis.get("striker_max_pct", STRIKER_MAX_POSITION_PCT)
+        deployable_cents = int(balance_cents * position_cap)
+        if deployable_cents < balance_cents:
+            log.info(f"  Position cap: {position_cap:.0%} → deploying ${deployable_cents/100:.2f} of ${balance_dollars:,.2f}")
+
         # --- Calculate max contracts ---
-        max_contracts = balance_cents // no_price_cents
+        max_contracts = deployable_cents // no_price_cents
         total_cost_cents = max_contracts * no_price_cents
 
         if max_contracts <= 0:
@@ -4353,7 +5024,8 @@ class TradeExecutor:
         log.info(f"  Contracts: {max_contracts}")
         log.info(f"  Total cost: ${total_cost_cents/100:.2f}")
         log.info(f"  Potential payout if NO: ${max_contracts * (100 - no_price_cents) / 100:.2f}")
-        log.info(f"  Risk if YES: ${total_cost_cents/100:.2f} (ENTIRE ACCOUNT)")
+        risk_label = "ENTIRE ACCOUNT" if position_cap >= 1.0 else f"{position_cap:.0%} OF ACCOUNT"
+        log.info(f"  Risk if YES: ${total_cost_cents/100:.2f} ({risk_label})")
 
         return self._place_and_log(analysis, "no", no_price_cents, max_contracts, total_cost_cents)
 
@@ -4377,7 +5049,12 @@ class TradeExecutor:
             )
 
             order_id = order_response.get("order", {}).get("order_id",
-                       order_response.get("order_id", "unknown"))
+                       order_response.get("order_id"))
+
+            if not order_id:
+                raise RuntimeError(
+                    f"Order placement returned no order_id: {order_response}"
+                )
 
             win_pct = analysis.get("projected_win_pct", analysis.get("model_p_no", 0) * 100.0)
 
@@ -4529,23 +5206,54 @@ class ResolutionEngine:
         """
         Check all pending/placed trades for resolution.
 
-        Polls the Kalshi API for each open position to see if the market has settled.
+        Uses TWO methods to detect resolved positions:
+          1. Market settlement check — polls each market's status/result
+          2. Portfolio cross-reference — compares DB positions against Kalshi's
+             actual portfolio. If Kalshi shows 0 contracts for a ticker we
+             think is open, the position was closed (limit sell filled, market
+             settled, or order never filled).
 
         Returns:
             List of newly resolved trade dicts.
         """
         pending = self.db.get_pending_trades()
+        if not pending:
+            return []
+
         resolved = []
+
+        # --- Fetch actual Kalshi portfolio positions (single API call) ---
+        kalshi_positions = {}
+        try:
+            positions = self.kalshi.get_positions()
+            for pos in positions:
+                t = pos.get("ticker", "").upper()
+                # Track net NO position (what we care about in striker mode)
+                no_qty = pos.get("total_traded", 0)
+                # Kalshi returns market_positions with various fields;
+                # the key indicator is whether we still hold contracts
+                resting = pos.get("resting_orders_count", 0)
+                position_qty = pos.get("position", 0)
+                # We have an active position if we hold contracts or have resting orders
+                kalshi_positions[t] = {
+                    "position": position_qty,
+                    "resting": resting,
+                    "has_exposure": position_qty != 0 or resting > 0,
+                }
+        except Exception as e:
+            log.warning(f"  Could not fetch portfolio positions: {e}")
+            # Fall back to market-only checks below
 
         for trade in pending:
             ticker = trade["ticker"]
+            ticker_upper = ticker.upper()  # Normalize for portfolio lookup
             try:
                 market = self.kalshi.get_market(ticker)
                 status = market.get("status", "").lower()
                 result = market.get("result", "")
 
+                # --- Method 1: Market has settled with a result ---
                 if status in ("settled", "closed") and result:
-                    # Market has resolved!
                     is_no_win = result.lower() in ("no", "false", "0")
                     is_yes_win = result.lower() in ("yes", "true", "1")
 
@@ -4553,17 +5261,15 @@ class ResolutionEngine:
                     cost = trade["total_cost_cents"] or 0
 
                     if is_no_win:
-                        # We win! Payout = contracts * $1 (100 cents each)
                         payout = contracts * 100
                         realized_return = ((payout - cost) / cost * 100) if cost > 0 else 0
                         outcome = "win"
                     elif is_yes_win:
-                        # We lose everything
                         payout = 0
                         realized_return = -100.0
                         outcome = "loss"
                     else:
-                        payout = cost  # Refund (market voided/cancelled)
+                        payout = cost
                         realized_return = 0.0
                         outcome = "void"
 
@@ -4587,9 +5293,85 @@ class ResolutionEngine:
                     log.info(f"  Cost: ${cost/100:.2f} → Payout: ${payout/100:.2f}")
                     log.info(f"  Return: {realized_return:+.1f}%")
                     log.info(f"{'='*60}")
+                    continue
+
+                # --- Method 2: Portfolio shows no exposure for this ticker ---
+                # This catches: limit sell filled (99c exit), order never filled,
+                # or market settled but API returned unexpected result format
+                if kalshi_positions and ticker_upper not in kalshi_positions:
+                    # Kalshi has no record of this position at all
+                    contracts = trade["contracts"] or 0
+                    cost = trade["total_cost_cents"] or 0
+
+                    if status in ("settled", "closed"):
+                        # Market closed but result was empty/unexpected — mark as void
+                        payout = cost
+                        realized_return = 0.0
+                        outcome = "void"
+                        reason = f"market {status} but no result returned"
+                    else:
+                        # Market still open but we have no position — limit sell filled!
+                        # In striker mode: bought NO ≤98c, sold at 99c = profit
+                        payout = contracts * SELL_LIMIT_PRICE_CENTS  # 99c per contract
+                        realized_return = ((payout - cost) / cost * 100) if cost > 0 else 0
+                        outcome = "win"
+                        reason = "limit sell filled (no portfolio exposure)"
+
+                    self.db.update_trade(trade["id"], {
+                        "status": "resolved",
+                        "resolved_outcome": outcome,
+                        "payout_cents": payout,
+                        "realized_return_pct": realized_return,
+                    })
+
+                    resolved.append({
+                        **trade,
+                        "resolved_outcome": outcome,
+                        "payout_cents": payout,
+                        "realized_return_pct": realized_return,
+                    })
+
+                    log.info(f"\n{'='*60}")
+                    log.info(f"TRADE RESOLVED (portfolio): {ticker}")
+                    log.info(f"  Reason: {reason}")
+                    log.info(f"  Outcome: {outcome.upper()}")
+                    log.info(f"  Cost: ${cost/100:.2f} → Payout: ${payout/100:.2f}")
+                    log.info(f"  Return: {realized_return:+.1f}%")
+                    log.info(f"{'='*60}")
+                    continue
+
+                # --- Method 2b: Portfolio exists but position is zero ---
+                pos_info = kalshi_positions.get(ticker_upper)
+                if pos_info and not pos_info["has_exposure"]:
+                    contracts = trade["contracts"] or 0
+                    cost = trade["total_cost_cents"] or 0
+                    payout = contracts * SELL_LIMIT_PRICE_CENTS
+                    realized_return = ((payout - cost) / cost * 100) if cost > 0 else 0
+                    outcome = "win"
+
+                    self.db.update_trade(trade["id"], {
+                        "status": "resolved",
+                        "resolved_outcome": outcome,
+                        "payout_cents": payout,
+                        "realized_return_pct": realized_return,
+                    })
+
+                    resolved.append({
+                        **trade,
+                        "resolved_outcome": outcome,
+                        "payout_cents": payout,
+                        "realized_return_pct": realized_return,
+                    })
+
+                    log.info(f"\n{'='*60}")
+                    log.info(f"TRADE RESOLVED (zero exposure): {ticker}")
+                    log.info(f"  Outcome: {outcome.upper()} (limit sell filled)")
+                    log.info(f"  Cost: ${cost/100:.2f} → Payout: ${payout/100:.2f}")
+                    log.info(f"  Return: {realized_return:+.1f}%")
+                    log.info(f"{'='*60}")
 
             except Exception as e:
-                log.debug(f"Could not check resolution for {ticker}: {e}")
+                log.warning(f"  Could not check resolution for {ticker}: {e}")
 
         return resolved
 
@@ -4755,6 +5537,8 @@ class ResolutionEngine:
                         # Win — gently shrink tails back toward MLE
                         new_scale = stored["scale"] * 0.99
                         label = "win-adjusted -1%"
+                    # Bound scale to prevent runaway drift from compounding updates
+                    new_scale = max(0.5, min(new_scale, stored["scale"] * 2.0))
                     self.db.save_gev_params(
                         city_code, month, metric,
                         stored["shape"], stored["loc"], new_scale,
@@ -5154,7 +5938,7 @@ class WinterSoldier:
         self.stats = StatisticalEngine(self.db)
         self.scanner = MarketScanner(self.kalshi)
         self.analyzer = DeepAnalysisEngine(self.weather, self.stats, self.scanner, self.db)
-        self.executor = TradeExecutor(self.kalshi, self.db)
+        self.executor = TradeExecutor(self.kalshi, self.db, self.weather)
         self.resolver = ResolutionEngine(self.kalshi, self.db, self.stats)
         self.forecast_scanner = ForecastEdgeScanner(
             self.kalshi, self.weather, self.scanner, self.db
@@ -5243,7 +6027,7 @@ class WinterSoldier:
             errors.append("KALSHI_API_KEY_ID is not set")
         if not KALSHI_PRIVATE_KEY_PEM_PATH:
             errors.append("KALSHI_PRIVATE_KEY_PEM_PATH is not set")
-        if not Path(KALSHI_PRIVATE_KEY_PEM_PATH).exists() and KALSHI_PRIVATE_KEY_PEM_PATH:
+        if KALSHI_PRIVATE_KEY_PEM_PATH and not Path(KALSHI_PRIVATE_KEY_PEM_PATH).exists():
             errors.append(f"Private key file not found: {KALSHI_PRIVATE_KEY_PEM_PATH}")
 
         if errors:
@@ -5261,14 +6045,16 @@ class WinterSoldier:
             sys.exit(1)
 
         # Validate Striker constants are sensible — misconfigured constants = silent losses
-        if STRIKER_MAX_HEATING_RATE_F_PER_HR < 3.0 or STRIKER_MAX_HEATING_RATE_F_PER_HR > 10.0:
-            log.error(f"FATAL: STRIKER_MAX_HEATING_RATE={STRIKER_MAX_HEATING_RATE_F_PER_HR} is outside safe range [3-10]°F/hr")
+        # Lower bounds are the MINIMUM safe values; going below them means the physics
+        # model underestimates what weather can actually do → false "guaranteed" locks
+        if STRIKER_MAX_HEATING_RATE_F_PER_HR < 5.0 or STRIKER_MAX_HEATING_RATE_F_PER_HR > 12.0:
+            log.error(f"FATAL: STRIKER_MAX_HEATING_RATE={STRIKER_MAX_HEATING_RATE_F_PER_HR} is outside safe range [5-12]°F/hr")
             sys.exit(1)
-        if STRIKER_MAX_COOLING_RATE_F_PER_HR < 1.0 or STRIKER_MAX_COOLING_RATE_F_PER_HR > 6.0:
-            log.error(f"FATAL: STRIKER_MAX_COOLING_RATE={STRIKER_MAX_COOLING_RATE_F_PER_HR} is outside safe range [1-6]°F/hr")
+        if STRIKER_MAX_COOLING_RATE_F_PER_HR < 4.0 or STRIKER_MAX_COOLING_RATE_F_PER_HR > 10.0:
+            log.error(f"FATAL: STRIKER_MAX_COOLING_RATE={STRIKER_MAX_COOLING_RATE_F_PER_HR} is outside safe range [4-10]°F/hr")
             sys.exit(1)
-        if STRIKER_SAFETY_BUFFER_F < 3.0 or STRIKER_SAFETY_BUFFER_F > 15.0:
-            log.error(f"FATAL: STRIKER_SAFETY_BUFFER={STRIKER_SAFETY_BUFFER_F} is outside safe range [3-15]°F")
+        if STRIKER_SAFETY_BUFFER_F < 5.0 or STRIKER_SAFETY_BUFFER_F > 20.0:
+            log.error(f"FATAL: STRIKER_SAFETY_BUFFER={STRIKER_SAFETY_BUFFER_F} is outside safe range [5-20]°F")
             sys.exit(1)
         if MAX_NO_BUY_PRICE_CENTS > 98:
             log.error(f"FATAL: MAX_NO_BUY_PRICE={MAX_NO_BUY_PRICE_CENTS}c > 98c — no room for 99c sell limit!")
@@ -5276,6 +6062,21 @@ class WinterSoldier:
         if SELL_LIMIT_PRICE_CENTS < 99:
             log.error(f"FATAL: SELL_LIMIT_PRICE={SELL_LIMIT_PRICE_CENTS}c < 99c — leaving profit on table!")
             sys.exit(1)
+
+        # Log all env-configurable values so mismatches are immediately visible
+        log.info("  Effective config (env overrides > code defaults):")
+        env_vars = {
+            "STRIKER_MAX_HEATING_RATE": (STRIKER_MAX_HEATING_RATE_F_PER_HR, "7.0", "[5-12]°F/hr"),
+            "STRIKER_MAX_COOLING_RATE": (STRIKER_MAX_COOLING_RATE_F_PER_HR, "5.0", "[4-10]°F/hr"),
+            "STRIKER_SAFETY_BUFFER": (STRIKER_SAFETY_BUFFER_F, "8.0", "[5-20]°F"),
+            "STRIKER_CYCLE_MINUTES": (STRIKER_CYCLE_MINUTES, "3", "minutes"),
+            "STRIKER_MAX_CONCURRENT": (STRIKER_MAX_CONCURRENT, "10", "positions"),
+            "STRIKER_MAX_TRADES_PER_CYCLE": (STRIKER_MAX_TRADES_PER_CYCLE, "20", "trades"),
+        }
+        for var_name, (actual, default, unit) in env_vars.items():
+            source = "env" if os.getenv(var_name) is not None else "default"
+            flag = " ← ENV OVERRIDE" if source == "env" and str(actual) != default else ""
+            log.info(f"    {var_name}={actual} ({source}){flag}")
 
         if KALSHI_ENV == "prod":
             log.warning("\n" + "!" * 70)
@@ -5307,8 +6108,9 @@ class WinterSoldier:
                 log.warning(f"  Daily P&L: {daily_pnl.get('daily_pnl_pct', 0):.1f}%")
                 self._print_account_summary()
                 return
-            if daily_pnl.get("trades_today", 0) >= MAX_TRADES_PER_CYCLE:
-                log.info(f"  Max trades per cycle reached ({MAX_TRADES_PER_CYCLE}). Standing down.")
+            cycle_trade_cap = STRIKER_MAX_TRADES_PER_CYCLE if TRADE_MODE == "striker" else MAX_TRADES_PER_CYCLE
+            if daily_pnl.get("trades_today", 0) >= cycle_trade_cap:
+                log.info(f"  Max trades per cycle reached ({cycle_trade_cap}). Standing down.")
                 self._print_account_summary()
                 return
             log.info("  Circuit breaker: OK")
@@ -5357,10 +6159,10 @@ class WinterSoldier:
                 max_concurrent = STRIKER_MAX_CONCURRENT
                 if active_positions >= max_concurrent:
                     log.info(f"  Striker: Max positions reached ({active_positions}/{max_concurrent}). "
-                             "Waiting for resolution.")
-                    self._print_account_summary()
-                    return
-                slots_available = max_concurrent - active_positions
+                             "Scanning for intelligence brief (no new trades).")
+                    slots_available = 0
+                else:
+                    slots_available = max_concurrent - active_positions
                 log.info(f"  Striker positions: {active_positions}/{max_concurrent} "
                          f"({slots_available} slots available)")
             else:
@@ -5580,7 +6382,12 @@ class WinterSoldier:
                 return
 
             # --- Phase 7: Execute trades ---
+            # Safety: In STRIKER mode, only execute candidates with a confirmed lock type.
+            # This prevents non-guaranteed trades from ever reaching the order stage.
             if TRADE_MODE == "striker":
+                ranked = [r for r in ranked
+                          if r.get("striker_lock_type") is not None
+                          and r.get("trade_side", "no") == "no"]
                 slots = min(slots_available, STRIKER_MAX_TRADES_PER_CYCLE)
             elif TRADE_MODE == "conservative":
                 slots = 1
@@ -5596,11 +6403,15 @@ class WinterSoldier:
                 if t not in seen_tickers:
                     seen_tickers.add(t)
                     deduped.append(r)
-                elif t in already_traded_today:
-                    log.info(f"  Skipping {t} — already traded today")
+                else:
+                    reason = "already traded today" if t in already_traded_today else "duplicate in this cycle"
+                    log.info(f"  Skipping {t} — {reason}")
             trades_to_execute = deduped
 
-            log.info(f"\n[PHASE 7] EXECUTING {len(trades_to_execute)} TRADE(S)...")
+            if slots_available == 0:
+                log.info(f"\n[PHASE 7] All {STRIKER_MAX_CONCURRENT} slots full — holding fire until positions resolve.")
+            else:
+                log.info(f"\n[PHASE 7] EXECUTING {len(trades_to_execute)} TRADE(S)...")
             executed_count = 0
             for trade_candidate in trades_to_execute:
                 side = trade_candidate.get("trade_side", "no")
@@ -5675,7 +6486,8 @@ class WinterSoldier:
                 if hourly and "daily_max" in hourly:
                     nws_hourly_max = hourly["daily_max"].get(today)
 
-                observed = observations.get(today) if observations else None
+                today_obs = observations.get(today) if observations else None
+                observed = today_obs["max"] if today_obs else None
 
                 # Get CLI report for YESTERDAY (CLI is the NWS Daily Climate Report)
                 # This is the EXACT source Kalshi uses for settlement per CFTC filing
@@ -5687,7 +6499,8 @@ class WinterSoldier:
                     log.info(f"  CLI settlement data for {city_code} ({yesterday}): "
                              f"High={cli_high}°F, Low={cli_low}°F")
                     # Cross-check: does station observation match CLI?
-                    yesterday_obs = observations.get(yesterday) if observations else None
+                    yesterday_day_obs = observations.get(yesterday) if observations else None
+                    yesterday_obs = yesterday_day_obs["max"] if yesterday_day_obs else None
                     if yesterday_obs is not None and cli_high is not None:
                         cli_obs_diff = abs(cli_high - yesterday_obs)
                         if cli_obs_diff > 1:
@@ -5963,14 +6776,14 @@ class WinterSoldier:
         Instead of blind fixed-interval polling, the scheduler knows WHEN each
         weather data source updates and scans aggressively during those windows:
           - 5 minutes BEFORE each known update time
-          - Continuously every 60 seconds THROUGH the update window
+          - Continuously every STRIKER_CYCLE_MINUTES minutes THROUGH the update window
           - 10 minutes AFTER the update time
 
         This gives Killmonger a speed edge — he's already scanning when fresh
         data drops, while human traders are still checking their screens.
 
         Between burst windows, falls back to normal cycle intervals:
-          - Striker mode: every 60 seconds (continuous rapid-fire)
+          - Striker mode: every STRIKER_CYCLE_MINUTES minutes (continuous rapid-fire)
           - Other modes: every DAILY_CYCLE_SLEEP_HOURS (default 6 hours)
 
         On startup, runs immediately (no initial delay).
@@ -5991,9 +6804,20 @@ class WinterSoldier:
             if active_count > 0:
                 log.info(f"  WARNING: {active_count} open positions from previous session — "
                          f"checking settlements before new trades.")
-                self.executor.check_pending_trades()
+                resolved = self.resolver.check_pending_trades()
+                if resolved:
+                    for r in resolved:
+                        log.info(f"  Reconciled: {r['ticker']} → {r.get('resolved_outcome', 'unknown').upper()}")
+                remaining = self.db.count_active_positions()
+                log.info(f"  After reconciliation: {remaining} active positions remain.")
+        except (AttributeError, TypeError, KeyError, ValueError, IndexError, ZeroDivisionError) as e:
+            # Code bugs should crash loudly — not be swallowed as "transient"
+            log.error(f"FATAL: Startup reconciliation hit a code bug: {type(e).__name__}: {e}")
+            log.error(traceback.format_exc())
+            sys.exit(1)
         except Exception as e:
-            log.warning(f"  Startup reconciliation failed (non-fatal): {e}")
+            # Network/API errors are transient — warn but continue
+            log.warning(f"  Startup reconciliation failed (API/network error, will retry next cycle): {e}")
 
         if TRADE_MODE == "striker":
             default_cycle_minutes = STRIKER_CYCLE_MINUTES
@@ -6029,8 +6853,8 @@ class WinterSoldier:
             # In STRIKER mode: always scan every 60 seconds for max throughput
             # Burst windows no longer gate scan frequency — every second counts
             if TRADE_MODE == "striker":
-                sleep_seconds = STRIKER_CYCLE_MINUTES * 60
-                sleep_reason = f"STRIKER: {STRIKER_CYCLE_MINUTES * 60}s rapid-fire scan"
+                sleep_seconds = 60
+                sleep_reason = "STRIKER: 60s rapid-fire scan"
             else:
                 sleep_seconds, sleep_reason = self.burst_scheduler.get_sleep_duration(
                     default_cycle_minutes
@@ -6098,7 +6922,7 @@ def main():
         return f"    ║{t:<{_MIW}}║"
 
     if TRADE_MODE == "striker":
-        cycle_secs = STRIKER_CYCLE_MINUTES * 60
+        cycle_secs = 60
         lines = [
             f"    ╔{'═' * _MIW}╗",
             _ML(""),
