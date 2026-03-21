@@ -5186,13 +5186,43 @@ class ResolutionEngine:
         """
         Check all pending/placed trades for resolution.
 
-        Polls the Kalshi API for each open position to see if the market has settled.
+        Uses TWO methods to detect resolved positions:
+          1. Market settlement check — polls each market's status/result
+          2. Portfolio cross-reference — compares DB positions against Kalshi's
+             actual portfolio. If Kalshi shows 0 contracts for a ticker we
+             think is open, the position was closed (limit sell filled, market
+             settled, or order never filled).
 
         Returns:
             List of newly resolved trade dicts.
         """
         pending = self.db.get_pending_trades()
+        if not pending:
+            return []
+
         resolved = []
+
+        # --- Fetch actual Kalshi portfolio positions (single API call) ---
+        kalshi_positions = {}
+        try:
+            positions = self.kalshi.get_positions()
+            for pos in positions:
+                t = pos.get("ticker", "")
+                # Track net NO position (what we care about in striker mode)
+                no_qty = pos.get("total_traded", 0)
+                # Kalshi returns market_positions with various fields;
+                # the key indicator is whether we still hold contracts
+                resting = pos.get("resting_orders_count", 0)
+                position_qty = pos.get("position", 0)
+                # We have an active position if we hold contracts or have resting orders
+                kalshi_positions[t] = {
+                    "position": position_qty,
+                    "resting": resting,
+                    "has_exposure": position_qty != 0 or resting > 0,
+                }
+        except Exception as e:
+            log.warning(f"  Could not fetch portfolio positions: {e}")
+            # Fall back to market-only checks below
 
         for trade in pending:
             ticker = trade["ticker"]
@@ -5201,8 +5231,8 @@ class ResolutionEngine:
                 status = market.get("status", "").lower()
                 result = market.get("result", "")
 
+                # --- Method 1: Market has settled with a result ---
                 if status in ("settled", "closed") and result:
-                    # Market has resolved!
                     is_no_win = result.lower() in ("no", "false", "0")
                     is_yes_win = result.lower() in ("yes", "true", "1")
 
@@ -5210,17 +5240,15 @@ class ResolutionEngine:
                     cost = trade["total_cost_cents"] or 0
 
                     if is_no_win:
-                        # We win! Payout = contracts * $1 (100 cents each)
                         payout = contracts * 100
                         realized_return = ((payout - cost) / cost * 100) if cost > 0 else 0
                         outcome = "win"
                     elif is_yes_win:
-                        # We lose everything
                         payout = 0
                         realized_return = -100.0
                         outcome = "loss"
                     else:
-                        payout = cost  # Refund (market voided/cancelled)
+                        payout = cost
                         realized_return = 0.0
                         outcome = "void"
 
@@ -5241,6 +5269,82 @@ class ResolutionEngine:
                     log.info(f"\n{'='*60}")
                     log.info(f"TRADE RESOLVED: {ticker}")
                     log.info(f"  Outcome: {outcome.upper()}")
+                    log.info(f"  Cost: ${cost/100:.2f} → Payout: ${payout/100:.2f}")
+                    log.info(f"  Return: {realized_return:+.1f}%")
+                    log.info(f"{'='*60}")
+                    continue
+
+                # --- Method 2: Portfolio shows no exposure for this ticker ---
+                # This catches: limit sell filled (99c exit), order never filled,
+                # or market settled but API returned unexpected result format
+                if kalshi_positions and ticker not in kalshi_positions:
+                    # Kalshi has no record of this position at all
+                    contracts = trade["contracts"] or 0
+                    cost = trade["total_cost_cents"] or 0
+
+                    if status in ("settled", "closed"):
+                        # Market closed but result was empty/unexpected — mark as void
+                        payout = cost
+                        realized_return = 0.0
+                        outcome = "void"
+                        reason = f"market {status} but no result returned"
+                    else:
+                        # Market still open but we have no position — limit sell filled!
+                        # In striker mode: bought NO ≤98c, sold at 99c = profit
+                        payout = contracts * SELL_LIMIT_PRICE_CENTS  # 99c per contract
+                        realized_return = ((payout - cost) / cost * 100) if cost > 0 else 0
+                        outcome = "win"
+                        reason = "limit sell filled (no portfolio exposure)"
+
+                    self.db.update_trade(trade["id"], {
+                        "status": "resolved",
+                        "resolved_outcome": outcome,
+                        "payout_cents": payout,
+                        "realized_return_pct": realized_return,
+                    })
+
+                    resolved.append({
+                        **trade,
+                        "resolved_outcome": outcome,
+                        "payout_cents": payout,
+                        "realized_return_pct": realized_return,
+                    })
+
+                    log.info(f"\n{'='*60}")
+                    log.info(f"TRADE RESOLVED (portfolio): {ticker}")
+                    log.info(f"  Reason: {reason}")
+                    log.info(f"  Outcome: {outcome.upper()}")
+                    log.info(f"  Cost: ${cost/100:.2f} → Payout: ${payout/100:.2f}")
+                    log.info(f"  Return: {realized_return:+.1f}%")
+                    log.info(f"{'='*60}")
+                    continue
+
+                # --- Method 2b: Portfolio exists but position is zero ---
+                pos_info = kalshi_positions.get(ticker)
+                if pos_info and not pos_info["has_exposure"]:
+                    contracts = trade["contracts"] or 0
+                    cost = trade["total_cost_cents"] or 0
+                    payout = contracts * SELL_LIMIT_PRICE_CENTS
+                    realized_return = ((payout - cost) / cost * 100) if cost > 0 else 0
+                    outcome = "win"
+
+                    self.db.update_trade(trade["id"], {
+                        "status": "resolved",
+                        "resolved_outcome": outcome,
+                        "payout_cents": payout,
+                        "realized_return_pct": realized_return,
+                    })
+
+                    resolved.append({
+                        **trade,
+                        "resolved_outcome": outcome,
+                        "payout_cents": payout,
+                        "realized_return_pct": realized_return,
+                    })
+
+                    log.info(f"\n{'='*60}")
+                    log.info(f"TRADE RESOLVED (zero exposure): {ticker}")
+                    log.info(f"  Outcome: {outcome.upper()} (limit sell filled)")
                     log.info(f"  Cost: ${cost/100:.2f} → Payout: ${payout/100:.2f}")
                     log.info(f"  Return: {realized_return:+.1f}%")
                     log.info(f"{'='*60}")
