@@ -6266,9 +6266,13 @@ class WinterSoldier:
                 log.warning(f"  Daily P&L: {daily_pnl.get('daily_pnl_pct', 0):.1f}%")
                 self._print_account_summary()
                 return
-            cycle_trade_cap = STRIKER_MAX_TRADES_PER_CYCLE if TRADE_MODE == "striker" else MAX_TRADES_PER_CYCLE
-            if daily_pnl.get("trades_today", 0) >= cycle_trade_cap:
-                log.info(f"  Max trades per cycle reached ({cycle_trade_cap}). Standing down.")
+            # Per-cycle cap is enforced in Phase 7 (STRIKER_MAX_TRADES_PER_CYCLE per scan).
+            # This is the DAILY safety cap — a much higher ceiling that prevents runaway
+            # execution across all cycles while allowing the compounding machine to fire
+            # on every valid lock it finds throughout the day.
+            daily_trade_cap = STRIKER_MAX_TRADES_PER_CYCLE * 30 if TRADE_MODE == "striker" else MAX_TRADES_PER_CYCLE * 5
+            if daily_pnl.get("trades_today", 0) >= daily_trade_cap:
+                log.info(f"  Daily trade safety cap reached ({daily_trade_cap}). Standing down.")
                 self._print_account_summary()
                 return
             log.info("  Circuit breaker: OK")
