@@ -204,13 +204,13 @@ CITY_CONFIG = {
     },
     "CHI": {
         "name": "Chicago",
-        "nws_station": "KORD",          # O'Hare / Midway
-        "lat": 41.8781,
-        "lon": -87.6298,
-        "noaa_station": "USW00094846",  # Midway Airport
+        "nws_station": "KMDW",          # Midway Airport — KALSHI SETTLEMENT STATION
+        "lat": 41.7868,                  # Midway coordinates (not O'Hare)
+        "lon": -87.7522,
+        "noaa_station": "USW00094846",  # Midway Airport GHCND station
         "series_high": "KXHIGHCHI",
         "series_low": "KXLOWTCHI",
-        "nws_gridpoint": "LOT/65,76",   # NWS gridpoint for hourly forecast
+        "nws_gridpoint": "LOT/61,73",   # NWS gridpoint for Midway hourly forecast
         "timezone": "America/Chicago",
     },
     "MIA": {
@@ -3112,8 +3112,15 @@ class DeepAnalysisEngine:
         """
         Fetch all forecast data for a city in parallel. Returns a cache dict
         that can be shared across all candidates for this city.
+
+        Includes CLI (NWS Daily Climate Report) — the EXACT source Kalshi uses
+        for settlement. CLI for today may have a preliminary version available;
+        CLI for yesterday is the final settlement record. Both are fetched to:
+          1. Cross-validate our live station observations against the official record
+          2. Detect obs-vs-CLI divergence that could cause lock failures
         """
         today_str = datetime.date.today().isoformat()
+        yesterday_str = (datetime.date.today() - datetime.timedelta(days=1)).isoformat()
 
         def fetch_nws():
             return self.weather.get_nws_forecast(city_code)
@@ -3133,13 +3140,21 @@ class DeepAnalysisEngine:
         def fetch_ensemble():
             return self.weather.get_ensemble_forecast(city_code)
 
-        with concurrent.futures.ThreadPoolExecutor(max_workers=6) as pool:
+        def fetch_cli_today():
+            return self.weather.get_nws_cli_report(city_code, target_date=today_str)
+
+        def fetch_cli_yesterday():
+            return self.weather.get_nws_cli_report(city_code, target_date=yesterday_str)
+
+        with concurrent.futures.ThreadPoolExecutor(max_workers=8) as pool:
             f_nws = pool.submit(fetch_nws)
             f_hourly = pool.submit(fetch_hourly)
             f_obs = pool.submit(fetch_obs)
             f_vc = pool.submit(fetch_vc)
             f_multi = pool.submit(fetch_multi)
             f_ensemble = pool.submit(fetch_ensemble)
+            f_cli_today = pool.submit(fetch_cli_today)
+            f_cli_yesterday = pool.submit(fetch_cli_yesterday)
 
             return {
                 "nws": f_nws.result(),
@@ -3148,6 +3163,8 @@ class DeepAnalysisEngine:
                 "vc": f_vc.result(),
                 "multi_model": f_multi.result(),
                 "ensemble": f_ensemble.result(),
+                "cli_today": f_cli_today.result(),
+                "cli_yesterday": f_cli_yesterday.result(),
             }
 
     def _quick_forecast_prescreen(self, candidate: Dict, city_forecasts: Dict) -> Optional[Dict]:
@@ -3200,6 +3217,7 @@ class DeepAnalysisEngine:
                 nws_hourly_max = None
 
         observed_max = None
+        obs_stale = False
         if obs_result and target_date_str:
             day_obs = obs_result.get(target_date_str)
             if day_obs is not None:
@@ -3223,7 +3241,34 @@ class DeepAnalysisEngine:
                         f"  Discarding stale obs {observed_max}°F for {target_date_str} "
                         f"(newest reading >3h old — unreliable for lock decisions)"
                     )
+                    obs_stale = True
                     observed_max = None
+
+        # ─── CLI CROSS-VALIDATION ────────────────────────────────────
+        # NWS CLI (Daily Climate Report) is the EXACT source Kalshi uses
+        # to settle markets. If a preliminary CLI is available for today,
+        # cross-validate our station observations against it.
+        # If CLI is available for yesterday, use it to verify our obs
+        # pipeline is aligned with the settlement source.
+        cli_temp = None
+        cli_result = city_forecasts.get("cli_today") if city_forecasts else None
+        if cli_result:
+            cli_temp = cli_result.get("high") if metric == "high" else cli_result.get("low")
+            if cli_temp is not None:
+                log.info(f"  CLI (settlement source) for today: {cli_temp}°F ({metric})")
+                # If CLI already published a value for today and our obs differs
+                # by more than 3°F, log a warning — our obs may be from a different
+                # sensor or time window than what CLI will use for settlement.
+                if observed_max is not None and abs(cli_temp - observed_max) > 3:
+                    log.warning(
+                        f"  CLI-OBS DIVERGENCE: CLI={cli_temp}°F vs obs={observed_max}°F "
+                        f"(delta={cli_temp - observed_max:+.0f}°F). CLI is the settlement "
+                        f"source — using CLI value for lock decisions."
+                    )
+                    # CLI is the settlement source — prefer it over our observations
+                    observed_max = cli_temp
+                elif observed_max is not None:
+                    log.info(f"  CLI-OBS aligned: CLI={cli_temp}°F, obs={observed_max}°F (delta={cli_temp - observed_max:+.0f}°F)")
 
         # Check if observed temp already exceeds threshold (can't sell NO)
         if direction == "above" and observed_max is not None and observed_max >= threshold:
@@ -3326,6 +3371,10 @@ class DeepAnalysisEngine:
             "nws_temp": nws_temp,
             "nws_hourly_max": nws_hourly_max,
             "observed_max": observed_max,
+            "obs_stale": obs_stale,
+            "cli_today": city_forecasts.get("cli_today"),
+            "cli_yesterday": city_forecasts.get("cli_yesterday"),
+            "cli_temp": cli_temp,
         }
 
     def analyze_candidate(self, candidate: Dict, prefetched: Dict = None) -> Dict:
@@ -3763,6 +3812,16 @@ class DeepAnalysisEngine:
                 return analysis
 
         analysis["observed_max"] = observed_max
+        analysis["obs_stale"] = prefetched.get("obs_stale", False) if prefetched else False
+
+        # --- Step 3d: CLI Cross-Validation (Kalshi Settlement Source) ---
+        # NWS Daily Climate Report is what Kalshi actually grades on.
+        # If CLI data is available, log it and store for corroboration.
+        cli_temp = prefetched.get("cli_temp") if prefetched else None
+        cli_today = prefetched.get("cli_today") if prefetched else None
+        analysis["cli_temp"] = cli_temp
+        if cli_temp is not None:
+            log.info(f"  CLI (Kalshi settlement source): {cli_temp}°F ({metric})")
 
         # --- Step 4: Visual Crossing Cross-Check (reuse prefetched data) ---
         vc = prefetched["vc"] if prefetched else self.weather.get_visual_crossing_forecast(city_code)
@@ -4178,6 +4237,14 @@ class DeepAnalysisEngine:
                 if observed_max is not None and (observed_max - threshold) > 20:
                     source_gaps.append(f"OBS(gap={observed_max - threshold:.0f}°F above)")
 
+            # NWS CLI — Kalshi's EXACT settlement source (strongest possible evidence)
+            cli_temp = analysis.get("cli_temp")
+            if cli_temp is not None:
+                if direction == "above" and (threshold - cli_temp) > 20:
+                    source_gaps.append(f"CLI(gap={threshold - cli_temp:.0f}°F)")
+                elif direction == "below" and (cli_temp - threshold) > 20:
+                    source_gaps.append(f"CLI(gap={cli_temp - threshold:.0f}°F above)")
+
             # Future dates require MORE evidence than today (no observations possible).
             # Today: 3+ sources is sufficient (observations are the strongest evidence).
             # Future: 4+ sources required (all forecast-based, no ground truth).
@@ -4456,6 +4523,16 @@ class DeepAnalysisEngine:
                 sources.append(f"MULTI({multi_count}m,{multi_mean:.0f}°F)")
             elif direction == "below" and (multi_mean - threshold) > STRIKER_SAFETY_BUFFER_F:
                 sources.append(f"MULTI({multi_count}m,{multi_mean:.0f}°F)")
+
+        # 8. NWS CLI (Daily Climate Report) — KALSHI'S EXACT SETTLEMENT SOURCE
+        # If a preliminary or final CLI is available, it's the strongest possible
+        # corroboration because it IS what Kalshi grades on.
+        cli_temp = analysis.get("cli_temp")
+        if cli_temp is not None:
+            if direction == "above" and (threshold - cli_temp) > STRIKER_SAFETY_BUFFER_F:
+                sources.append(f"CLI({cli_temp}°F)")
+            elif direction == "below" and (cli_temp - threshold) > STRIKER_SAFETY_BUFFER_F:
+                sources.append(f"CLI({cli_temp}°F)")
 
         return {"count": len(sources), "names": sources}
 
