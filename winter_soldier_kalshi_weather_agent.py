@@ -3834,6 +3834,12 @@ class DeepAnalysisEngine:
         analysis["is_fake_pricing"] = is_fake
         analysis["fake_reasons"] = fake_reasons
 
+        # Bootstrap upper bound — GEV/bootstrap step was removed, so p_upper
+        # is set to 0.0 (no upper bound constraint). The combined model probability
+        # from live sources is sufficient for decision-making.
+        p_upper = 0.0
+        analysis["p_upper"] = p_upper
+
         # --- Step 7: Edge Calculation ---
         no_price = candidate["no_price_cents"] / 100.0
         yes_price = candidate["yes_price_cents"] / 100.0
