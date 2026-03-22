@@ -1667,6 +1667,172 @@ class WeatherDataEngine:
             log.debug(f"NWS station observations failed for {city_code}: {e}")
             return None
 
+    def get_latest_observation(self, city_code: str) -> Optional[Dict]:
+        """
+        Fetch the single most recent observation from the NWS station.
+
+        Uses the /observations/latest endpoint which is faster than fetching
+        the full observation list. Returns the absolute newest reading including
+        SPECI (special observations issued when conditions change rapidly).
+
+        Returns:
+            Dict with 'temp_f', 'timestamp', 'age_minutes', 'is_speci', or None.
+        """
+        cfg = CITY_CONFIG.get(city_code)
+        if not cfg:
+            return None
+        station_id = cfg.get("nws_station")
+        if not station_id:
+            return None
+
+        try:
+            url = f"https://api.weather.gov/stations/{station_id}/observations/latest"
+            resp = self._thread_session.get(url, timeout=15)
+            if resp.status_code != 200:
+                return None
+
+            props = resp.json().get("properties", {})
+            temp_c = props.get("temperature", {}).get("value")
+            if temp_c is None:
+                return None
+
+            temp_f = round(temp_c * 9 / 5 + 32)
+            timestamp = props.get("timestamp", "")
+            raw_message = props.get("rawMessage", "")
+
+            # Determine if this is a SPECI (special) observation
+            is_speci = raw_message.strip().startswith("SPECI")
+
+            # Calculate age
+            age_minutes = None
+            if timestamp and len(timestamp) >= 19:
+                try:
+                    obs_time = datetime.datetime.fromisoformat(
+                        timestamp.replace("Z", "+00:00"))
+                    age_seconds = (datetime.datetime.now(datetime.timezone.utc) - obs_time).total_seconds()
+                    age_minutes = age_seconds / 60.0
+                except Exception:
+                    pass
+
+            result = {
+                "temp_f": temp_f,
+                "timestamp": timestamp,
+                "age_minutes": age_minutes,
+                "is_speci": is_speci,
+                "station": station_id,
+                "raw_message": raw_message[:200],
+            }
+
+            obs_type = "SPECI" if is_speci else "METAR"
+            age_str = f"{age_minutes:.0f}min" if age_minutes else "unknown"
+            log.info(f"  LATEST OBS ({obs_type}): {station_id} {temp_f}°F, age={age_str}")
+
+            return result
+
+        except Exception as e:
+            log.debug(f"Latest observation fetch failed for {city_code}: {e}")
+            return None
+
+    def get_aviation_metar_speci(self, city_code: str, hours: int = 6) -> Optional[Dict]:
+        """
+        Fetch METAR and SPECI observations from the Aviation Weather Center API.
+
+        The AWC API provides direct access to both routine METAR reports and
+        SPECI (special) observations. SPECI reports are issued immediately when
+        conditions change significantly (temperature jumps, visibility changes,
+        wind shifts). This gives Winter Soldier sub-hourly data granularity.
+
+        AWC updates are typically available within 2-5 minutes of observation.
+
+        Returns:
+            Dict mapping ISO date strings to {"max": float, "min": float,
+            "obs_count": int, "speci_count": int} or None.
+        """
+        cfg = CITY_CONFIG.get(city_code)
+        if not cfg:
+            return None
+        station_id = cfg.get("nws_station")
+        if not station_id:
+            return None
+
+        try:
+            # Aviation Weather Center API — returns both METAR and SPECI
+            url = "https://aviationweather.gov/api/data/metar"
+            params = {
+                "ids": station_id,
+                "format": "json",
+                "hours": hours,
+            }
+            resp = self._thread_session.get(url, params=params, timeout=15)
+            if resp.status_code != 200:
+                log.debug(f"AWC METAR API returned {resp.status_code} for {station_id}")
+                return None
+
+            reports = resp.json()
+            if not reports or not isinstance(reports, list):
+                return None
+
+            daily_temps: Dict[str, Dict] = {}
+            speci_count = 0
+            metar_count = 0
+
+            for report in reports:
+                # AWC returns temperature in Celsius
+                temp_c = report.get("temp")
+                if temp_c is None:
+                    continue
+
+                temp_f = round(temp_c * 9 / 5 + 32)
+
+                # Sanity check
+                if temp_f < -50 or temp_f > 150:
+                    continue
+
+                # Parse observation time
+                obs_time_str = report.get("obsTime") or report.get("reportTime", "")
+                if not obs_time_str:
+                    continue
+
+                # Extract date
+                date_str = obs_time_str[:10] if len(obs_time_str) >= 10 else None
+                if not date_str:
+                    continue
+
+                # Track METAR vs SPECI
+                raw = report.get("rawOb", "")
+                if "SPECI" in raw or report.get("reportType") == "SPECI":
+                    speci_count += 1
+                else:
+                    metar_count += 1
+
+                # Aggregate into daily max/min
+                if date_str not in daily_temps:
+                    daily_temps[date_str] = {
+                        "max": float(temp_f), "min": float(temp_f),
+                        "obs_count": 1, "speci_count": 0,
+                    }
+                else:
+                    daily_temps[date_str]["obs_count"] += 1
+                    if temp_f > daily_temps[date_str]["max"]:
+                        daily_temps[date_str]["max"] = float(temp_f)
+                    if temp_f < daily_temps[date_str]["min"]:
+                        daily_temps[date_str]["min"] = float(temp_f)
+
+                if "SPECI" in raw or report.get("reportType") == "SPECI":
+                    daily_temps[date_str]["speci_count"] = daily_temps[date_str].get("speci_count", 0) + 1
+
+            if daily_temps:
+                log.info(
+                    f"  AWC METAR/SPECI: {station_id} — {metar_count} METARs + "
+                    f"{speci_count} SPECIs across {len(daily_temps)} day(s)"
+                )
+
+            return daily_temps if daily_temps else None
+
+        except Exception as e:
+            log.debug(f"AWC METAR/SPECI fetch failed for {city_code}: {e}")
+            return None
+
     def get_nws_cli_report(self, city_code: str,
                             target_date: str = None) -> Optional[Dict]:
         """
@@ -3261,11 +3427,17 @@ class DeepAnalysisEngine:
         Fetch all forecast data for a city in parallel. Returns a cache dict
         that can be shared across all candidates for this city.
 
-        Includes CLI (NWS Daily Climate Report) — the EXACT source Kalshi uses
-        for settlement. CLI for today may have a preliminary version available;
-        CLI for yesterday is the final settlement record. Both are fetched to:
-          1. Cross-validate our live station observations against the official record
-          2. Detect obs-vs-CLI divergence that could cause lock failures
+        Data sources (fetched in parallel):
+          - NWS point forecast (today/tonight/tomorrow)
+          - NWS hourly gridpoint forecast (next 48h)
+          - NWS station observations (METAR, last 24h)
+          - NWS latest observation (most recent METAR or SPECI)
+          - AWC METAR/SPECI (Aviation Weather Center, last 6h — includes
+            SPECI special observations issued on condition changes)
+          - Visual Crossing forecast (independent cross-check)
+          - Open-Meteo 7 models (GFS, ECMWF, ICON, GEM, JMA, UKMO)
+          - GFS 31-member ensemble
+          - NWS CLI reports (Kalshi settlement source) for today + yesterday
         """
         today_str = datetime.date.today().isoformat()
         yesterday_str = (datetime.date.today() - datetime.timedelta(days=1)).isoformat()
@@ -3278,6 +3450,12 @@ class DeepAnalysisEngine:
 
         def fetch_obs():
             return self.weather.get_nws_station_observations(city_code, hours=24)
+
+        def fetch_latest_obs():
+            return self.weather.get_latest_observation(city_code)
+
+        def fetch_awc_speci():
+            return self.weather.get_aviation_metar_speci(city_code, hours=6)
 
         def fetch_vc():
             return self.weather.get_visual_crossing_forecast(city_code)
@@ -3294,20 +3472,67 @@ class DeepAnalysisEngine:
         def fetch_cli_yesterday():
             return self.weather.get_nws_cli_report(city_code, target_date=yesterday_str)
 
-        with concurrent.futures.ThreadPoolExecutor(max_workers=8) as pool:
+        with concurrent.futures.ThreadPoolExecutor(max_workers=10) as pool:
             f_nws = pool.submit(fetch_nws)
             f_hourly = pool.submit(fetch_hourly)
             f_obs = pool.submit(fetch_obs)
+            f_latest = pool.submit(fetch_latest_obs)
+            f_awc = pool.submit(fetch_awc_speci)
             f_vc = pool.submit(fetch_vc)
             f_multi = pool.submit(fetch_multi)
             f_ensemble = pool.submit(fetch_ensemble)
             f_cli_today = pool.submit(fetch_cli_today)
             f_cli_yesterday = pool.submit(fetch_cli_yesterday)
 
+            obs_result = f_obs.result()
+            latest_result = f_latest.result()
+            awc_result = f_awc.result()
+
+            # Merge AWC SPECI data into station observations for richer coverage.
+            # AWC captures SPECI reports between routine hourly METARs, giving us
+            # sub-hourly data points during rapid temperature changes.
+            if obs_result and awc_result:
+                for date_str, awc_day in awc_result.items():
+                    if date_str in obs_result:
+                        nws_day = obs_result[date_str]
+                        # Update max/min if AWC captured a more extreme reading
+                        if awc_day["max"] > nws_day["max"]:
+                            nws_day["max"] = awc_day["max"]
+                            log.info(f"  AWC SPECI raised daily max to {awc_day['max']}°F for {date_str}")
+                        if awc_day["min"] < nws_day["min"]:
+                            nws_day["min"] = awc_day["min"]
+                            log.info(f"  AWC SPECI lowered daily min to {awc_day['min']}°F for {date_str}")
+                        # Add SPECI readings to observation count
+                        speci_extra = awc_day.get("speci_count", 0)
+                        if speci_extra > 0:
+                            nws_day["obs_count"] = nws_day.get("obs_count", 0) + speci_extra
+                    else:
+                        # AWC has data for a date NWS missed
+                        obs_result[date_str] = awc_day
+            elif awc_result and not obs_result:
+                obs_result = awc_result
+
+            # Merge latest single observation — catches very recent SPECI
+            if latest_result and obs_result:
+                latest_temp = latest_result["temp_f"]
+                latest_ts = latest_result["timestamp"]
+                date_str = latest_ts[:10] if len(latest_ts) >= 10 else None
+                if date_str and date_str in obs_result:
+                    day = obs_result[date_str]
+                    if latest_temp > day["max"]:
+                        day["max"] = float(latest_temp)
+                    if latest_temp < day["min"]:
+                        day["min"] = float(latest_temp)
+                    # Latest obs proves data is fresh — clear stale flag
+                    age_min = latest_result.get("age_minutes")
+                    if age_min is not None and age_min < 120:
+                        day["stale"] = False
+
             return {
                 "nws": f_nws.result(),
                 "hourly": f_hourly.result(),
-                "observations": f_obs.result(),
+                "observations": obs_result,
+                "latest_obs": latest_result,
                 "vc": f_vc.result(),
                 "multi_model": f_multi.result(),
                 "ensemble": f_ensemble.result(),
