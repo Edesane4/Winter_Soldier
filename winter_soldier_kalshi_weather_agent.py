@@ -5303,6 +5303,25 @@ class TradeExecutor:
                     f"Order placement returned no order_id: {order_response}"
                 )
 
+            # PARTIAL FILL DEFENSE: Read the actual filled count from the
+            # response. If Kalshi only partially filled (e.g., 50 of 100),
+            # we must only sell what we actually own — never more. Posting
+            # a sell for unfilled contracts = naked short = money loss.
+            order_detail = order_response.get("order", order_response)
+            filled_count = order_detail.get("filled_count",
+                           order_detail.get("filled_quantity", contracts))
+            if filled_count < contracts:
+                log.warning(
+                    f"  PARTIAL FILL: Requested {contracts}, filled {filled_count}. "
+                    f"Adjusting sell quantity to match actual fills."
+                )
+                contracts = filled_count
+                total_cost_cents = contracts * price_cents
+
+            if contracts <= 0:
+                log.warning(f"  ZERO FILL: Order accepted but 0 contracts filled. Skipping sell.")
+                return None
+
             win_pct = analysis.get("projected_win_pct", analysis.get("model_p_no", 0) * 100.0)
 
             log.info(f"\n  *** WINTER SOLDIER EXECUTED ***")
