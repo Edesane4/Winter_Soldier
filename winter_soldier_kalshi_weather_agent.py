@@ -2591,6 +2591,12 @@ class MarketScanner:
         if no_price_cents < MIN_NO_PRICE_CENTS:
             return None
 
+        # Skip markets where NO is too expensive to be profitable.
+        # NO >= 99c: only 1c profit per contract — Kalshi fees eat any gain.
+        # Also skip NO > MAX_NO_BUY_PRICE_CENTS (98c).
+        if no_price_cents > MAX_NO_BUY_PRICE_CENTS:
+            return None
+
         # Extract volume
         # Volume: try new fixed-point format first, fall back to legacy integer
         volume = self._parse_fp_value(market, "volume")
@@ -3967,20 +3973,26 @@ class DeepAnalysisEngine:
                 return analysis
             # If observed LOW is already ABOVE threshold, YES outcome is impossible
             # for "below" markets — the low has already been recorded above the strike.
+            # In striker mode: DON'T short-circuit — let this flow through to the
+            # striker gate so it can properly evaluate as an OBSERVED lock and
+            # set projected_win_pct=100.0% (not 99.9%).
             if direction == "below" and observed_max > threshold:
                 gap = observed_max - threshold
-                log.warning(f"  OBSERVED LOW {observed_max}°F ALREADY ABOVE threshold "
-                            f"{threshold}°F by {gap:.1f}°F — P(YES) ≈ 0%")
-                analysis["observed_max"] = observed_max
-                analysis["model_p_yes"] = 0.001
-                analysis["model_p_no"] = 0.999
-                analysis["projected_win_pct"] = 99.9
-                analysis["recommendation"] = "SKIP"
-                analysis["rejection_reason"] = (
-                    f"Observed low {observed_max}°F already > threshold {threshold}°F — "
-                    f"YES outcome near-impossible"
-                )
-                return analysis
+                log.info(f"  OBSERVED LOW {observed_max}°F ALREADY ABOVE threshold "
+                         f"{threshold}°F by {gap:.1f}°F — strong NO candidate")
+                if TRADE_MODE != "striker":
+                    analysis["observed_max"] = observed_max
+                    analysis["model_p_yes"] = 0.001
+                    analysis["model_p_no"] = 0.999
+                    analysis["projected_win_pct"] = 99.9
+                    analysis["recommendation"] = "SKIP"
+                    analysis["rejection_reason"] = (
+                        f"Observed low {observed_max}°F already > threshold {threshold}°F — "
+                        f"YES outcome near-impossible"
+                    )
+                    return analysis
+                # Striker mode: continue to full analysis → striker gate will
+                # pick this up as an OBSERVED lock with 100% win probability
 
         analysis["observed_max"] = observed_max
         analysis["obs_stale"] = prefetched.get("obs_stale", False) if prefetched else False
@@ -6698,9 +6710,9 @@ class WinterSoldier:
             brief_candidates = [a for a in analyses if a.get("projected_win_pct") is not None]
             pre_filter_count = len(brief_candidates)
 
-            # Filter 1: Remove NO < 6c (market already agrees, no edge to capture)
+            # Filter 1: Remove NO < 6c (no edge) and NO > 98c (no profit after fees)
             price_filtered = [a for a in brief_candidates
-                              if a.get("no_price_cents", 0) >= MIN_NO_PRICE_CENTS]
+                              if MIN_NO_PRICE_CENTS <= (a.get("no_price_cents", 0) or 0) <= MAX_NO_BUY_PRICE_CENTS]
             price_removed = pre_filter_count - len(price_filtered)
 
             # Filter 2: Remove blacklisted tickers
