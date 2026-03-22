@@ -6998,6 +6998,7 @@ class WinterSoldier:
                         city_forecast_cache[cc] = forecasts
 
                 # Now pre-screen all candidates using cached forecasts
+                fast_rejected_candidates = []  # Track rejected ones for brief display
                 for city_code, city_candidates in city_groups.items():
                     city_forecasts = city_forecast_cache.get(city_code)
                     if city_forecasts is None:
@@ -7011,6 +7012,7 @@ class WinterSoldier:
                                 candidate, city_forecasts)
                             if prefetched is None:
                                 fast_rejected += 1
+                                fast_rejected_candidates.append((candidate, city_forecasts))
                             else:
                                 prescreened.append((candidate, prefetched))
                         except Exception as e:
@@ -7020,7 +7022,9 @@ class WinterSoldier:
                 log.info(f"  Fast-rejected {fast_rejected}/{len(candidates)} (no lock possible)")
                 log.info(f"  {len(prescreened)} candidates proceed to deep analysis")
                 candidates_to_analyze = prescreened
+
             else:
+                fast_rejected_candidates = []
                 candidates_to_analyze = [(c, None) for c in candidates]
 
             log.info(f"\n[PHASE 5b] Deep analysis of {len(candidates_to_analyze)} NO-side candidates...")
@@ -7039,6 +7043,46 @@ class WinterSoldier:
             with concurrent.futures.ThreadPoolExecutor(max_workers=6) as pool:
                 results = pool.map(_analyze_one, candidates_to_analyze)
                 analyses = [r for r in results if r is not None]
+
+            # Append quick estimates for fast-rejected candidates so the
+            # intelligence brief always has content. These are display-only
+            # (recommendation=REJECT) and won't be traded.
+            if TRADE_MODE == "striker" and fast_rejected_candidates:
+                from scipy.stats import norm as _norm
+                fast_rejected_candidates.sort(
+                    key=lambda x: x[0].get("no_price_cents", 0), reverse=True)
+                for cand, cf in fast_rejected_candidates[:10]:
+                    try:
+                        _m = cand.get("metric", "high")
+                        _d = cand.get("direction", "above")
+                        _t = cand.get("threshold", 0)
+                        _sources = []
+                        _nws = cf.get("nws") if cf else None
+                        if _nws:
+                            _nt = _nws.get("high") if _m == "high" else _nws.get("low")
+                            if _nt is not None:
+                                _sources.append(float(_norm.sf(_t, loc=_nt, scale=3.0))
+                                                if _d == "above" else
+                                                float(_norm.cdf(_t, loc=_nt, scale=3.0)))
+                        _hr = cf.get("hourly") if cf else None
+                        if _hr:
+                            _hk = "daily_max" if _m == "high" else "daily_min"
+                            _hv = _hr.get(_hk, {}).get(cand.get("target_date"))
+                            if _hv is not None:
+                                _sources.append(float(_norm.sf(_t, loc=_hv, scale=2.0))
+                                                if _d == "above" else
+                                                float(_norm.cdf(_t, loc=_hv, scale=2.0)))
+                        _qp = sum(_sources) / len(_sources) if _sources else cand.get("market_p_yes", 0.5)
+                        a = dict(cand)
+                        a["model_p_yes"] = _qp
+                        a["model_p_no"] = 1.0 - _qp
+                        a["projected_win_pct"] = (1.0 - _qp) * 100.0
+                        a["quick_estimate"] = True
+                        a["recommendation"] = "REJECT"
+                        a["rejection_reason"] = "No lock possible (brief display only)"
+                        analyses.append(a)
+                    except Exception:
+                        pass
 
             # === INTELLIGENCE BRIEF — ALWAYS show top 5 candidates ===
             # The brief is a visibility tool showing the agent's best analysis.
