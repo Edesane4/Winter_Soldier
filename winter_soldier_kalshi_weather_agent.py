@@ -5999,6 +5999,9 @@ class WinterSoldier:
         self.blacklist_path = SCRIPT_DIR / "blacklist.json"
         self.blacklist = self._load_blacklist()
 
+        # === SCAN HISTORY: Track win % between scans for live delta display ===
+        self._prev_scan_results: Dict[str, float] = {}  # ticker → last projected_win_pct
+
         # --- Startup Auth Check ---
         # Verify Kalshi credentials immediately so the user gets fast feedback
         self._verify_auth()
@@ -6473,10 +6476,26 @@ class WinterSoldier:
             top5 = top10[:5]
 
             # --- INTELLIGENCE BRIEF: Top 5 Candidates by Agent Analysis ---
-            if top5:
-                self._display_intelligence_brief(top5)
+            # Build long shot list: NO >= 65c candidates, sorted by win %
+            long_shot_pool = [a for a in analyses
+                              if a.get("projected_win_pct") is not None
+                              and (a.get("no_price_cents", 0) or 0) >= 65]
+            long_shot_pool.sort(key=lambda x: -x.get("projected_win_pct", 0))
+            long_shots = long_shot_pool[:5]
+
+            if top5 or long_shots:
+                self._display_intelligence_brief(top5, long_shots)
             else:
                 log.info(f"\n  INTELLIGENCE BRIEF: No candidates survived filtering.")
+
+            # Update scan history for next cycle's delta tracking
+            current_results = {}
+            for a in analyses:
+                t = a.get("ticker")
+                wp = a.get("projected_win_pct")
+                if t and wp is not None:
+                    current_results[t] = wp
+            self._prev_scan_results = current_results
 
             # --- Phase 6: Rank ALL candidates (NO + YES) ---
             log.info("\n[PHASE 6] Ranking all candidates across strategies...")
@@ -6642,18 +6661,42 @@ class WinterSoldier:
             except Exception as e:
                 log.debug(f"  Calibration logging failed for {city_code}: {e}")
 
-    def _display_intelligence_brief(self, top5: list):
-        """Display the top 5 candidates in a clean, app-like terminal UI."""
+    def _display_intelligence_brief(self, top5: list, long_shots: list = None):
+        """Display the top 5 candidates + long shots in a clean terminal UI."""
         IW = 68  # inner width between the two ║ characters
+
+        # ANSI color codes for terminal delta display
+        GREEN = "\033[92m"
+        RED = "\033[91m"
+        DIM = "\033[2m"
+        RESET = "\033[0m"
 
         def L(text: str) -> str:
             """Pad or truncate text to exactly IW chars, wrap with ║."""
-            if len(text) > IW:
+            # Strip ANSI codes for length calculation
+            import re
+            visible = re.sub(r'\033\[[0-9;]*m', '', text)
+            if len(visible) > IW:
                 text = text[:IW - 1] + "~"
-            return f"  ║{text:<{IW}}║"
+                visible = visible[:IW - 1] + "~"
+            pad = IW - len(visible)
+            return f"  ║{text}{' ' * pad}║"
 
         def sep(char: str = "─") -> str:
             return f"  ║{char * IW}║"
+
+        def delta_str(ticker: str, win_pct: float) -> str:
+            """Compute delta from last scan and format with color."""
+            prev = self._prev_scan_results.get(ticker)
+            if prev is None:
+                return f"{DIM}NEW{RESET}"
+            delta = win_pct - prev
+            if abs(delta) < 0.01:
+                return f"{DIM}  ={RESET}"
+            elif delta > 0:
+                return f"{GREEN}+{delta:.1f}%{RESET}"
+            else:
+                return f"{RED}{delta:.1f}%{RESET}"
 
         now_str = datetime.datetime.now(datetime.timezone.utc).strftime("%Y-%m-%d %H:%M UTC")
 
@@ -6664,31 +6707,53 @@ class WinterSoldier:
         log.info(L(f"{now_str:^{IW}}"))
         log.info(f"  ╠{'═' * IW}╣")
 
-        # ── Leaderboard Table ──
-        log.info(L(f"  {'#':<3} {'Ticker':<26} {'Win %':>8}  {'NO':>5}  {'Status':<14}"))
-        log.info(sep("─"))
+        # ── STRIKER LOCKS — Leaderboard Table ──
+        if top5:
+            log.info(L(f"  {'#':<3} {'Ticker':<22} {'Win %':>8} {'Δ':>6}  {'NO':>4}c  {'Status':<12}"))
+            log.info(sep("─"))
 
-        for i, cand in enumerate(top5):
-            ticker = cand.get("ticker", "???")[:25]
-            win_pct = cand.get("projected_win_pct", 0)
-            no_price = cand.get("no_price_cents", 0)
-            rec = cand.get("recommendation", "REJECT")
-            lock_type = cand.get("striker_lock_type", "")
-            is_quick = cand.get("quick_estimate", False)
-            is_reanalyzed = cand.get("brief_reanalyzed", False)
+            for i, cand in enumerate(top5):
+                ticker = cand.get("ticker", "???")[:21]
+                win_pct = cand.get("projected_win_pct", 0)
+                no_price = cand.get("no_price_cents", 0)
+                rec = cand.get("recommendation", "REJECT")
+                lock_type = cand.get("striker_lock_type", "")
 
-            if rec == "EXECUTE" and lock_type:
-                status = f">> {lock_type} LOCK"
-            elif rec == "EXECUTE":
-                status = ">> EXECUTE"
-            else:
-                status = "  No Lock"
+                if rec == "EXECUTE" and lock_type:
+                    status = f">> {lock_type} LOCK"
+                elif rec == "EXECUTE":
+                    status = ">> EXECUTE"
+                else:
+                    status = "  No Lock"
 
-            bar_len = int(min(win_pct, 100) / 100 * 10)
-            bar = "█" * bar_len + "░" * (10 - bar_len)
+                d = delta_str(cand.get("ticker", ""), win_pct)
+                bar_len = int(min(win_pct, 100) / 100 * 10)
+                bar = "█" * bar_len + "░" * (10 - bar_len)
 
-            log.info(L(f"  {i+1:<3} {ticker:<26} {win_pct:>7.1f}%  {no_price:>4}c  {status:<14}"))
-            log.info(L(f"      {bar}"))
+                log.info(L(f"  {i+1:<3} {ticker:<22} {win_pct:>7.1f}% {d}  {no_price:>4}c  {status:<12}"))
+                log.info(L(f"      {bar}"))
+
+        # ── LONG SHOTS — High NO price candidates (NO >= 65c) ──
+        if long_shots:
+            log.info(f"  ╠{'═' * IW}╣")
+            log.info(L(f"{'LONG SHOTS (NO ≥ 65c)':^{IW}}"))
+            log.info(sep("─"))
+            log.info(L(f"  {'#':<3} {'Ticker':<22} {'Win %':>8} {'Δ':>6}  {'NO':>4}c  {'Profit':<10}"))
+            log.info(sep("─"))
+
+            for i, cand in enumerate(long_shots):
+                ticker = cand.get("ticker", "???")[:21]
+                win_pct = cand.get("projected_win_pct", 0)
+                no_price = cand.get("no_price_cents", 0)
+                profit_c = 100 - no_price
+
+                d = delta_str(cand.get("ticker", ""), win_pct)
+
+                bar_len = int(min(win_pct, 100) / 100 * 10)
+                bar = "█" * bar_len + "░" * (10 - bar_len)
+
+                log.info(L(f"  {i+1:<3} {ticker:<22} {win_pct:>7.1f}% {d}  {no_price:>4}c  {profit_c}c/con"))
+                log.info(L(f"      {bar}"))
 
         log.info(f"  ╠{'═' * IW}╣")
 
