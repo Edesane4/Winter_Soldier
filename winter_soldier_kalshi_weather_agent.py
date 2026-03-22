@@ -584,7 +584,75 @@ class WinterSoldierDB:
             )
         """)
 
+        # Starting balance snapshot — records the balance on Day 1
+        cursor.execute("""
+            CREATE TABLE IF NOT EXISTS starting_balance (
+                id INTEGER PRIMARY KEY CHECK (id = 1),
+                balance_cents INTEGER NOT NULL,
+                recorded_date TEXT NOT NULL,
+                created_at TEXT DEFAULT CURRENT_TIMESTAMP
+            )
+        """)
+
         self.conn.commit()
+
+    def record_starting_balance(self, balance_cents: int):
+        """Record the Day 1 starting balance. Only writes once — never overwrites."""
+        cursor = self.conn.cursor()
+        cursor.execute("SELECT balance_cents FROM starting_balance WHERE id = 1")
+        if cursor.fetchone() is None:
+            today = datetime.datetime.now(datetime.timezone.utc).strftime("%Y-%m-%d")
+            cursor.execute(
+                "INSERT INTO starting_balance (id, balance_cents, recorded_date) VALUES (1, ?, ?)",
+                (balance_cents, today)
+            )
+            self.conn.commit()
+            log.info(f"  Day 1 starting balance recorded: ${balance_cents / 100:,.2f}")
+
+    def get_starting_balance(self) -> Optional[Dict]:
+        """Retrieve the Day 1 starting balance snapshot."""
+        cursor = self.conn.cursor()
+        cursor.execute("SELECT balance_cents, recorded_date FROM starting_balance WHERE id = 1")
+        row = cursor.fetchone()
+        return dict(row) if row else None
+
+    def cleanup_phantom_wins(self, kalshi_client) -> int:
+        """One-time cleanup: re-check 'win' trades that may be phantom (buy never filled).
+
+        Returns the number of trades corrected from 'win' to 'void'.
+        """
+        cursor = self.conn.cursor()
+        cursor.execute(
+            "SELECT * FROM trades WHERE status = 'resolved' AND resolved_outcome = 'win'"
+        )
+        wins = [dict(row) for row in cursor.fetchall()]
+        corrected = 0
+        for trade in wins:
+            order_id = trade.get("order_id")
+            ticker = trade.get("ticker")
+            if not order_id or not ticker:
+                continue
+            try:
+                orders = kalshi_client.get_orders(ticker=ticker)
+                buy_filled = False
+                for o in orders:
+                    if o.get("order_id") == order_id:
+                        filled_count = o.get("filled_count", 0) or 0
+                        if filled_count > 0:
+                            buy_filled = True
+                        break
+                if not buy_filled:
+                    # Phantom win — buy was never filled
+                    self.update_trade(trade["id"], {
+                        "resolved_outcome": "void",
+                        "payout_cents": 0,
+                        "realized_return_pct": 0.0,
+                    })
+                    corrected += 1
+                    log.info(f"  Corrected phantom win → void: {ticker} (order {order_id})")
+            except Exception as e:
+                log.debug(f"  Could not verify trade {ticker}: {e}")
+        return corrected
 
     def log_trade(self, trade_data: Dict) -> int:
         """Insert a new trade record and return its ID. Thread-safe via WAL mode."""
@@ -5490,7 +5558,10 @@ class ResolutionEngine:
 
                 # --- Method 2: Portfolio shows no exposure for this ticker ---
                 # This catches: limit sell filled (99c exit), order never filled,
-                # or market settled but API returned unexpected result format
+                # or market settled but API returned unexpected result format.
+                # IMPORTANT: We must verify the buy order was actually filled
+                # before assuming a limit sell win. If the buy never filled,
+                # no trade actually happened — mark as void, not win.
                 if kalshi_positions and ticker_upper not in kalshi_positions:
                     # Kalshi has no record of this position at all
                     contracts = trade["contracts"] or 0
@@ -5503,12 +5574,42 @@ class ResolutionEngine:
                         outcome = "void"
                         reason = f"market {status} but no result returned"
                     else:
-                        # Market still open but we have no position — limit sell filled!
-                        # In striker mode: bought NO ≤98c, sold at 99c = profit
-                        payout = contracts * SELL_LIMIT_PRICE_CENTS  # 99c per contract
-                        realized_return = ((payout - cost) / cost * 100) if cost > 0 else 0
-                        outcome = "win"
-                        reason = "limit sell filled (no portfolio exposure)"
+                        # Market still open but we have no position.
+                        # Verify the buy order was actually filled before
+                        # assuming the limit sell completed for a profit.
+                        buy_was_filled = False
+                        try:
+                            order_id = trade.get("order_id")
+                            if order_id:
+                                orders = self.kalshi.get_orders(ticker=ticker)
+                                for o in orders:
+                                    if o.get("order_id") == order_id:
+                                        filled_count = o.get("filled_count", 0) or 0
+                                        if filled_count > 0:
+                                            buy_was_filled = True
+                                        break
+                                else:
+                                    # Order not found in recent orders — check if
+                                    # it appears in fills/settlements (means it did execute)
+                                    # Conservative: if we can't confirm fill, don't assume win
+                                    buy_was_filled = False
+                        except Exception as e:
+                            log.debug(f"  Could not verify order fill for {ticker}: {e}")
+                            # Can't verify — skip resolution this cycle, retry later
+                            continue
+
+                        if buy_was_filled:
+                            # Buy filled + no portfolio exposure = limit sell filled = WIN
+                            payout = contracts * SELL_LIMIT_PRICE_CENTS  # 99c per contract
+                            realized_return = ((payout - cost) / cost * 100) if cost > 0 else 0
+                            outcome = "win"
+                            reason = "limit sell filled (no portfolio exposure, buy confirmed filled)"
+                        else:
+                            # Buy never filled — no actual trade happened
+                            payout = 0
+                            realized_return = 0.0
+                            outcome = "void"
+                            reason = "buy order never filled (no portfolio exposure)"
 
                     self.db.update_trade(trade["id"], {
                         "status": "resolved",
@@ -5538,9 +5639,31 @@ class ResolutionEngine:
                 if pos_info and not pos_info["has_exposure"]:
                     contracts = trade["contracts"] or 0
                     cost = trade["total_cost_cents"] or 0
-                    payout = contracts * SELL_LIMIT_PRICE_CENTS
-                    realized_return = ((payout - cost) / cost * 100) if cost > 0 else 0
-                    outcome = "win"
+
+                    # Verify the buy order was actually filled before assuming win
+                    buy_was_filled = False
+                    try:
+                        order_id = trade.get("order_id")
+                        if order_id:
+                            orders = self.kalshi.get_orders(ticker=ticker)
+                            for o in orders:
+                                if o.get("order_id") == order_id:
+                                    filled_count = o.get("filled_count", 0) or 0
+                                    if filled_count > 0:
+                                        buy_was_filled = True
+                                    break
+                    except Exception as e:
+                        log.debug(f"  Could not verify order fill for {ticker}: {e}")
+                        continue
+
+                    if buy_was_filled:
+                        payout = contracts * SELL_LIMIT_PRICE_CENTS
+                        realized_return = ((payout - cost) / cost * 100) if cost > 0 else 0
+                        outcome = "win"
+                    else:
+                        payout = 0
+                        realized_return = 0.0
+                        outcome = "void"
 
                     self.db.update_trade(trade["id"], {
                         "status": "resolved",
@@ -5557,8 +5680,12 @@ class ResolutionEngine:
                     })
 
                     log.info(f"\n{'='*60}")
-                    log.info(f"TRADE RESOLVED (zero exposure): {ticker}")
-                    log.info(f"  Outcome: {outcome.upper()} (limit sell filled)")
+                    if outcome == "win":
+                        log.info(f"TRADE RESOLVED (zero exposure): {ticker}")
+                        log.info(f"  Outcome: {outcome.upper()} (limit sell filled, buy confirmed)")
+                    else:
+                        log.info(f"TRADE RESOLVED (zero exposure): {ticker}")
+                        log.info(f"  Outcome: VOID (buy order never filled)")
                     log.info(f"  Cost: ${cost/100:.2f} → Payout: ${payout/100:.2f}")
                     log.info(f"  Return: {realized_return:+.1f}%")
                     log.info(f"{'='*60}")
@@ -6947,38 +7074,50 @@ class WinterSoldier:
             self._save_blacklist()
 
     def _print_account_summary(self):
-        """Print current account balance and P&L summary."""
+        """Print current account balance, Day 1 starting balance, and ROI."""
         try:
             balance_cents = self.kalshi.get_balance()
             balance_dollars = balance_cents / 100.0
 
-            all_trades = self.db.get_all_resolved_trades()
-            # Actual P&L return: sum of (payout - cost) across all trades,
-            # expressed as a percentage of total capital deployed.
-            total_cost_cents = sum(t.get("total_cost_cents", 0) or 0 for t in all_trades)
-            total_payout_cents = sum(t.get("payout_cents", 0) or 0 for t in all_trades)
-            net_pnl_cents = total_payout_cents - total_cost_cents
-            total_return = (net_pnl_cents / total_cost_cents * 100.0) if total_cost_cents > 0 else 0.0
-            wins = sum(1 for t in all_trades if t.get("resolved_outcome") == "win")
-            total = len(all_trades)
+            # Record starting balance on first ever run (Day 1 snapshot)
+            self.db.record_starting_balance(balance_cents)
 
-            AW = 38  # account summary inner width
+            # Retrieve Day 1 starting balance
+            starting = self.db.get_starting_balance()
+            starting_cents = starting["balance_cents"] if starting else balance_cents
+            starting_dollars = starting_cents / 100.0
+            starting_date = starting["recorded_date"] if starting else "today"
+
+            # ROI since Day 1
+            if starting_cents > 0:
+                roi_pct = (balance_cents - starting_cents) / starting_cents * 100.0
+            else:
+                roi_pct = 0.0
+
+            # Trade stats (only count actual wins/losses, exclude voids)
+            all_trades = self.db.get_all_resolved_trades()
+            wins = sum(1 for t in all_trades if t.get("resolved_outcome") == "win")
+            losses = sum(1 for t in all_trades if t.get("resolved_outcome") == "loss")
+            real_trades = wins + losses  # exclude voids from count
+
+            AW = 42  # account summary inner width
 
             def A(text: str) -> str:
                 if len(text) > AW:
                     text = text[:AW - 1] + "~"
                 return f"  │{text:<{AW}}│"
 
-            win_rate = f"{wins / total * 100:.0f}%" if total > 0 else "N/A"
-            losses = total - wins
+            win_rate = f"{wins / real_trades * 100:.0f}%" if real_trades > 0 else "N/A"
             log.info("")
             log.info(f"  ┌{'─' * AW}┐")
             log.info(A(f"{'ACCOUNT SUMMARY':^{AW}}"))
             log.info(f"  ├{'─' * AW}┤")
-            log.info(A(f"  Balance     ${balance_dollars:>14,.2f}"))
-            log.info(A(f"  Trades      {total:>6}  ({wins}W / {losses}L)"))
-            log.info(A(f"  Win Rate    {win_rate:>18}"))
-            log.info(A(f"  Return      {total_return:>+17.1f}%"))
+            log.info(A(f"  Day 1 ({starting_date})  ${starting_dollars:>12,.2f}"))
+            log.info(A(f"  Current Balance    ${balance_dollars:>12,.2f}"))
+            log.info(A(f"  ROI (since Day 1)  {roi_pct:>+12.2f}%"))
+            log.info(f"  ├{'─' * AW}┤")
+            log.info(A(f"  Trades      {real_trades:>6}  ({wins}W / {losses}L)"))
+            log.info(A(f"  Win Rate    {win_rate:>22}"))
             log.info(f"  └{'─' * AW}┘")
         except Exception as e:
             log.debug(f"Could not fetch account summary: {e}")
@@ -7008,6 +7147,14 @@ class WinterSoldier:
             log.info("\nWinter Soldier received SIGTERM — initiating graceful shutdown.")
             self._shutdown_requested = True
         signal.signal(signal.SIGTERM, _handle_sigterm)
+
+        # --- Cleanup phantom wins from previous sessions ---
+        try:
+            corrected = self.db.cleanup_phantom_wins(self.kalshi)
+            if corrected > 0:
+                log.info(f"  Corrected {corrected} phantom win(s) → void (buy orders never filled)")
+        except Exception as e:
+            log.debug(f"  Phantom win cleanup skipped: {e}")
 
         # --- Startup position reconciliation ---
         try:
