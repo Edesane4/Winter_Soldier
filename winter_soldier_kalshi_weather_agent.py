@@ -95,6 +95,8 @@ KALSHI_BASE_URLS = {
 # --- Weather Data API Keys ---
 NOAA_API_TOKEN = os.getenv("NOAA_API_TOKEN", "")
 VISUAL_CROSSING_API_KEY = os.getenv("VISUAL_CROSSING_API_KEY", "")
+TELEGRAM_BOT_TOKEN = os.getenv("TELEGRAM_BOT_TOKEN", "")
+TELEGRAM_CHAT_ID = os.getenv("TELEGRAM_CHAT_ID", "")
 NWS_USER_AGENT = os.getenv("NWS_USER_AGENT", "(WinterSoldier, winter-soldier@example.com)")
 
 # --- Paths ---
@@ -6052,6 +6054,74 @@ class WinterSoldier:
             log.error("=" * 70)
             sys.exit(1)
 
+    # === TELEGRAM: Send intelligence brief alerts ===
+
+    def _send_telegram(self, message: str):
+        """Send a message to the configured Telegram chat. Non-blocking, fire-and-forget."""
+        if not TELEGRAM_BOT_TOKEN or not TELEGRAM_CHAT_ID:
+            return
+        try:
+            url = f"https://api.telegram.org/bot{TELEGRAM_BOT_TOKEN}/sendMessage"
+            payload = {
+                "chat_id": TELEGRAM_CHAT_ID,
+                "text": message,
+                "parse_mode": "HTML",
+                "disable_web_page_preview": True,
+            }
+            requests.post(url, json=payload, timeout=10)
+        except Exception as e:
+            log.debug(f"Telegram send failed: {e}")
+
+    def _build_telegram_brief(self, top5: list, long_shots: list = None) -> str:
+        """Build a clean text summary of the intelligence brief for Telegram."""
+        now_str = datetime.datetime.now(datetime.timezone.utc).strftime("%Y-%m-%d %H:%M UTC")
+        lines = [f"<b>🎯 WINTER SOLDIER — {now_str}</b>", ""]
+
+        if top5:
+            lines.append("<b>STRIKER CANDIDATES</b>")
+            for i, c in enumerate(top5):
+                ticker = c.get("ticker", "???")
+                wp = c.get("projected_win_pct", 0)
+                no_p = c.get("no_price_cents", 0)
+                lock = c.get("striker_lock_type", "")
+                rec = c.get("recommendation", "REJECT")
+
+                # Delta from last scan
+                prev = self._prev_scan_results.get(ticker)
+                if prev is not None:
+                    delta = wp - prev
+                    d = f" ({'+' if delta >= 0 else ''}{delta:.1f}%)" if abs(delta) >= 0.01 else ""
+                else:
+                    d = " (NEW)"
+
+                status = f"🔒 {lock}" if rec == "EXECUTE" and lock else ""
+                lines.append(f"  {i+1}. <code>{ticker}</code>")
+                lines.append(f"     Win: <b>{wp:.1f}%</b>{d}  |  NO: {no_p}c  {status}")
+            lines.append("")
+
+        if long_shots:
+            lines.append("<b>LONG SHOTS (65c–80c)</b>")
+            for i, c in enumerate(long_shots):
+                ticker = c.get("ticker", "???")
+                wp = c.get("projected_win_pct", 0)
+                no_p = c.get("no_price_cents", 0)
+                profit = 100 - no_p
+
+                prev = self._prev_scan_results.get(ticker)
+                if prev is not None:
+                    delta = wp - prev
+                    d = f" ({'+' if delta >= 0 else ''}{delta:.1f}%)" if abs(delta) >= 0.01 else ""
+                else:
+                    d = " (NEW)"
+
+                lines.append(f"  {i+1}. <code>{ticker}</code>")
+                lines.append(f"     Win: <b>{wp:.1f}%</b>{d}  |  NO: {no_p}c  |  +{profit}c/con")
+
+        if not top5 and not long_shots:
+            lines.append("No candidates this cycle.")
+
+        return "\n".join(lines)
+
     # === BLACKLIST: Persistent ticker blacklist management ===
     def _load_blacklist(self) -> set:
         """Load blacklisted tickers from blacklist.json."""
@@ -6479,12 +6549,18 @@ class WinterSoldier:
             # Build long shot list: NO >= 65c candidates, sorted by win %
             long_shot_pool = [a for a in analyses
                               if a.get("projected_win_pct") is not None
-                              and (a.get("no_price_cents", 0) or 0) >= 65]
+                              and 65 <= (a.get("no_price_cents", 0) or 0) <= 80]
             long_shot_pool.sort(key=lambda x: -x.get("projected_win_pct", 0))
             long_shots = long_shot_pool[:5]
 
             if top5 or long_shots:
                 self._display_intelligence_brief(top5, long_shots)
+                # Send Telegram alert with intelligence brief
+                try:
+                    tg_msg = self._build_telegram_brief(top5, long_shots)
+                    self._send_telegram(tg_msg)
+                except Exception as e:
+                    log.debug(f"Telegram brief failed: {e}")
             else:
                 log.info(f"\n  INTELLIGENCE BRIEF: No candidates survived filtering.")
 
@@ -6736,7 +6812,7 @@ class WinterSoldier:
         # ── LONG SHOTS — High NO price candidates (NO >= 65c) ──
         if long_shots:
             log.info(f"  ╠{'═' * IW}╣")
-            log.info(L(f"{'LONG SHOTS (NO ≥ 65c)':^{IW}}"))
+            log.info(L(f"{'LONG SHOTS (NO 65c–80c)':^{IW}}"))
             log.info(sep("─"))
             log.info(L(f"  {'#':<3} {'Ticker':<22} {'Win %':>8} {'Δ':>6}  {'NO':>4}c  {'Profit':<10}"))
             log.info(sep("─"))
