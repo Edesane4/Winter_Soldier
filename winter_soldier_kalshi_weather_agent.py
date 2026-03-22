@@ -7040,27 +7040,32 @@ class WinterSoldier:
                 results = pool.map(_analyze_one, candidates_to_analyze)
                 analyses = [r for r in results if r is not None]
 
-            # === PRE-FILTER — REMOVE CHEAP NO CONTRACTS & BLACKLISTED TICKERS ===
+            # === INTELLIGENCE BRIEF — ALWAYS show top 5 candidates ===
+            # The brief is a visibility tool showing the agent's best analysis.
+            # ALL candidates with a projected win % are eligible for display,
+            # regardless of price or blacklist status. Filters only affect
+            # which candidates are EXECUTED, not which are DISPLAYED.
             brief_candidates = [a for a in analyses if a.get("projected_win_pct") is not None]
-            pre_filter_count = len(brief_candidates)
+            brief_candidates.sort(key=lambda x: -x.get("projected_win_pct", 0))
 
-            # Filter 1: Remove NO < 6c (no edge) and NO > 98c (no profit after fees)
-            price_filtered = [a for a in brief_candidates
-                              if MIN_NO_PRICE_CENTS <= (a.get("no_price_cents", 0) or 0) <= MAX_NO_BUY_PRICE_CENTS]
-            price_removed = pre_filter_count - len(price_filtered)
+            # For execution filtering, track what was removed
+            tradeable_candidates = [a for a in brief_candidates
+                                    if MIN_NO_PRICE_CENTS <= (a.get("no_price_cents", 0) or 0) <= MAX_NO_BUY_PRICE_CENTS
+                                    and a.get("ticker") not in self.blacklist]
 
-            # Filter 2: Remove blacklisted tickers
-            blacklist_removed = len([a for a in price_filtered if a.get("ticker") in self.blacklist])
-            filtered_candidates = [a for a in price_filtered if a.get("ticker") not in self.blacklist]
-
+            price_removed = len([a for a in brief_candidates
+                                 if not (MIN_NO_PRICE_CENTS <= (a.get("no_price_cents", 0) or 0) <= MAX_NO_BUY_PRICE_CENTS)])
+            blacklist_removed = len([a for a in brief_candidates
+                                     if a.get("ticker") in self.blacklist
+                                     and MIN_NO_PRICE_CENTS <= (a.get("no_price_cents", 0) or 0) <= MAX_NO_BUY_PRICE_CENTS])
             total_filtered = price_removed + blacklist_removed
             if total_filtered > 0:
-                log.info(f"\n  Filtered out {total_filtered} tickers this run "
-                         f"({price_removed} with NO < {MIN_NO_PRICE_CENTS}c, "
-                         f"{blacklist_removed} blacklisted)")
+                log.info(f"\n  Filtered {total_filtered} from execution "
+                         f"({price_removed} price out of range, "
+                         f"{blacklist_removed} blacklisted) — still shown in brief")
 
-            filtered_candidates.sort(key=lambda x: -x.get("projected_win_pct", 0))
-            top10 = filtered_candidates[:10]
+            # Take top 10 for deep analysis, then top 5 for display
+            top10 = brief_candidates[:10]
 
             # === DEEP-ANALYZE TOP 10 FOR INTELLIGENCE BRIEF ===
             # STRIKER fast-rejects candidates that can't lock, but we still want
