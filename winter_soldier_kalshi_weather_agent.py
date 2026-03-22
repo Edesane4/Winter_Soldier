@@ -1667,6 +1667,172 @@ class WeatherDataEngine:
             log.debug(f"NWS station observations failed for {city_code}: {e}")
             return None
 
+    def get_latest_observation(self, city_code: str) -> Optional[Dict]:
+        """
+        Fetch the single most recent observation from the NWS station.
+
+        Uses the /observations/latest endpoint which is faster than fetching
+        the full observation list. Returns the absolute newest reading including
+        SPECI (special observations issued when conditions change rapidly).
+
+        Returns:
+            Dict with 'temp_f', 'timestamp', 'age_minutes', 'is_speci', or None.
+        """
+        cfg = CITY_CONFIG.get(city_code)
+        if not cfg:
+            return None
+        station_id = cfg.get("nws_station")
+        if not station_id:
+            return None
+
+        try:
+            url = f"https://api.weather.gov/stations/{station_id}/observations/latest"
+            resp = self._thread_session.get(url, timeout=15)
+            if resp.status_code != 200:
+                return None
+
+            props = resp.json().get("properties", {})
+            temp_c = props.get("temperature", {}).get("value")
+            if temp_c is None:
+                return None
+
+            temp_f = round(temp_c * 9 / 5 + 32)
+            timestamp = props.get("timestamp", "")
+            raw_message = props.get("rawMessage", "")
+
+            # Determine if this is a SPECI (special) observation
+            is_speci = raw_message.strip().startswith("SPECI")
+
+            # Calculate age
+            age_minutes = None
+            if timestamp and len(timestamp) >= 19:
+                try:
+                    obs_time = datetime.datetime.fromisoformat(
+                        timestamp.replace("Z", "+00:00"))
+                    age_seconds = (datetime.datetime.now(datetime.timezone.utc) - obs_time).total_seconds()
+                    age_minutes = age_seconds / 60.0
+                except Exception:
+                    pass
+
+            result = {
+                "temp_f": temp_f,
+                "timestamp": timestamp,
+                "age_minutes": age_minutes,
+                "is_speci": is_speci,
+                "station": station_id,
+                "raw_message": raw_message[:200],
+            }
+
+            obs_type = "SPECI" if is_speci else "METAR"
+            age_str = f"{age_minutes:.0f}min" if age_minutes else "unknown"
+            log.info(f"  LATEST OBS ({obs_type}): {station_id} {temp_f}°F, age={age_str}")
+
+            return result
+
+        except Exception as e:
+            log.debug(f"Latest observation fetch failed for {city_code}: {e}")
+            return None
+
+    def get_aviation_metar_speci(self, city_code: str, hours: int = 6) -> Optional[Dict]:
+        """
+        Fetch METAR and SPECI observations from the Aviation Weather Center API.
+
+        The AWC API provides direct access to both routine METAR reports and
+        SPECI (special) observations. SPECI reports are issued immediately when
+        conditions change significantly (temperature jumps, visibility changes,
+        wind shifts). This gives Winter Soldier sub-hourly data granularity.
+
+        AWC updates are typically available within 2-5 minutes of observation.
+
+        Returns:
+            Dict mapping ISO date strings to {"max": float, "min": float,
+            "obs_count": int, "speci_count": int} or None.
+        """
+        cfg = CITY_CONFIG.get(city_code)
+        if not cfg:
+            return None
+        station_id = cfg.get("nws_station")
+        if not station_id:
+            return None
+
+        try:
+            # Aviation Weather Center API — returns both METAR and SPECI
+            url = "https://aviationweather.gov/api/data/metar"
+            params = {
+                "ids": station_id,
+                "format": "json",
+                "hours": hours,
+            }
+            resp = self._thread_session.get(url, params=params, timeout=15)
+            if resp.status_code != 200:
+                log.debug(f"AWC METAR API returned {resp.status_code} for {station_id}")
+                return None
+
+            reports = resp.json()
+            if not reports or not isinstance(reports, list):
+                return None
+
+            daily_temps: Dict[str, Dict] = {}
+            speci_count = 0
+            metar_count = 0
+
+            for report in reports:
+                # AWC returns temperature in Celsius
+                temp_c = report.get("temp")
+                if temp_c is None:
+                    continue
+
+                temp_f = round(temp_c * 9 / 5 + 32)
+
+                # Sanity check
+                if temp_f < -50 or temp_f > 150:
+                    continue
+
+                # Parse observation time
+                obs_time_str = report.get("obsTime") or report.get("reportTime", "")
+                if not obs_time_str:
+                    continue
+
+                # Extract date
+                date_str = obs_time_str[:10] if len(obs_time_str) >= 10 else None
+                if not date_str:
+                    continue
+
+                # Track METAR vs SPECI
+                raw = report.get("rawOb", "")
+                if "SPECI" in raw or report.get("reportType") == "SPECI":
+                    speci_count += 1
+                else:
+                    metar_count += 1
+
+                # Aggregate into daily max/min
+                if date_str not in daily_temps:
+                    daily_temps[date_str] = {
+                        "max": float(temp_f), "min": float(temp_f),
+                        "obs_count": 1, "speci_count": 0,
+                    }
+                else:
+                    daily_temps[date_str]["obs_count"] += 1
+                    if temp_f > daily_temps[date_str]["max"]:
+                        daily_temps[date_str]["max"] = float(temp_f)
+                    if temp_f < daily_temps[date_str]["min"]:
+                        daily_temps[date_str]["min"] = float(temp_f)
+
+                if "SPECI" in raw or report.get("reportType") == "SPECI":
+                    daily_temps[date_str]["speci_count"] = daily_temps[date_str].get("speci_count", 0) + 1
+
+            if daily_temps:
+                log.info(
+                    f"  AWC METAR/SPECI: {station_id} — {metar_count} METARs + "
+                    f"{speci_count} SPECIs across {len(daily_temps)} day(s)"
+                )
+
+            return daily_temps if daily_temps else None
+
+        except Exception as e:
+            log.debug(f"AWC METAR/SPECI fetch failed for {city_code}: {e}")
+            return None
+
     def get_nws_cli_report(self, city_code: str,
                             target_date: str = None) -> Optional[Dict]:
         """
@@ -2366,66 +2532,61 @@ class StatisticalEngine:
         """
         Combine multiple probability estimates into a single model P(YES).
 
-        Forecast-dominant weighting: live forecast sources (NWS, GFS, VC, multi-model)
-        get higher collective weight than historical climatology (GEV). GEV is
-        unconditional 30-year probability that doesn't account for today's observed
-        conditions, so it must not dominate when multiple live forecasts are available.
+        LIVE-DATA-DOMINANT weighting: current forecast sources (NWS, GFS ensemble,
+        VC, multi-model, NWS hourly) are the primary inputs. GEV 30-year historical
+        climatology is REFERENCE ONLY — it provides context but does not influence
+        the combined probability used for lock decisions.
+
+        GEV answers: "historically, how often does city X reach temp Y in month Z?"
+        That's useful context but irrelevant when we have 6+ live forecast sources
+        telling us what will happen TODAY. We're making intraday decisions based on
+        current conditions, not 30-year averages.
 
         Args:
-            gev_p_yes: GEV tail probability from historical data.
-            mc_p_yes: Monte Carlo probability from ensemble forecasts.
+            gev_p_yes: GEV tail probability from historical data (REFERENCE ONLY).
+            mc_p_yes: Monte Carlo probability from GFS ensemble forecasts.
             nws_p_yes: Estimated P(YES) from NWS point forecast (can be None).
             vc_p_yes: Estimated P(YES) from Visual Crossing forecast (can be None).
             nws_hourly_p_yes: Estimated P(YES) from NWS hourly gridpoint forecast (can be None).
             multi_model_p_yes: Estimated P(YES) from multi-model consensus (can be None).
 
         Returns:
-            Weighted combined P(YES).
+            Weighted combined P(YES) from LIVE sources only.
         """
         estimates = []
         weights = []
 
-        # Count how many live forecast sources are available — the more live data
-        # we have, the less we should rely on unconditional historical climatology
-        live_source_count = sum(1 for s in [mc_p_yes, nws_p_yes, vc_p_yes,
-                                             nws_hourly_p_yes, multi_model_p_yes]
-                                if s is not None)
+        # GEV historical — REFERENCE ONLY. Logged for context but excluded from
+        # the weighted combination. GEV is an unconditional 30-year climatological
+        # probability that doesn't account for today's weather pattern, current
+        # observations, or the specific forecast for this day. Including it in the
+        # weighted average pulls model_p_yes toward the historical base rate,
+        # blocking locks that live data confirms as guaranteed.
+        # (GEV is still used independently for informational logging upstream.)
 
-        # GEV historical — unconditional climatology (not conditioned on today's obs).
-        # Downweight when live forecasts are available: 3.0 with no live data,
-        # 1.5 with 1-2 sources, 1.0 with 3+ sources.
-        if live_source_count >= 3:
-            gev_weight = 1.0
-        elif live_source_count >= 1:
-            gev_weight = 1.5
-        else:
-            gev_weight = 3.0
-        estimates.append(gev_p_yes)
-        weights.append(gev_weight)
-
-        # Ensemble Monte Carlo — moderate weight
+        # Ensemble Monte Carlo — high weight (31-member GFS ensemble, current run)
         estimates.append(mc_p_yes)
-        weights.append(2.0)
+        weights.append(2.5)
 
-        # NWS hourly gridpoint forecast — high weight (most granular, tightest uncertainty)
+        # NWS hourly gridpoint forecast — highest weight (most granular, tightest uncertainty)
         if nws_hourly_p_yes is not None:
             estimates.append(nws_hourly_p_yes)
-            weights.append(2.5)
+            weights.append(3.0)
 
-        # NWS point forecast — lower weight but authoritative
+        # NWS point forecast — authoritative (this is what NWS officially publishes)
         if nws_p_yes is not None:
             estimates.append(nws_p_yes)
-            weights.append(1.5)
+            weights.append(2.0)
 
-        # Visual Crossing — independent cross-check
+        # Visual Crossing — independent cross-check (different model/data source)
         if vc_p_yes is not None:
             estimates.append(vc_p_yes)
-            weights.append(1.0)
+            weights.append(1.5)
 
-        # Multi-model consensus (GFS, ICON, GEM) — moderate-low weight
+        # Multi-model consensus (GFS, ECMWF, ICON, GEM, JMA, UKMO, best_match)
         if multi_model_p_yes is not None:
             estimates.append(multi_model_p_yes)
-            weights.append(1.5)
+            weights.append(2.0)
 
         estimates = np.array(estimates, dtype=float)
         weights = np.array(weights, dtype=float)
@@ -2589,6 +2750,12 @@ class MarketScanner:
         # Skip markets where NO is too cheap to be actionable.
         # NO <= 5c: market already agrees YES is near-certain — no liquidity, no edge.
         if no_price_cents < MIN_NO_PRICE_CENTS:
+            return None
+
+        # Skip markets where NO is too expensive to be profitable.
+        # NO >= 99c: only 1c profit per contract — Kalshi fees eat any gain.
+        # Also skip NO > MAX_NO_BUY_PRICE_CENTS (98c).
+        if no_price_cents > MAX_NO_BUY_PRICE_CENTS:
             return None
 
         # Extract volume
@@ -3260,11 +3427,17 @@ class DeepAnalysisEngine:
         Fetch all forecast data for a city in parallel. Returns a cache dict
         that can be shared across all candidates for this city.
 
-        Includes CLI (NWS Daily Climate Report) — the EXACT source Kalshi uses
-        for settlement. CLI for today may have a preliminary version available;
-        CLI for yesterday is the final settlement record. Both are fetched to:
-          1. Cross-validate our live station observations against the official record
-          2. Detect obs-vs-CLI divergence that could cause lock failures
+        Data sources (fetched in parallel):
+          - NWS point forecast (today/tonight/tomorrow)
+          - NWS hourly gridpoint forecast (next 48h)
+          - NWS station observations (METAR, last 24h)
+          - NWS latest observation (most recent METAR or SPECI)
+          - AWC METAR/SPECI (Aviation Weather Center, last 6h — includes
+            SPECI special observations issued on condition changes)
+          - Visual Crossing forecast (independent cross-check)
+          - Open-Meteo 7 models (GFS, ECMWF, ICON, GEM, JMA, UKMO)
+          - GFS 31-member ensemble
+          - NWS CLI reports (Kalshi settlement source) for today + yesterday
         """
         today_str = datetime.date.today().isoformat()
         yesterday_str = (datetime.date.today() - datetime.timedelta(days=1)).isoformat()
@@ -3277,6 +3450,12 @@ class DeepAnalysisEngine:
 
         def fetch_obs():
             return self.weather.get_nws_station_observations(city_code, hours=24)
+
+        def fetch_latest_obs():
+            return self.weather.get_latest_observation(city_code)
+
+        def fetch_awc_speci():
+            return self.weather.get_aviation_metar_speci(city_code, hours=6)
 
         def fetch_vc():
             return self.weather.get_visual_crossing_forecast(city_code)
@@ -3293,20 +3472,67 @@ class DeepAnalysisEngine:
         def fetch_cli_yesterday():
             return self.weather.get_nws_cli_report(city_code, target_date=yesterday_str)
 
-        with concurrent.futures.ThreadPoolExecutor(max_workers=8) as pool:
+        with concurrent.futures.ThreadPoolExecutor(max_workers=10) as pool:
             f_nws = pool.submit(fetch_nws)
             f_hourly = pool.submit(fetch_hourly)
             f_obs = pool.submit(fetch_obs)
+            f_latest = pool.submit(fetch_latest_obs)
+            f_awc = pool.submit(fetch_awc_speci)
             f_vc = pool.submit(fetch_vc)
             f_multi = pool.submit(fetch_multi)
             f_ensemble = pool.submit(fetch_ensemble)
             f_cli_today = pool.submit(fetch_cli_today)
             f_cli_yesterday = pool.submit(fetch_cli_yesterday)
 
+            obs_result = f_obs.result()
+            latest_result = f_latest.result()
+            awc_result = f_awc.result()
+
+            # Merge AWC SPECI data into station observations for richer coverage.
+            # AWC captures SPECI reports between routine hourly METARs, giving us
+            # sub-hourly data points during rapid temperature changes.
+            if obs_result and awc_result:
+                for date_str, awc_day in awc_result.items():
+                    if date_str in obs_result:
+                        nws_day = obs_result[date_str]
+                        # Update max/min if AWC captured a more extreme reading
+                        if awc_day["max"] > nws_day["max"]:
+                            nws_day["max"] = awc_day["max"]
+                            log.info(f"  AWC SPECI raised daily max to {awc_day['max']}°F for {date_str}")
+                        if awc_day["min"] < nws_day["min"]:
+                            nws_day["min"] = awc_day["min"]
+                            log.info(f"  AWC SPECI lowered daily min to {awc_day['min']}°F for {date_str}")
+                        # Add SPECI readings to observation count
+                        speci_extra = awc_day.get("speci_count", 0)
+                        if speci_extra > 0:
+                            nws_day["obs_count"] = nws_day.get("obs_count", 0) + speci_extra
+                    else:
+                        # AWC has data for a date NWS missed
+                        obs_result[date_str] = awc_day
+            elif awc_result and not obs_result:
+                obs_result = awc_result
+
+            # Merge latest single observation — catches very recent SPECI
+            if latest_result and obs_result:
+                latest_temp = latest_result["temp_f"]
+                latest_ts = latest_result["timestamp"]
+                date_str = latest_ts[:10] if len(latest_ts) >= 10 else None
+                if date_str and date_str in obs_result:
+                    day = obs_result[date_str]
+                    if latest_temp > day["max"]:
+                        day["max"] = float(latest_temp)
+                    if latest_temp < day["min"]:
+                        day["min"] = float(latest_temp)
+                    # Latest obs proves data is fresh — clear stale flag
+                    age_min = latest_result.get("age_minutes")
+                    if age_min is not None and age_min < 120:
+                        day["stale"] = False
+
             return {
                 "nws": f_nws.result(),
                 "hourly": f_hourly.result(),
-                "observations": f_obs.result(),
+                "observations": obs_result,
+                "latest_obs": latest_result,
                 "vc": f_vc.result(),
                 "multi_model": f_multi.result(),
                 "ensemble": f_ensemble.result(),
@@ -3370,15 +3596,26 @@ class DeepAnalysisEngine:
                 # Select the correct observation based on market metric:
                 # HIGH markets use the daily max, LOW markets use the daily min
                 observed_max = day_obs["max"] if metric == "high" else day_obs["min"]
-                # For LOW markets: if the station has sparse observations, the
-                # recorded min may be much higher than the true min (sensor offline
-                # during coldest hours). Do NOT trust the min for lock decisions.
+                # For LOW markets: sparse obs guard with daytime exception.
+                # If few readings, the min may be too high (coldest hour missed).
+                # BUT if it's past the coolest hours (daytime, temp rising) and
+                # we have at least 4 readings, the min is reliable.
                 if metric == "low" and day_obs.get("obs_count", 0) < 12:
-                    log.warning(
-                        f"  Discarding sparse obs min={observed_max}°F for {target_date_str} "
-                        f"({day_obs.get('obs_count', 0)} readings < 12 required)"
-                    )
-                    observed_max = None
+                    current_hour = get_city_local_hour(candidate["city_code"])
+                    min_hour = get_min_cooling_hour(candidate["city_code"])
+                    past_coolest = current_hour > min_hour + 2  # 2h past dawn
+                    if past_coolest and day_obs.get("obs_count", 0) >= 4:
+                        log.info(
+                            f"  Sparse obs ({day_obs.get('obs_count')} readings) but past "
+                            f"coolest hour — accepting min={observed_max}°F for {target_date_str}"
+                        )
+                    else:
+                        log.warning(
+                            f"  Discarding sparse obs min={observed_max}°F for {target_date_str} "
+                            f"({day_obs.get('obs_count', 0)} readings < 12 required, "
+                            f"and still in/near cooling window)"
+                        )
+                        observed_max = None
                 # Reject stale observations for lock decisions — a 3+ hour old
                 # "daily max" is missing the afternoon peak, and a stale "daily min"
                 # may be from before the coldest overnight hour.
@@ -3950,9 +4187,22 @@ class DeepAnalysisEngine:
                 day_obs = observations.get(target_date_str)
                 if day_obs is not None:
                     observed_max = day_obs["max"] if metric == "high" else day_obs["min"]
-                    # Discard sparse LOW mins (sensor offline during coldest hours)
+                    # Sparse LOW obs guard: if few readings, the recorded min may be
+                    # too high because the coldest hour was missed. HOWEVER, if it's
+                    # past the minimum cooling hour (daytime, temp is rising) AND
+                    # we have at least a few readings, the min is reliable because
+                    # the overnight cooling period is over.
                     if metric == "low" and day_obs.get("obs_count", 0) < 12:
-                        observed_max = None
+                        current_hour = get_city_local_hour(city_code)
+                        min_hour = get_min_cooling_hour(city_code)
+                        past_coolest = current_hour > min_hour + 2  # 2h past dawn
+                        if past_coolest and day_obs.get("obs_count", 0) >= 4:
+                            log.info(
+                                f"  Sparse obs ({day_obs.get('obs_count')} readings) but past "
+                                f"coolest hour ({min_hour}+2) — accepting min={observed_max}°F"
+                            )
+                        else:
+                            observed_max = None
 
         if observed_max is not None:
             obs_label = "max" if metric == "high" else "min"
@@ -3967,20 +4217,26 @@ class DeepAnalysisEngine:
                 return analysis
             # If observed LOW is already ABOVE threshold, YES outcome is impossible
             # for "below" markets — the low has already been recorded above the strike.
+            # In striker mode: DON'T short-circuit — let this flow through to the
+            # striker gate so it can properly evaluate as an OBSERVED lock and
+            # set projected_win_pct=100.0% (not 99.9%).
             if direction == "below" and observed_max > threshold:
                 gap = observed_max - threshold
-                log.warning(f"  OBSERVED LOW {observed_max}°F ALREADY ABOVE threshold "
-                            f"{threshold}°F by {gap:.1f}°F — P(YES) ≈ 0%")
-                analysis["observed_max"] = observed_max
-                analysis["model_p_yes"] = 0.001
-                analysis["model_p_no"] = 0.999
-                analysis["projected_win_pct"] = 99.9
-                analysis["recommendation"] = "SKIP"
-                analysis["rejection_reason"] = (
-                    f"Observed low {observed_max}°F already > threshold {threshold}°F — "
-                    f"YES outcome near-impossible"
-                )
-                return analysis
+                log.info(f"  OBSERVED LOW {observed_max}°F ALREADY ABOVE threshold "
+                         f"{threshold}°F by {gap:.1f}°F — strong NO candidate")
+                if TRADE_MODE != "striker":
+                    analysis["observed_max"] = observed_max
+                    analysis["model_p_yes"] = 0.001
+                    analysis["model_p_no"] = 0.999
+                    analysis["projected_win_pct"] = 99.9
+                    analysis["recommendation"] = "SKIP"
+                    analysis["rejection_reason"] = (
+                        f"Observed low {observed_max}°F already > threshold {threshold}°F — "
+                        f"YES outcome near-impossible"
+                    )
+                    return analysis
+                # Striker mode: continue to full analysis → striker gate will
+                # pick this up as an OBSERVED lock with 100% win probability
 
         analysis["observed_max"] = observed_max
         analysis["obs_stale"] = prefetched.get("obs_stale", False) if prefetched else False
@@ -4423,13 +4679,20 @@ class DeepAnalysisEngine:
             min_settlement_sources = 4 if is_future else 3
 
             if len(source_gaps) >= min_settlement_sources:
-                if model_p_yes < 0.005 and p_upper < 0.02:
+                # Settlement lock condition: model_p_yes (from LIVE sources only,
+                # GEV excluded) must be < 0.5%. Bootstrap/GEV upper bound is
+                # logged for reference but does NOT gate the lock — it's a
+                # 30-year unconditional probability that can't veto current
+                # live data consensus.
+                if model_p_yes < 0.005:
                     lock_type = "SETTLEMENT"
                     lock_reason = (
                         f"ALL sources confirm impossibility: [{', '.join(source_gaps)}] "
                         f"({len(source_gaps)}/{min_settlement_sources} required"
                         f"{', FUTURE DATE' if is_future else ''}). "
-                        f"Model P(YES)={model_p_yes:.4%}, bootstrap upper={p_upper:.4%}. "
+                        f"Model P(YES)={model_p_yes:.4%} (live sources). "
+                        f"GEV reference: P(YES)={analysis.get('gev_p_yes', 0):.4%}, "
+                        f"bootstrap upper={p_upper:.4%}. "
                         f"Strike {threshold}°F is unreachable."
                     )
                     log.info(f"  SETTLEMENT LOCK: {lock_reason}")
@@ -4676,10 +4939,11 @@ class DeepAnalysisEngine:
         if vc_p is not None and vc_p < 0.01:
             sources.append(f"VC(p={vc_p:.4f})")
 
-        # 5. GEV historical distribution
-        gev_p = analysis.get("gev_p_yes")
-        if gev_p is not None and gev_p < 0.01:
-            sources.append(f"GEV(p={gev_p:.4f})")
+        # 5. GEV historical distribution (REFERENCE — logged but not counted
+        # as a corroborating source. GEV is a 30-year unconditional average
+        # that doesn't reflect today's specific weather pattern.)
+        # Live sources above (OBS, NWS_HR, NWS, VC, MC, MULTI, CLI) are
+        # the real corroboration.
 
         # 6. Monte Carlo ensemble
         mc_p = analysis.get("mc_p_yes")
@@ -4856,20 +5120,27 @@ class DeepAnalysisEngine:
                 "detail": f"Insufficient models ({multi_count} < 3)"
             }
 
-        # ─── SIMULATION 5: HISTORICAL GEV TAIL ───
+        # ─── SIMULATION 5: HISTORICAL GEV TAIL (REFERENCE ONLY) ───
+        # GEV 30-year historical probability is logged for context but does NOT
+        # veto locks. It answers "historically, how often does this happen?" —
+        # which is irrelevant when live data confirms what IS happening today.
+        # The 4 live simulations above (physics, NWS hourly, ensemble, multi-model)
+        # are the actual verification; GEV is a reference data point.
         gev_p = analysis.get("gev_p_yes")
         p_upper = analysis.get("bootstrap_p_upper", 1.0)
         if gev_p is not None:
-            # Use the UPPER bound of bootstrap CI — most conservative
-            passes = p_upper < 0.02
+            gev_ok = p_upper < 0.02
             simulations["historical_gev"] = {
                 "gev_p_yes": gev_p,
                 "bootstrap_upper": p_upper,
-                "passes": passes,
-                "detail": f"GEV P(YES)={gev_p:.4%}, bootstrap upper={p_upper:.4%}"
+                "passes": None,  # Advisory only — never vetoes
+                "detail": f"GEV P(YES)={gev_p:.4%}, bootstrap upper={p_upper:.4%} [REFERENCE]"
             }
-            if not passes:
-                vetoes.append(f"GEV: bootstrap upper P(YES)={p_upper:.2%} (>= 2%)")
+            if not gev_ok:
+                log.info(
+                    f"  GEV REFERENCE: 30-year P(YES)={gev_p:.2%}, bootstrap upper={p_upper:.2%} "
+                    f"(historical context only — does not veto live data)"
+                )
         else:
             simulations["historical_gev"] = {"passes": None, "detail": "No GEV data"}
 
@@ -4886,7 +5157,49 @@ class DeepAnalysisEngine:
             log.info(f"  │ {status} {name}: {result['detail']}")
         log.info(f"  └{'─' * 50}")
 
-        # ALL simulations that ran must pass. Any veto = reject.
+        # OBSERVED locks have special verification rules:
+        # When the station has ALREADY RECORDED a temp that proves the outcome
+        # (e.g., today's low is 77°F and strike is 63°F), forecast-based
+        # simulations (NWS hourly, ensemble, multi-model, GEV) are computing
+        # UNCONDITIONAL probabilities that don't account for what's already
+        # happened. Only the PHYSICS ENVELOPE (which starts from the actual
+        # observation) is a valid check — it verifies that the temp can't
+        # physically reverse course and reach the strike.
+        #
+        # For OBSERVED locks: physics envelope MUST pass. Other simulations
+        # are logged for transparency but cannot veto ground truth.
+        if lock_type == "OBSERVED":
+            physics_sim = simulations.get("physics_envelope", {})
+            if physics_sim.get("passes") is False:
+                return {
+                    "verified": False,
+                    "reason": "PHYSICS ENVELOPE vetoes OBSERVED lock — temp could still reach strike",
+                    "summary": "",
+                    "simulations": simulations,
+                }
+            if physics_sim.get("passes") is None:
+                return {
+                    "verified": False,
+                    "reason": "OBSERVED lock requires physics envelope verification but no obs data available",
+                    "summary": "",
+                    "simulations": simulations,
+                }
+            # Physics passes — override forecast-based vetoes
+            overridden = [v for v in vetoes if not v.startswith("PHYSICS")]
+            if overridden:
+                log.info(
+                    f"  OBSERVED LOCK: Overriding {len(overridden)} forecast-based veto(s) — "
+                    f"live observation supersedes prior forecasts: [{'; '.join(overridden)}]"
+                )
+            return {
+                "verified": True,
+                "reason": "OBSERVED lock verified via physics envelope (ground truth)",
+                "summary": f"{len(passed)}/{len(ran)} sims passed, physics envelope confirmed",
+                "simulations": simulations,
+            }
+
+        # For PHYSICS and SETTLEMENT locks: ALL simulations that ran must pass.
+        # Any veto = reject.
         if vetoes:
             return {
                 "verified": False,
@@ -5127,10 +5440,14 @@ class TradeExecutor:
                 day_obs = fresh_obs.get(target_date_str)
                 if day_obs is not None:
                     fresh_temp = day_obs["max"] if metric == "high" else day_obs["min"]
-                    # For LOW markets, discard sparse obs (same guard as analysis)
+                    # For LOW markets: sparse guard with daytime exception
                     obs_count = day_obs.get("obs_count", 0)
                     if metric == "low" and obs_count < 12:
-                        fresh_temp = None
+                        current_hour = get_city_local_hour(city_code)
+                        min_hour = get_min_cooling_hour(city_code)
+                        past_coolest = current_hour > min_hour + 2
+                        if not (past_coolest and obs_count >= 4):
+                            fresh_temp = None
 
                     if fresh_temp is not None:
                         # Re-run the physics check with fresh data
@@ -6698,9 +7015,9 @@ class WinterSoldier:
             brief_candidates = [a for a in analyses if a.get("projected_win_pct") is not None]
             pre_filter_count = len(brief_candidates)
 
-            # Filter 1: Remove NO < 6c (market already agrees, no edge to capture)
+            # Filter 1: Remove NO < 6c (no edge) and NO > 98c (no profit after fees)
             price_filtered = [a for a in brief_candidates
-                              if a.get("no_price_cents", 0) >= MIN_NO_PRICE_CENTS]
+                              if MIN_NO_PRICE_CENTS <= (a.get("no_price_cents", 0) or 0) <= MAX_NO_BUY_PRICE_CENTS]
             price_removed = pre_filter_count - len(price_filtered)
 
             # Filter 2: Remove blacklisted tickers
