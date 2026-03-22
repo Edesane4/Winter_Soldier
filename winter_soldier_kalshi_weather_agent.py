@@ -1069,13 +1069,20 @@ class KalshiAPIClient:
 
     def get_balance(self) -> int:
         """
-        Get current account balance in cents.
+        Get current AVAILABLE account balance in cents.
+
+        Uses 'available_balance' (spendable cash not locked in resting orders)
+        rather than 'balance' (total including locked funds). This prevents
+        the agent from trying to spend money already committed to unfilled
+        limit orders.
 
         Returns:
-            Balance in cents (integer). Divide by 100 for dollars.
+            Available balance in cents (integer). Divide by 100 for dollars.
         """
         result = self._request("GET", "/portfolio/balance")
-        return result.get("balance", 0)
+        # Prefer available_balance (spendable) over balance (total including locked).
+        # Fall back to balance if available_balance not present (older API versions).
+        return result.get("available_balance", result.get("balance", 0))
 
     def get_positions(self) -> List[Dict]:
         """Get all current open positions with pagination."""
@@ -5485,17 +5492,32 @@ class TradeExecutor:
                     return None
                 log.warning("  Could not re-fetch observations. Proceeding with PHYSICS/SETTLEMENT lock.")
 
-        # --- Fetch full NO orderbook ---
+        # --- Fetch orderbook and compute NO ask prices ---
+        # CRITICAL: Kalshi's orderbook returns BIDS only (not asks).
+        # - yes_dollars = YES bids (people wanting to BUY YES)
+        # - no_dollars = NO bids (people wanting to BUY NO)
+        #
+        # To BUY NO, we need to look at YES BIDS and invert:
+        #   A YES bid at X cents = a NO ask at (100 - X) cents.
+        #   If someone bids YES at 3c, we can buy NO at 97c (= 100 - 3).
+        #
+        # The no_dollars side shows what people will PAY for NO, not what
+        # it costs US to buy NO. Reading no_dollars directly caused the
+        # agent to place orders at 2c instead of 97c.
         try:
             ob = self.kalshi.get_market_orderbook(ticker, depth=20)
-            raw_levels = ob.get("no", [])
-            # Validate format: must be list of [price, qty] pairs
+            yes_bids = ob.get("yes", [])
+            # Convert YES bids → NO ask prices: NO cost = 100 - YES bid price
             no_levels = []
-            if isinstance(raw_levels, list):
-                for level in raw_levels:
+            if isinstance(yes_bids, list):
+                for level in yes_bids:
                     if isinstance(level, (list, tuple)) and len(level) >= 2:
                         try:
-                            no_levels.append((int(level[0]), int(level[1])))
+                            yes_bid_price = int(level[0])
+                            qty = int(level[1])
+                            no_ask_price = 100 - yes_bid_price
+                            if 1 <= no_ask_price <= 99 and qty > 0:
+                                no_levels.append((no_ask_price, qty))
                         except (ValueError, TypeError):
                             continue
         except Exception as e:
@@ -5551,10 +5573,17 @@ class TradeExecutor:
                 total_contracts += contracts
                 total_cost += cost_cents
                 total_guaranteed_profit += level_profit
-                # Re-read balance after each fill (reflects actual state)
+                # Re-read AVAILABLE balance after each fill
                 balance_cents = self.kalshi.get_balance()
+                consecutive_failures = 0
             else:
-                log.warning(f"  Level @ {price_cents}c failed — continuing sweep")
+                consecutive_failures = getattr(self, '_sweep_failures', 0) + 1
+                self._sweep_failures = consecutive_failures
+                if consecutive_failures >= 2:
+                    # Two consecutive failures = likely out of funds, stop sweeping
+                    log.warning(f"  {consecutive_failures} consecutive failures — stopping sweep (likely insufficient balance)")
+                    break
+                log.warning(f"  Level @ {price_cents}c failed — trying next level")
 
         if total_contracts == 0:
             log.warning("  ABORT: No contracts filled across any level")
