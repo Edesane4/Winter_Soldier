@@ -2366,66 +2366,61 @@ class StatisticalEngine:
         """
         Combine multiple probability estimates into a single model P(YES).
 
-        Forecast-dominant weighting: live forecast sources (NWS, GFS, VC, multi-model)
-        get higher collective weight than historical climatology (GEV). GEV is
-        unconditional 30-year probability that doesn't account for today's observed
-        conditions, so it must not dominate when multiple live forecasts are available.
+        LIVE-DATA-DOMINANT weighting: current forecast sources (NWS, GFS ensemble,
+        VC, multi-model, NWS hourly) are the primary inputs. GEV 30-year historical
+        climatology is REFERENCE ONLY — it provides context but does not influence
+        the combined probability used for lock decisions.
+
+        GEV answers: "historically, how often does city X reach temp Y in month Z?"
+        That's useful context but irrelevant when we have 6+ live forecast sources
+        telling us what will happen TODAY. We're making intraday decisions based on
+        current conditions, not 30-year averages.
 
         Args:
-            gev_p_yes: GEV tail probability from historical data.
-            mc_p_yes: Monte Carlo probability from ensemble forecasts.
+            gev_p_yes: GEV tail probability from historical data (REFERENCE ONLY).
+            mc_p_yes: Monte Carlo probability from GFS ensemble forecasts.
             nws_p_yes: Estimated P(YES) from NWS point forecast (can be None).
             vc_p_yes: Estimated P(YES) from Visual Crossing forecast (can be None).
             nws_hourly_p_yes: Estimated P(YES) from NWS hourly gridpoint forecast (can be None).
             multi_model_p_yes: Estimated P(YES) from multi-model consensus (can be None).
 
         Returns:
-            Weighted combined P(YES).
+            Weighted combined P(YES) from LIVE sources only.
         """
         estimates = []
         weights = []
 
-        # Count how many live forecast sources are available — the more live data
-        # we have, the less we should rely on unconditional historical climatology
-        live_source_count = sum(1 for s in [mc_p_yes, nws_p_yes, vc_p_yes,
-                                             nws_hourly_p_yes, multi_model_p_yes]
-                                if s is not None)
+        # GEV historical — REFERENCE ONLY. Logged for context but excluded from
+        # the weighted combination. GEV is an unconditional 30-year climatological
+        # probability that doesn't account for today's weather pattern, current
+        # observations, or the specific forecast for this day. Including it in the
+        # weighted average pulls model_p_yes toward the historical base rate,
+        # blocking locks that live data confirms as guaranteed.
+        # (GEV is still used independently for informational logging upstream.)
 
-        # GEV historical — unconditional climatology (not conditioned on today's obs).
-        # Downweight when live forecasts are available: 3.0 with no live data,
-        # 1.5 with 1-2 sources, 1.0 with 3+ sources.
-        if live_source_count >= 3:
-            gev_weight = 1.0
-        elif live_source_count >= 1:
-            gev_weight = 1.5
-        else:
-            gev_weight = 3.0
-        estimates.append(gev_p_yes)
-        weights.append(gev_weight)
-
-        # Ensemble Monte Carlo — moderate weight
+        # Ensemble Monte Carlo — high weight (31-member GFS ensemble, current run)
         estimates.append(mc_p_yes)
-        weights.append(2.0)
+        weights.append(2.5)
 
-        # NWS hourly gridpoint forecast — high weight (most granular, tightest uncertainty)
+        # NWS hourly gridpoint forecast — highest weight (most granular, tightest uncertainty)
         if nws_hourly_p_yes is not None:
             estimates.append(nws_hourly_p_yes)
-            weights.append(2.5)
+            weights.append(3.0)
 
-        # NWS point forecast — lower weight but authoritative
+        # NWS point forecast — authoritative (this is what NWS officially publishes)
         if nws_p_yes is not None:
             estimates.append(nws_p_yes)
-            weights.append(1.5)
+            weights.append(2.0)
 
-        # Visual Crossing — independent cross-check
+        # Visual Crossing — independent cross-check (different model/data source)
         if vc_p_yes is not None:
             estimates.append(vc_p_yes)
-            weights.append(1.0)
+            weights.append(1.5)
 
-        # Multi-model consensus (GFS, ICON, GEM) — moderate-low weight
+        # Multi-model consensus (GFS, ECMWF, ICON, GEM, JMA, UKMO, best_match)
         if multi_model_p_yes is not None:
             estimates.append(multi_model_p_yes)
-            weights.append(1.5)
+            weights.append(2.0)
 
         estimates = np.array(estimates, dtype=float)
         weights = np.array(weights, dtype=float)
@@ -4459,13 +4454,20 @@ class DeepAnalysisEngine:
             min_settlement_sources = 4 if is_future else 3
 
             if len(source_gaps) >= min_settlement_sources:
-                if model_p_yes < 0.005 and p_upper < 0.02:
+                # Settlement lock condition: model_p_yes (from LIVE sources only,
+                # GEV excluded) must be < 0.5%. Bootstrap/GEV upper bound is
+                # logged for reference but does NOT gate the lock — it's a
+                # 30-year unconditional probability that can't veto current
+                # live data consensus.
+                if model_p_yes < 0.005:
                     lock_type = "SETTLEMENT"
                     lock_reason = (
                         f"ALL sources confirm impossibility: [{', '.join(source_gaps)}] "
                         f"({len(source_gaps)}/{min_settlement_sources} required"
                         f"{', FUTURE DATE' if is_future else ''}). "
-                        f"Model P(YES)={model_p_yes:.4%}, bootstrap upper={p_upper:.4%}. "
+                        f"Model P(YES)={model_p_yes:.4%} (live sources). "
+                        f"GEV reference: P(YES)={analysis.get('gev_p_yes', 0):.4%}, "
+                        f"bootstrap upper={p_upper:.4%}. "
                         f"Strike {threshold}°F is unreachable."
                     )
                     log.info(f"  SETTLEMENT LOCK: {lock_reason}")
@@ -4712,10 +4714,11 @@ class DeepAnalysisEngine:
         if vc_p is not None and vc_p < 0.01:
             sources.append(f"VC(p={vc_p:.4f})")
 
-        # 5. GEV historical distribution
-        gev_p = analysis.get("gev_p_yes")
-        if gev_p is not None and gev_p < 0.01:
-            sources.append(f"GEV(p={gev_p:.4f})")
+        # 5. GEV historical distribution (REFERENCE — logged but not counted
+        # as a corroborating source. GEV is a 30-year unconditional average
+        # that doesn't reflect today's specific weather pattern.)
+        # Live sources above (OBS, NWS_HR, NWS, VC, MC, MULTI, CLI) are
+        # the real corroboration.
 
         # 6. Monte Carlo ensemble
         mc_p = analysis.get("mc_p_yes")
@@ -4892,20 +4895,27 @@ class DeepAnalysisEngine:
                 "detail": f"Insufficient models ({multi_count} < 3)"
             }
 
-        # ─── SIMULATION 5: HISTORICAL GEV TAIL ───
+        # ─── SIMULATION 5: HISTORICAL GEV TAIL (REFERENCE ONLY) ───
+        # GEV 30-year historical probability is logged for context but does NOT
+        # veto locks. It answers "historically, how often does this happen?" —
+        # which is irrelevant when live data confirms what IS happening today.
+        # The 4 live simulations above (physics, NWS hourly, ensemble, multi-model)
+        # are the actual verification; GEV is a reference data point.
         gev_p = analysis.get("gev_p_yes")
         p_upper = analysis.get("bootstrap_p_upper", 1.0)
         if gev_p is not None:
-            # Use the UPPER bound of bootstrap CI — most conservative
-            passes = p_upper < 0.02
+            gev_ok = p_upper < 0.02
             simulations["historical_gev"] = {
                 "gev_p_yes": gev_p,
                 "bootstrap_upper": p_upper,
-                "passes": passes,
-                "detail": f"GEV P(YES)={gev_p:.4%}, bootstrap upper={p_upper:.4%}"
+                "passes": None,  # Advisory only — never vetoes
+                "detail": f"GEV P(YES)={gev_p:.4%}, bootstrap upper={p_upper:.4%} [REFERENCE]"
             }
-            if not passes:
-                vetoes.append(f"GEV: bootstrap upper P(YES)={p_upper:.2%} (>= 2%)")
+            if not gev_ok:
+                log.info(
+                    f"  GEV REFERENCE: 30-year P(YES)={gev_p:.2%}, bootstrap upper={p_upper:.2%} "
+                    f"(historical context only — does not veto live data)"
+                )
         else:
             simulations["historical_gev"] = {"passes": None, "detail": "No GEV data"}
 
