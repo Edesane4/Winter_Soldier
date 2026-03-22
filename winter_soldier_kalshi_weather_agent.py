@@ -3003,7 +3003,7 @@ class DeepAnalysisEngine:
             return self.weather.get_visual_crossing_forecast(city_code)
 
         def fetch_multi():
-            return self.weather.get_multi_model_forecast(city_code, None)
+            return self.weather.get_multi_model_forecast(city_code, today_str)
 
         def fetch_ensemble():
             return self.weather.get_ensemble_forecast(city_code)
@@ -3750,7 +3750,17 @@ class DeepAnalysisEngine:
         analysis["vc_p_yes"] = vc_p_yes
 
         # --- Step 5a: Multi-Model Forecast (compute BEFORE combined probability) ---
-        multi_model = prefetched["multi_model"] if prefetched else self.weather.get_multi_model_forecast(city_code, target_date_str)
+        # Prefetched multi_model is keyed to today's date. If this candidate targets
+        # a future date, re-fetch with the correct target_date to avoid using today's
+        # forecast temps for a different day.
+        multi_model = None
+        if prefetched and prefetched.get("multi_model"):
+            if target_date_str == datetime.date.today().isoformat():
+                multi_model = prefetched["multi_model"]
+            else:
+                multi_model = self.weather.get_multi_model_forecast(city_code, target_date_str)
+        elif not prefetched:
+            multi_model = self.weather.get_multi_model_forecast(city_code, target_date_str)
         multi_model_p_yes = None
         if multi_model:
             model_temps = [f.get(metric) for f in multi_model.values() if f.get(metric) is not None]
