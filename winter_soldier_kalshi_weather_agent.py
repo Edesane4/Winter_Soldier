@@ -1635,17 +1635,24 @@ class WeatherDataEngine:
                     )
 
             # Freshness check: flag stale observations so consumers can reject them
-            # for lock decisions. A 6-hour-old "daily max" is missing the entire
-            # afternoon peak; a 4-hour-old "daily min" may be from before the coldest hour.
+            # for lock decisions. Even a 2-hour-old observation may be missing a
+            # rapid temperature swing. For striker mode, freshness is critical —
+            # we need near-real-time data to guarantee lock decisions are correct.
             stale = False
+            obs_age_hours = None
             if newest_timestamp and len(newest_timestamp) >= 19:
                 try:
                     obs_time = datetime.datetime.fromisoformat(
                         newest_timestamp.replace("Z", "+00:00"))
-                    age_hours = (datetime.datetime.now(datetime.timezone.utc) - obs_time).total_seconds() / 3600
-                    if age_hours > 3.0:
-                        log.warning(f"  STALE DATA: {station_id} newest observation is {age_hours:.1f}h old")
+                    obs_age_hours = (datetime.datetime.now(datetime.timezone.utc) - obs_time).total_seconds() / 3600
+                    if obs_age_hours > 2.0:
+                        log.warning(
+                            f"  STALE DATA: {station_id} newest observation is {obs_age_hours:.1f}h old "
+                            f"(threshold: 2h). OBSERVED locks will be disabled."
+                        )
                         stale = True
+                    else:
+                        log.info(f"  OBS FRESHNESS: {station_id} newest reading is {obs_age_hours:.1f}h old — OK")
                 except Exception:
                     pass
 
@@ -1728,10 +1735,15 @@ class WeatherDataEngine:
             # Find the product matching our target date (or most recent)
             # CLI for a given date may be issued same day (preliminary) or next morning (final)
             product_url = None
+            product_issue_date = None
             for product in products[:10]:  # Check last 10 reports
                 pid = product.get("@id") or product.get("id", "")
+                issue_time = product.get("issuanceTime", "")
                 if pid:
                     product_url = pid if pid.startswith("http") else f"https://api.weather.gov/products/{pid}"
+                    # Extract issue date for validation
+                    if issue_time and len(issue_time) >= 10:
+                        product_issue_date = issue_time[:10]
                     # Use the most recent CLI — it's the latest/final version
                     break
 
@@ -1813,9 +1825,56 @@ class WeatherDataEngine:
                 result["low"] = None
 
             if result["high"] is not None or result["low"] is not None:
+                # DATE VALIDATION: Ensure the CLI report actually covers our target date.
+                # CLI products are issued for the PREVIOUS day (or as a preliminary for today).
+                # If target_date is today but the most recent CLI is for yesterday,
+                # we must NOT use yesterday's temps as today's — this causes dangerous
+                # divergence (e.g., yesterday's high=77°F vs today's current obs=43°F).
+                cli_report_date = None
+
+                # Method 1: Check product issue date from the API metadata
+                if product_issue_date:
+                    # CLI issued on date X typically contains data for date X-1 or X
+                    # (the "TODAY" section). Parse the report to find which date it covers.
+                    pass
+
+                # Method 2: Parse date from CLI report header text
+                # CLI reports contain lines like "CLIMATE REPORT FOR MARCH 21 2026"
+                # or "...THE NEW YORK NY CLIMATE SUMMARY FOR MARCH 21 2026"
+                date_match = re.search(
+                    r'(?:CLIMATE\s+(?:REPORT|SUMMARY)\s+FOR|FOR\s+)\s*'
+                    r'(\w+)\s+(\d{1,2})\s*[,]?\s*(\d{4})',
+                    report_text, re.IGNORECASE
+                )
+                if date_match:
+                    try:
+                        month_str = date_match.group(1)
+                        day_num = int(date_match.group(2))
+                        year_num = int(date_match.group(3))
+                        parsed_date = datetime.datetime.strptime(
+                            f"{month_str} {day_num} {year_num}", "%B %d %Y"
+                        ).date()
+                        cli_report_date = parsed_date.isoformat()
+                    except (ValueError, AttributeError):
+                        pass
+
+                # If we couldn't parse the date from the report, try issuance date
+                if cli_report_date is None and product_issue_date:
+                    cli_report_date = product_issue_date
+
+                # Reject if CLI report date doesn't match target date
+                if cli_report_date and cli_report_date != target_date:
+                    log.warning(
+                        f"  CLI DATE MISMATCH: Report covers {cli_report_date}, "
+                        f"but target is {target_date}. Discarding to prevent "
+                        f"stale data contamination (high={result['high']}°F, "
+                        f"low={result['low']}°F)."
+                    )
+                    return None
+
                 log.info(f"  CLI report for {city_code}: High={result['high']}°F, "
                          f"Low={result['low']}°F (departures: {result['departure_high']}, "
-                         f"{result['departure_low']})")
+                         f"{result['departure_low']}) [report_date={cli_report_date or 'unknown'}]")
                 return result
             else:
                 log.debug(f"Could not parse temperatures from CLI report for {cli_station}")
@@ -3335,27 +3394,36 @@ class DeepAnalysisEngine:
         # NWS CLI (Daily Climate Report) is the EXACT source Kalshi uses
         # to settle markets. If a preliminary CLI is available for today,
         # cross-validate our station observations against it.
-        # If CLI is available for yesterday, use it to verify our obs
-        # pipeline is aligned with the settlement source.
         cli_temp = None
         cli_result = city_forecasts.get("cli_today") if city_forecasts else None
         if cli_result:
             cli_temp = cli_result.get("high") if metric == "high" else cli_result.get("low")
             if cli_temp is not None:
                 log.info(f"  CLI (settlement source) for today: {cli_temp}°F ({metric})")
-                # If CLI already published a value for today and our obs differs
-                # by more than 3°F, log a warning — our obs may be from a different
-                # sensor or time window than what CLI will use for settlement.
-                if observed_max is not None and abs(cli_temp - observed_max) > 3:
-                    log.warning(
-                        f"  CLI-OBS DIVERGENCE: CLI={cli_temp}°F vs obs={observed_max}°F "
-                        f"(delta={cli_temp - observed_max:+.0f}°F). CLI is the settlement "
-                        f"source — using CLI value for lock decisions."
-                    )
-                    # CLI is the settlement source — prefer it over our observations
-                    observed_max = cli_temp
-                elif observed_max is not None:
-                    log.info(f"  CLI-OBS aligned: CLI={cli_temp}°F, obs={observed_max}°F (delta={cli_temp - observed_max:+.0f}°F)")
+                if observed_max is not None:
+                    delta = abs(cli_temp - observed_max)
+                    if delta > 15:
+                        # EXTREME divergence (>15°F) = almost certainly a date mismatch
+                        # or corrupted data. Do NOT trust either value for lock decisions.
+                        # This prevents yesterday's CLI high (e.g., 77°F) from overriding
+                        # today's current obs (e.g., 43°F) — a potentially fatal error.
+                        log.warning(
+                            f"  CLI-OBS EXTREME DIVERGENCE: CLI={cli_temp}°F vs obs={observed_max}°F "
+                            f"(delta={delta:+.0f}°F). Likely date mismatch — discarding BOTH "
+                            f"values. Will rely on physics/forecast locks only."
+                        )
+                        observed_max = None
+                        cli_temp = None
+                    elif delta > 3:
+                        log.warning(
+                            f"  CLI-OBS DIVERGENCE: CLI={cli_temp}°F vs obs={observed_max}°F "
+                            f"(delta={cli_temp - observed_max:+.0f}°F). CLI is the settlement "
+                            f"source — using CLI value for lock decisions."
+                        )
+                        # CLI is the settlement source — prefer it over our observations
+                        observed_max = cli_temp
+                    else:
+                        log.info(f"  CLI-OBS aligned: CLI={cli_temp}°F, obs={observed_max}°F (delta={cli_temp - observed_max:+.0f}°F)")
 
         # Check if observed temp already exceeds threshold (can't sell NO)
         if direction == "above" and observed_max is not None and observed_max >= threshold:
