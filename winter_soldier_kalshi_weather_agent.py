@@ -3834,6 +3834,12 @@ class DeepAnalysisEngine:
         analysis["is_fake_pricing"] = is_fake
         analysis["fake_reasons"] = fake_reasons
 
+        # Bootstrap upper bound — GEV/bootstrap step was removed, so p_upper
+        # is set to 0.0 (no upper bound constraint). The combined model probability
+        # from live sources is sufficient for decision-making.
+        p_upper = 0.0
+        analysis["p_upper"] = p_upper
+
         # --- Step 7: Edge Calculation ---
         no_price = candidate["no_price_cents"] / 100.0
         yes_price = candidate["yes_price_cents"] / 100.0
@@ -6199,11 +6205,6 @@ class WinterSoldier:
                 ticker = c.get("ticker", "???")
                 wp = c.get("projected_win_pct", 0)
                 no_p = c.get("no_price_cents", 0)
-                city_code = c.get("city_code", "")
-                city_name = CITY_CONFIG.get(city_code, {}).get("name", city_code)
-                metric = c.get("metric", "high")
-                threshold = c.get("threshold", 0)
-                direction = c.get("direction", "above")
 
                 prev = self._prev_scan_results.get(ticker)
                 if prev is not None:
@@ -6213,22 +6214,7 @@ class WinterSoldier:
                     d = " (NEW)"
 
                 lines.append(f"  {i+1}. <code>{ticker}</code>")
-                lines.append(f"     {city_name} | {metric.upper()} {direction} {threshold}°F")
                 lines.append(f"     Win: <b>{wp:.1f}%</b>{d}  |  NO: {no_p}c")
-
-                # Weather analysis detail
-                src_parts = []
-                model_p_yes = c.get("model_p_yes")
-                if model_p_yes is not None:
-                    src_parts.append(f"P(YES)={model_p_yes:.2%}")
-                nws_hr_max = c.get("nws_hourly_max")
-                if nws_hr_max is not None:
-                    src_parts.append(f"NWS={nws_hr_max:.0f}°F")
-                mc_p = c.get("mc_p_yes")
-                if mc_p is not None:
-                    src_parts.append(f"GFS={mc_p:.2%}")
-                if src_parts:
-                    lines.append(f"     {' | '.join(src_parts)}")
 
         if not top5 and not long_shots:
             lines.append("No candidates this cycle.")
