@@ -4461,6 +4461,31 @@ class DeepAnalysisEngine:
             elif direction == "below" and (cli_temp - threshold) > STRIKER_SAFETY_BUFFER_F:
                 sources.append(f"CLI({cli_temp}°F)")
 
+        # ─── SOURCE DISAGREEMENT CHECK ──────────────────────────────────
+        # If temperature-reporting sources disagree by >5°F, something is
+        # wrong (stale data, station error, rapid weather change). Reject
+        # ALL corroboration to force the lock to fail safely.
+        temp_readings = []
+        if observed_max is not None:
+            temp_readings.append(("OBS", observed_max))
+        if nws_hourly_max is not None:
+            temp_readings.append(("NWS_HR", nws_hourly_max))
+        if multi_mean is not None:
+            temp_readings.append(("MULTI", multi_mean))
+        if cli_temp is not None:
+            temp_readings.append(("CLI", cli_temp))
+
+        if len(temp_readings) >= 2:
+            temps_only = [t[1] for t in temp_readings]
+            max_spread = max(temps_only) - min(temps_only)
+            if max_spread > 5.0:
+                log.warning(
+                    f"  SOURCE DISAGREEMENT: {max_spread:.1f}°F spread across "
+                    f"{[f'{n}={t}°F' for n, t in temp_readings]} — "
+                    f"zeroing corroboration for safety"
+                )
+                return {"count": 0, "names": [], "disagreement": max_spread}
+
         return {"count": len(sources), "names": sources}
 
     def _verify_lock_with_simulations(self, analysis: Dict, candidate: Dict,
@@ -4999,6 +5024,14 @@ class TradeExecutor:
         total_cost = 0
         total_guaranteed_profit = 0
         last_trade_id = None
+        consecutive_failures = 0  # Reset for each sweep — never carry across markets
+
+        # --- Apply position cap from verification gauntlet ---
+        position_cap = analysis.get("striker_max_pct", STRIKER_MAX_POSITION_PCT)
+        deployable_cents = int(balance_cents * position_cap)
+        if deployable_cents < balance_cents:
+            log.info(f"  Position cap: {position_cap:.0%} → deploying ${deployable_cents/100:.2f} of ${balance_dollars:,.2f}")
+        remaining_budget_cents = deployable_cents
 
         log.info(f"  Orderbook levels: {len(no_levels)}")
 
@@ -5006,13 +5039,18 @@ class TradeExecutor:
         # NEVER buy above 98c — must leave room for 99c sell limit.
         # We NEVER hold to settlement. Always: buy ≤98c → sell limit 99c → recycle.
         for price_cents, qty_available in sorted(no_levels, key=lambda x: x[0]):
+            if remaining_budget_cents <= 0:
+                log.info("  Position cap reached — stopping sweep")
+                break
             if balance_cents <= 0:
                 break
             if price_cents <= 0 or price_cents > MAX_NO_BUY_PRICE_CENTS:
                 continue
 
-            # Buy as many as we can afford at this level
-            affordable = balance_cents // price_cents
+            # Buy as many as we can afford at this level, respecting position cap
+            affordable_by_balance = balance_cents // price_cents
+            affordable_by_cap = remaining_budget_cents // price_cents
+            affordable = min(affordable_by_balance, affordable_by_cap)
             contracts = min(affordable, qty_available)
             if contracts <= 0:
                 continue
@@ -5037,12 +5075,12 @@ class TradeExecutor:
                 total_contracts += contracts
                 total_cost += cost_cents
                 total_guaranteed_profit += level_profit
+                remaining_budget_cents -= cost_cents
                 # Re-read AVAILABLE balance after each fill
                 balance_cents = self.kalshi.get_balance()
                 consecutive_failures = 0
             else:
-                consecutive_failures = getattr(self, '_sweep_failures', 0) + 1
-                self._sweep_failures = consecutive_failures
+                consecutive_failures += 1
                 if consecutive_failures >= 2:
                     # Two consecutive failures = likely out of funds, stop sweeping
                     log.warning(f"  {consecutive_failures} consecutive failures — stopping sweep (likely insufficient balance)")
