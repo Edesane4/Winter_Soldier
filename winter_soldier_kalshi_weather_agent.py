@@ -6106,6 +6106,11 @@ class WinterSoldier:
                 wp = c.get("projected_win_pct", 0)
                 no_p = c.get("no_price_cents", 0)
                 profit = 100 - no_p
+                city_code = c.get("city_code", "")
+                city_name = CITY_CONFIG.get(city_code, {}).get("name", city_code)
+                metric = c.get("metric", "high")
+                threshold = c.get("threshold", 0)
+                direction = c.get("direction", "above")
 
                 prev = self._prev_scan_results.get(ticker)
                 if prev is not None:
@@ -6115,7 +6120,22 @@ class WinterSoldier:
                     d = " (NEW)"
 
                 lines.append(f"  {i+1}. <code>{ticker}</code>")
+                lines.append(f"     {city_name} | {metric.upper()} {direction} {threshold}°F")
                 lines.append(f"     Win: <b>{wp:.1f}%</b>{d}  |  NO: {no_p}c  |  +{profit}c/con")
+
+                # Weather analysis detail
+                src_parts = []
+                model_p_yes = c.get("model_p_yes")
+                if model_p_yes is not None:
+                    src_parts.append(f"P(YES)={model_p_yes:.2%}")
+                nws_hr_max = c.get("nws_hourly_max")
+                if nws_hr_max is not None:
+                    src_parts.append(f"NWS={nws_hr_max:.0f}°F")
+                mc_p = c.get("mc_p_yes")
+                if mc_p is not None:
+                    src_parts.append(f"GFS={mc_p:.2%}")
+                if src_parts:
+                    lines.append(f"     {' | '.join(src_parts)}")
 
         if not top5 and not long_shots:
             lines.append("No candidates this cycle.")
@@ -6432,11 +6452,14 @@ class WinterSoldier:
             # Append quick estimates for fast-rejected candidates so the
             # intelligence brief always has content. These are display-only
             # (recommendation=REJECT) and won't be traded.
+            # IMPORTANT: Estimate ALL fast-rejected candidates, not just top 10.
+            # Long shots (NO 65-80c) are never lockable but need weather-based
+            # win% to appear in the intelligence brief's long shot section.
             if TRADE_MODE == "striker" and fast_rejected_candidates:
                 from scipy.stats import norm as _norm
                 fast_rejected_candidates.sort(
                     key=lambda x: x[0].get("no_price_cents", 0), reverse=True)
-                for cand, cf in fast_rejected_candidates[:10]:
+                for cand, cf in fast_rejected_candidates:
                     try:
                         _m = cand.get("metric", "high")
                         _d = cand.get("direction", "above")
@@ -6501,29 +6524,32 @@ class WinterSoldier:
             # full analysis visibility in the brief. Re-analyze any quick-estimated
             # candidates through the full pipeline (GEV/bootstrap/MC/all sources).
             # We analyze 10, then take the top 5 after full analysis reranking.
+
+            # Helper to re-analyze a quick-estimated candidate through full pipeline.
+            # Defined here so both top-5 brief and long shot sections can use it.
+            def _reanalyze_one(cand):
+                try:
+                    clean_candidate = {k: v for k, v in cand.items()
+                                       if k not in ("quick_estimate", "model_p_yes",
+                                                    "model_p_no", "projected_win_pct",
+                                                    "recommendation", "rejection_reason")}
+                    # Reuse cached city forecasts from Phase 5a instead of re-fetching
+                    cc = cand.get("city_code", "")
+                    cached = city_forecast_cache.get(cc)
+                    full_result = self.analyzer._full_analysis(
+                        clean_candidate, cached,
+                        dict(clean_candidate, recommendation="REJECT", rejection_reason=None))
+                    if full_result and full_result.get("projected_win_pct") is not None:
+                        full_result["brief_reanalyzed"] = True
+                        return full_result
+                except Exception as e:
+                    log.warning(f"  Re-analysis failed for {cand.get('ticker')}: {e}")
+                return cand
+
             quick_count = sum(1 for c in top10 if c.get("quick_estimate", False))
             if quick_count > 0:
                 log.info(f"\n  Running full deep analysis on {quick_count} of top 10 brief candidates "
                          f"for verification transparency...")
-
-                def _reanalyze_one(cand):
-                    try:
-                        clean_candidate = {k: v for k, v in cand.items()
-                                           if k not in ("quick_estimate", "model_p_yes",
-                                                        "model_p_no", "projected_win_pct",
-                                                        "recommendation", "rejection_reason")}
-                        # Reuse cached city forecasts from Phase 5a instead of re-fetching
-                        cc = cand.get("city_code", "")
-                        cached = city_forecast_cache.get(cc)
-                        full_result = self.analyzer._full_analysis(
-                            clean_candidate, cached,
-                            dict(clean_candidate, recommendation="REJECT", rejection_reason=None))
-                        if full_result and full_result.get("projected_win_pct") is not None:
-                            full_result["brief_reanalyzed"] = True
-                            return full_result
-                    except Exception as e:
-                        log.warning(f"  Re-analysis failed for {cand.get('ticker')}: {e}")
-                    return cand
 
                 reanalyzed = []
                 quick_cands = [c for c in top10 if c.get("quick_estimate", False)]
@@ -6552,6 +6578,29 @@ class WinterSoldier:
                               and 65 <= (a.get("no_price_cents", 0) or 0) <= 80]
             long_shot_pool.sort(key=lambda x: -x.get("projected_win_pct", 0))
             long_shots = long_shot_pool[:5]
+
+            # Deep-analyze long shot candidates that only have quick estimates
+            # so their win% reflects full weather/math analysis, not just
+            # a simplified normal distribution approximation.
+            if TRADE_MODE == "striker" and long_shots:
+                ls_quick = [ls for ls in long_shots if ls.get("quick_estimate", False)]
+                if ls_quick:
+                    log.info(f"\n  Deep-analyzing {len(ls_quick)} long shot candidates "
+                             f"for accurate win% display...")
+                    with concurrent.futures.ThreadPoolExecutor(max_workers=6) as pool:
+                        ls_futures = {pool.submit(_reanalyze_one, c): i
+                                      for i, c in enumerate(ls_quick)}
+                        ls_reanalyzed = [None] * len(ls_quick)
+                        for f in concurrent.futures.as_completed(ls_futures):
+                            idx = ls_futures[f]
+                            ls_reanalyzed[idx] = f.result()
+                    # Replace quick-estimated long shots with full analysis
+                    ls_quick_tickers = {c.get("ticker") for c in ls_quick}
+                    long_shots = ([ls for ls in long_shots
+                                   if ls.get("ticker") not in ls_quick_tickers]
+                                  + [r for r in ls_reanalyzed if r is not None])
+                    long_shots.sort(key=lambda x: -x.get("projected_win_pct", 0))
+                    long_shots = long_shots[:5]
 
             if top5 or long_shots:
                 self._display_intelligence_brief(top5, long_shots)
@@ -6833,8 +6882,17 @@ class WinterSoldier:
 
         log.info(f"  ╠{'═' * IW}╣")
 
-        # ── Detailed Cards ──
-        for i, cand in enumerate(top5):
+        # ── Detailed Cards (top5 + long shots) ──
+        all_cards = list(top5 or []) + list(long_shots or [])
+        # Deduplicate by ticker (a candidate could appear in both lists)
+        seen_card_tickers = set()
+        deduped_cards = []
+        for c in all_cards:
+            t = c.get("ticker", "")
+            if t not in seen_card_tickers:
+                seen_card_tickers.add(t)
+                deduped_cards.append(c)
+        for i, cand in enumerate(deduped_cards):
             ticker = cand.get("ticker", "???")
             win_pct = cand.get("projected_win_pct", 0)
             no_price = cand.get("no_price_cents", 0)
@@ -6954,7 +7012,7 @@ class WinterSoldier:
             log.info(L(""))
 
             # Divider between cards (but not after the last one)
-            if i < len(top5) - 1:
+            if i < len(deduped_cards) - 1:
                 log.info(f"  ╠{'═' * IW}╣")
 
         # ── Bottom Border ──
