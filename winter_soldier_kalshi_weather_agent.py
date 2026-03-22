@@ -5679,7 +5679,11 @@ class ResolutionEngine:
         })
 
         log.info(f"\n  Winter Soldier learned today: {improvement:.1f}% improvement in tail-prob accuracy")
-        log.info(f"  Cumulative P&L: {sum(t.get('realized_return_pct', 0) for t in all_trades):.1f}%")
+        total_cost = sum((t.get("total_cost_cents", 0) or 0) for t in all_trades)
+        total_payout = sum((t.get("payout_cents", 0) or 0) for t in all_trades)
+        net_pnl = total_payout - total_cost
+        cum_return = (net_pnl / total_cost * 100.0) if total_cost > 0 else 0.0
+        log.info(f"  Cumulative P&L: {cum_return:+.1f}% (${net_pnl/100:.2f} on ${total_cost/100:.2f} deployed)")
 
     def _bayesian_update_gev(self, trades: List[Dict]):
         """
@@ -6307,10 +6311,11 @@ class WinterSoldier:
             # on every valid lock it finds throughout the day.
             daily_trade_cap = STRIKER_MAX_TRADES_PER_CYCLE * 30 if TRADE_MODE == "striker" else MAX_TRADES_PER_CYCLE * 5
             if daily_pnl.get("trades_today", 0) >= daily_trade_cap:
-                log.info(f"  Daily trade safety cap reached ({daily_trade_cap}). Standing down.")
+                log.info(f"  Daily trade safety cap reached "
+                         f"({daily_pnl.get('trades_today', 0)}/{daily_trade_cap} trades today). Standing down.")
                 self._print_account_summary()
                 return
-            log.info("  Circuit breaker: OK")
+            log.info(f"  Circuit breaker: OK — {daily_pnl.get('trades_today', 0)}/{daily_trade_cap} trades today")
 
             # --- Phase 1: Check for Open Positions ---
             # Resolution FIRST so outcomes inform daily learning
@@ -6948,11 +6953,12 @@ class WinterSoldier:
             balance_dollars = balance_cents / 100.0
 
             all_trades = self.db.get_all_resolved_trades()
-            # Compounded return: Π(1 + r_i/100) - 1, expressed as a percentage
-            compounded = 1.0
-            for t in all_trades:
-                compounded *= (1.0 + t.get("realized_return_pct", 0) / 100.0)
-            total_return = (compounded - 1.0) * 100.0
+            # Actual P&L return: sum of (payout - cost) across all trades,
+            # expressed as a percentage of total capital deployed.
+            total_cost_cents = sum(t.get("total_cost_cents", 0) or 0 for t in all_trades)
+            total_payout_cents = sum(t.get("payout_cents", 0) or 0 for t in all_trades)
+            net_pnl_cents = total_payout_cents - total_cost_cents
+            total_return = (net_pnl_cents / total_cost_cents * 100.0) if total_cost_cents > 0 else 0.0
             wins = sum(1 for t in all_trades if t.get("resolved_outcome") == "win")
             total = len(all_trades)
 
