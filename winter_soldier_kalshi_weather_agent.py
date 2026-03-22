@@ -4116,56 +4116,74 @@ class DeepAnalysisEngine:
         # ═══════════════════════════════════════════════════════════════
         if lock_type is None:
             source_gaps = []
+            # Track source FAMILIES to prevent correlated GFS sources from
+            # being triple-counted. NWS point forecast, NWS hourly, and MC
+            # ensemble all derive from the GFS model — they are NOT independent.
+            # We count them individually for logging, but enforce that at least
+            # one NON-GFS source (VC, OBS, CLI, MULTI) must also confirm.
+            gfs_family_count = 0   # NWS, NWS_HR, MC — all GFS-derived
+            non_gfs_count = 0      # VC, OBS, CLI, MULTI — truly independent
 
-            # NWS forecast
+            # NWS forecast (GFS-derived)
             nws_p = analysis.get("nws_p_yes")
             if nws_p is not None and nws_p < 0.001:
                 source_gaps.append("NWS")
+                gfs_family_count += 1
 
-            # NWS hourly
+            # NWS hourly (GFS-derived)
             nws_hourly_max = analysis.get("nws_hourly_max")
             if direction == "above":
                 if nws_hourly_max is not None and (threshold - nws_hourly_max) > 20:
                     source_gaps.append(f"NWS_HR(gap={threshold - nws_hourly_max:.0f}°F)")
+                    gfs_family_count += 1
             else:  # below — forecast min must be 20°F+ ABOVE strike
                 if nws_hourly_max is not None and (nws_hourly_max - threshold) > 20:
                     source_gaps.append(f"NWS_HR(gap={nws_hourly_max - threshold:.0f}°F above)")
+                    gfs_family_count += 1
 
-            # Monte Carlo ensemble
+            # Monte Carlo ensemble (GFS-derived)
             mc_p = analysis.get("mc_p_yes")
             if mc_p is not None and mc_p < 0.005:
                 source_gaps.append("MC")
+                gfs_family_count += 1
 
-            # Visual Crossing
+            # Visual Crossing (INDEPENDENT — uses proprietary model)
             vc_p = analysis.get("vc_p_yes")
             if vc_p is not None and vc_p < 0.001:
                 source_gaps.append("VC")
+                non_gfs_count += 1
 
-            # Multi-model consensus
+            # Multi-model consensus (INDEPENDENT — aggregates 7+ models)
             multi_mean = analysis.get("multi_model_mean")
             multi_count = analysis.get("multi_model_count", 0)
             if direction == "above":
                 if multi_mean is not None and multi_count >= 3 and (threshold - multi_mean) > 20:
                     source_gaps.append(f"MULTI({multi_count},gap={threshold - multi_mean:.0f}°F)")
+                    non_gfs_count += 1
             else:
                 if multi_mean is not None and multi_count >= 3 and (multi_mean - threshold) > 20:
                     source_gaps.append(f"MULTI({multi_count},gap={multi_mean - threshold:.0f}°F above)")
+                    non_gfs_count += 1
 
-            # Station observation (strongest evidence)
+            # Station observation (INDEPENDENT — ground truth)
             if direction == "above":
                 if observed_max is not None and (threshold - observed_max) > 20:
                     source_gaps.append(f"OBS(gap={threshold - observed_max:.0f}°F)")
+                    non_gfs_count += 1
             else:
                 if observed_max is not None and (observed_max - threshold) > 20:
                     source_gaps.append(f"OBS(gap={observed_max - threshold:.0f}°F above)")
+                    non_gfs_count += 1
 
-            # NWS CLI — Kalshi's EXACT settlement source (strongest possible evidence)
+            # NWS CLI — Kalshi's EXACT settlement source (INDEPENDENT — official record)
             cli_temp = analysis.get("cli_temp")
             if cli_temp is not None:
                 if direction == "above" and (threshold - cli_temp) > 20:
                     source_gaps.append(f"CLI(gap={threshold - cli_temp:.0f}°F)")
+                    non_gfs_count += 1
                 elif direction == "below" and (cli_temp - threshold) > 20:
                     source_gaps.append(f"CLI(gap={cli_temp - threshold:.0f}°F above)")
+                    non_gfs_count += 1
 
             # Future dates require MORE evidence than today (no observations possible).
             # Today: 3+ sources is sufficient (observations are the strongest evidence).
@@ -4173,7 +4191,12 @@ class DeepAnalysisEngine:
             is_future = (target_date_str != today_str)
             min_settlement_sources = 4 if is_future else 3
 
-            if len(source_gaps) >= min_settlement_sources:
+            # CRITICAL: GFS-family sources (NWS, NWS_HR, MC) share the same
+            # underlying model. Count GFS family as at most 1 independent source
+            # for the purpose of meeting the minimum, then add non-GFS sources.
+            independent_source_count = min(gfs_family_count, 1) + non_gfs_count
+
+            if len(source_gaps) >= min_settlement_sources and independent_source_count >= 2:
                 # Settlement lock condition: model_p_yes (from LIVE sources only,
                 # GEV excluded) must be < 0.5%. Bootstrap/GEV upper bound is
                 # logged for reference but does NOT gate the lock — it's a
@@ -4183,12 +4206,25 @@ class DeepAnalysisEngine:
                     lock_type = "SETTLEMENT"
                     lock_reason = (
                         f"ALL sources confirm impossibility: [{', '.join(source_gaps)}] "
-                        f"({len(source_gaps)}/{min_settlement_sources} required"
+                        f"({len(source_gaps)}/{min_settlement_sources} required, "
+                        f"{independent_source_count} independent families"
                         f"{', FUTURE DATE' if is_future else ''}). "
                         f"Model P(YES)={model_p_yes:.4%}. "
                         f"Strike {threshold}°F is unreachable."
                     )
                     log.info(f"  SETTLEMENT LOCK: {lock_reason}")
+                elif len(source_gaps) >= min_settlement_sources:
+                    log.info(
+                        f"  SETTLEMENT BLOCKED: {len(source_gaps)} sources confirm but "
+                        f"model P(YES)={model_p_yes:.4%} >= 0.50% threshold"
+                    )
+            elif len(source_gaps) >= min_settlement_sources and independent_source_count < 2:
+                log.info(
+                    f"  SETTLEMENT BLOCKED: {len(source_gaps)} sources confirm but only "
+                    f"{independent_source_count} independent families (need 2+). "
+                    f"GFS-family={gfs_family_count}, non-GFS={non_gfs_count}. "
+                    f"Cannot lock on correlated GFS sources alone."
+                )
 
         # ═══════════════════════════════════════════════════════════════
         # VERDICT
@@ -4422,13 +4458,16 @@ class DeepAnalysisEngine:
                 sources.append(f"NWS_HR({nws_hourly_max}°F)")
 
         # 3. NWS point forecast (P(YES) near zero)
+        # Threshold matches SETTLEMENT detection (0.001) — corroboration must
+        # be at least as strict as the detection that triggered the lock.
         nws_p = analysis.get("nws_p_yes")
-        if nws_p is not None and nws_p < 0.01:
+        if nws_p is not None and nws_p < 0.001:
             sources.append(f"NWS(p={nws_p:.4f})")
 
         # 4. Visual Crossing forecast
+        # Threshold matches SETTLEMENT detection (0.001)
         vc_p = analysis.get("vc_p_yes")
-        if vc_p is not None and vc_p < 0.01:
+        if vc_p is not None and vc_p < 0.001:
             sources.append(f"VC(p={vc_p:.4f})")
 
         # 5. GEV historical distribution (REFERENCE — logged but not counted
@@ -4438,8 +4477,9 @@ class DeepAnalysisEngine:
         # the real corroboration.
 
         # 6. Monte Carlo ensemble
+        # Threshold matches SETTLEMENT detection (0.005)
         mc_p = analysis.get("mc_p_yes")
-        if mc_p is not None and mc_p < 0.01:
+        if mc_p is not None and mc_p < 0.005:
             sources.append(f"MC(p={mc_p:.4f})")
 
         # 7. Multi-model consensus (counts as 1 source since same API)
@@ -4929,6 +4969,36 @@ class TradeExecutor:
         direction = analysis.get("direction")
         threshold = analysis.get("threshold")
         target_date_str = analysis.get("target_date")
+
+        if lock_type == "SETTLEMENT" and city_code and target_date_str and self.weather:
+            # SETTLEMENT TOCTOU: Re-fetch observations if available. For future
+            # dates we can't get obs, but for today we can verify the gap still
+            # holds. If fresh obs show the temp has moved closer to the strike
+            # than our 20°F SETTLEMENT gap requires, abort.
+            fresh_obs = self.weather.get_nws_station_observations(city_code, hours=24)
+            if fresh_obs:
+                day_obs = fresh_obs.get(target_date_str)
+                if day_obs is not None:
+                    fresh_temp = day_obs["max"] if metric == "high" else day_obs["min"]
+                    if fresh_temp is not None:
+                        if direction == "above":
+                            fresh_gap = threshold - fresh_temp
+                        else:
+                            fresh_gap = fresh_temp - threshold
+                        if fresh_gap <= 10:
+                            # Gap has shrunk to ≤10°F — SETTLEMENT premise is
+                            # weakening. The original lock required 20°F+ from
+                            # ALL sources, and fresh obs show movement toward
+                            # the strike. Abort for safety.
+                            log.error(
+                                f"  SETTLEMENT LOCK EXPIRED: Fresh obs={fresh_temp}°F, "
+                                f"gap to strike={fresh_gap:.0f}°F (need >10°F). ABORTING."
+                            )
+                            return None
+                        log.info(
+                            f"  SETTLEMENT RE-VALIDATED: Fresh obs={fresh_temp}°F, "
+                            f"gap={fresh_gap:.0f}°F to strike={threshold}°F — lock holds."
+                        )
 
         if lock_type in ("OBSERVED", "PHYSICS") and city_code and target_date_str and self.weather:
             fresh_obs = self.weather.get_nws_station_observations(city_code, hours=24)
