@@ -6106,6 +6106,11 @@ class WinterSoldier:
                 wp = c.get("projected_win_pct", 0)
                 no_p = c.get("no_price_cents", 0)
                 profit = 100 - no_p
+                city_code = c.get("city_code", "")
+                city_name = CITY_CONFIG.get(city_code, {}).get("name", city_code)
+                metric = c.get("metric", "high")
+                threshold = c.get("threshold", 0)
+                direction = c.get("direction", "above")
 
                 prev = self._prev_scan_results.get(ticker)
                 if prev is not None:
@@ -6115,7 +6120,22 @@ class WinterSoldier:
                     d = " (NEW)"
 
                 lines.append(f"  {i+1}. <code>{ticker}</code>")
+                lines.append(f"     {city_name} | {metric.upper()} {direction} {threshold}°F")
                 lines.append(f"     Win: <b>{wp:.1f}%</b>{d}  |  NO: {no_p}c  |  +{profit}c/con")
+
+                # Weather analysis detail
+                src_parts = []
+                model_p_yes = c.get("model_p_yes")
+                if model_p_yes is not None:
+                    src_parts.append(f"P(YES)={model_p_yes:.2%}")
+                nws_hr_max = c.get("nws_hourly_max")
+                if nws_hr_max is not None:
+                    src_parts.append(f"NWS={nws_hr_max:.0f}°F")
+                mc_p = c.get("mc_p_yes")
+                if mc_p is not None:
+                    src_parts.append(f"GFS={mc_p:.2%}")
+                if src_parts:
+                    lines.append(f"     {' | '.join(src_parts)}")
 
         if not top5 and not long_shots:
             lines.append("No candidates this cycle.")
@@ -6862,8 +6882,17 @@ class WinterSoldier:
 
         log.info(f"  ╠{'═' * IW}╣")
 
-        # ── Detailed Cards ──
-        for i, cand in enumerate(top5):
+        # ── Detailed Cards (top5 + long shots) ──
+        all_cards = list(top5 or []) + list(long_shots or [])
+        # Deduplicate by ticker (a candidate could appear in both lists)
+        seen_card_tickers = set()
+        deduped_cards = []
+        for c in all_cards:
+            t = c.get("ticker", "")
+            if t not in seen_card_tickers:
+                seen_card_tickers.add(t)
+                deduped_cards.append(c)
+        for i, cand in enumerate(deduped_cards):
             ticker = cand.get("ticker", "???")
             win_pct = cand.get("projected_win_pct", 0)
             no_price = cand.get("no_price_cents", 0)
@@ -6983,7 +7012,7 @@ class WinterSoldier:
             log.info(L(""))
 
             # Divider between cards (but not after the last one)
-            if i < len(top5) - 1:
+            if i < len(deduped_cards) - 1:
                 log.info(f"  ╠{'═' * IW}╣")
 
         # ── Bottom Border ──
