@@ -2051,6 +2051,48 @@ class StatisticalEngine:
     def __init__(self, db: WinterSoldierDB):
         self.db = db
 
+    def monte_carlo_probability(
+        self,
+        ensemble_temps: list,
+        threshold: float,
+        direction: str,
+        clip: bool = True,
+    ) -> float:
+        """
+        Compute P(YES) from GFS ensemble member temperatures via Monte Carlo.
+
+        Counts what fraction of ensemble members predict the temperature will
+        cross the threshold in the given direction.
+
+        Args:
+            ensemble_temps: List of forecast temperatures from ensemble members.
+            threshold: Strike temperature in °F.
+            direction: "above" (YES if temp >= threshold) or "below" (YES if temp <= threshold).
+            clip: If True, clip result to [0.01, 0.99] for non-striker modes.
+
+        Returns:
+            P(YES) as a float in [0, 1].
+        """
+        if not ensemble_temps:
+            return 0.5
+
+        temps = np.array(ensemble_temps, dtype=float)
+        valid = temps[np.isfinite(temps)]
+        if len(valid) == 0:
+            return 0.5
+
+        if direction == "above":
+            hits = np.sum(valid >= threshold)
+        else:
+            hits = np.sum(valid <= threshold)
+
+        p_yes = float(hits / len(valid))
+
+        if clip:
+            p_yes = np.clip(p_yes, 0.01, 0.99)
+
+        return p_yes
+
     def combined_model_probability(
         self,
         mc_p_yes: float,
@@ -3222,28 +3264,53 @@ class DeepAnalysisEngine:
                     if min_possible > threshold:
                         could_lock = True
 
-            # Check SETTLEMENT LOCK potential: need forecast temp 20°F+ gap from threshold
+            # Check SETTLEMENT LOCK potential: count sources showing impossibility.
+            # Sources qualify via either:
+            #   (a) 20°F+ temperature gap from strike, OR
+            #   (b) P(YES) < 0.1% from forecast distribution
+            # This matches _striker_gate's source-counting logic so candidates
+            # aren't pre-screened out before the real lock evaluator runs.
             if not could_lock:
                 gap_sources = 0
                 if direction == "above":
-                    if nws_temp is not None and (threshold - nws_temp) > 20:
-                        gap_sources += 1
-                    if nws_hourly_max is not None and (threshold - nws_hourly_max) > 20:
-                        gap_sources += 1
+                    if nws_temp is not None:
+                        if (threshold - nws_temp) > 20:
+                            gap_sources += 1
+                        elif float(norm.sf(threshold, loc=nws_temp, scale=3.0)) < 0.001:
+                            gap_sources += 1
+                    if nws_hourly_max is not None:
+                        if (threshold - nws_hourly_max) > 20:
+                            gap_sources += 1
+                        elif float(norm.sf(threshold, loc=nws_hourly_max, scale=2.0)) < 0.001:
+                            gap_sources += 1
                     if multi_result:
                         model_temps = [f.get(metric) for f in multi_result.values() if f.get(metric) is not None]
-                        if model_temps and (threshold - np.mean(model_temps)) > 20:
-                            gap_sources += 1
+                        if model_temps:
+                            mm = np.mean(model_temps)
+                            if (threshold - mm) > 20:
+                                gap_sources += 1
+                            elif float(norm.sf(threshold, loc=mm, scale=3.0)) < 0.001:
+                                gap_sources += 1
                 else:  # below
-                    # For lows: forecast temp must be 20°F+ ABOVE strike (too warm to drop)
-                    if nws_temp is not None and (nws_temp - threshold) > 20:
-                        gap_sources += 1
-                    if nws_hourly_max is not None and (nws_hourly_max - threshold) > 20:
-                        gap_sources += 1
+                    # For lows: forecast temp must be well ABOVE strike (too warm to drop)
+                    if nws_temp is not None:
+                        if (nws_temp - threshold) > 20:
+                            gap_sources += 1
+                        elif float(norm.cdf(threshold, loc=nws_temp, scale=3.0)) < 0.001:
+                            gap_sources += 1
+                    if nws_hourly_max is not None:
+                        if (nws_hourly_max - threshold) > 20:
+                            gap_sources += 1
+                        elif float(norm.cdf(threshold, loc=nws_hourly_max, scale=2.0)) < 0.001:
+                            gap_sources += 1
                     if multi_result:
                         model_temps = [f.get(metric) for f in multi_result.values() if f.get(metric) is not None]
-                        if model_temps and (np.mean(model_temps) - threshold) > 20:
-                            gap_sources += 1
+                        if model_temps:
+                            mm = np.mean(model_temps)
+                            if (mm - threshold) > 20:
+                                gap_sources += 1
+                            elif float(norm.cdf(threshold, loc=mm, scale=3.0)) < 0.001:
+                                gap_sources += 1
                 # Today: 2+ sources needed. Future: 3+ sources needed.
                 min_sources = 2 if is_today else 3
                 if gap_sources >= min_sources:
@@ -3385,46 +3452,73 @@ class DeepAnalysisEngine:
                                  f"min_possible={min_possible_temp:.0f}°F > strike={threshold}°F")
                         return self._full_analysis(candidate, prefetched, analysis)
 
-            # Check SETTLEMENT LOCK potential: quick check using prefetched data
-            # Only run full analysis if settlement lock looks plausible
+            # Check SETTLEMENT LOCK potential: quick check using prefetched data.
+            # Only run full analysis if settlement lock looks plausible.
+            # Sources qualify via 20°F+ gap OR P(YES) < 0.1% — matching
+            # _striker_gate logic to avoid false pre-screening rejections.
             nws_temp = prefetched.get("nws_temp")
             multi_result = prefetched.get("multi_model")
             vc = prefetched.get("vc")
 
             settlement_sources = 0
             if direction == "above":
-                # HIGH: forecast temp must be 20°F+ BELOW strike
-                if nws_temp is not None and (threshold - nws_temp) > 20:
-                    settlement_sources += 1
-                if nws_hourly_max is not None and (threshold - nws_hourly_max) > 20:
-                    settlement_sources += 1
+                if nws_temp is not None:
+                    if (threshold - nws_temp) > 20:
+                        settlement_sources += 1
+                    elif float(norm.sf(threshold, loc=nws_temp, scale=3.0)) < 0.001:
+                        settlement_sources += 1
+                if nws_hourly_max is not None:
+                    if (threshold - nws_hourly_max) > 20:
+                        settlement_sources += 1
+                    elif float(norm.sf(threshold, loc=nws_hourly_max, scale=2.0)) < 0.001:
+                        settlement_sources += 1
                 if multi_result:
                     model_temps = [f.get(metric) for f in multi_result.values()
                                   if f.get(metric) is not None]
-                    if model_temps and (threshold - np.mean(model_temps)) > 20:
-                        settlement_sources += 1
+                    if model_temps:
+                        mm = np.mean(model_temps)
+                        if (threshold - mm) > 20:
+                            settlement_sources += 1
+                        elif float(norm.sf(threshold, loc=mm, scale=3.0)) < 0.001:
+                            settlement_sources += 1
                 if vc:
                     vc_temp = vc.get("high") if metric == "high" else vc.get("low")
-                    if vc_temp is not None and (threshold - vc_temp) > 20:
-                        settlement_sources += 1
+                    if vc_temp is not None:
+                        if (threshold - vc_temp) > 20:
+                            settlement_sources += 1
+                        elif float(norm.sf(threshold, loc=vc_temp, scale=3.0)) < 0.001:
+                            settlement_sources += 1
             else:
-                # LOW: forecast temp must be 20°F+ ABOVE strike (too warm to drop)
-                if nws_temp is not None and (nws_temp - threshold) > 20:
-                    settlement_sources += 1
-                if nws_hourly_max is not None and (nws_hourly_max - threshold) > 20:
-                    settlement_sources += 1
+                # LOW: forecast temp must be well ABOVE strike (too warm to drop)
+                if nws_temp is not None:
+                    if (nws_temp - threshold) > 20:
+                        settlement_sources += 1
+                    elif float(norm.cdf(threshold, loc=nws_temp, scale=3.0)) < 0.001:
+                        settlement_sources += 1
+                if nws_hourly_max is not None:
+                    if (nws_hourly_max - threshold) > 20:
+                        settlement_sources += 1
+                    elif float(norm.cdf(threshold, loc=nws_hourly_max, scale=2.0)) < 0.001:
+                        settlement_sources += 1
                 if multi_result:
                     model_temps = [f.get(metric) for f in multi_result.values()
                                   if f.get(metric) is not None]
-                    if model_temps and (np.mean(model_temps) - threshold) > 20:
-                        settlement_sources += 1
+                    if model_temps:
+                        mm = np.mean(model_temps)
+                        if (mm - threshold) > 20:
+                            settlement_sources += 1
+                        elif float(norm.cdf(threshold, loc=mm, scale=3.0)) < 0.001:
+                            settlement_sources += 1
                 if vc:
                     vc_temp = vc.get("high") if metric == "high" else vc.get("low")
-                    if vc_temp is not None and (vc_temp - threshold) > 20:
-                        settlement_sources += 1
+                    if vc_temp is not None:
+                        if (vc_temp - threshold) > 20:
+                            settlement_sources += 1
+                        elif float(norm.cdf(threshold, loc=vc_temp, scale=3.0)) < 0.001:
+                            settlement_sources += 1
 
             if settlement_sources >= 3:
-                log.info(f"\n  SETTLEMENT-CHECK {ticker}: {settlement_sources} sources show 20°F+ gap")
+                log.info(f"\n  SETTLEMENT-CHECK {ticker}: {settlement_sources} sources show impossibility")
                 return self._full_analysis(candidate, prefetched, analysis)
 
             # No lock possible — fast reject
@@ -6105,7 +6199,6 @@ class WinterSoldier:
                 ticker = c.get("ticker", "???")
                 wp = c.get("projected_win_pct", 0)
                 no_p = c.get("no_price_cents", 0)
-                profit = 100 - no_p
                 city_code = c.get("city_code", "")
                 city_name = CITY_CONFIG.get(city_code, {}).get("name", city_code)
                 metric = c.get("metric", "high")
@@ -6121,7 +6214,7 @@ class WinterSoldier:
 
                 lines.append(f"  {i+1}. <code>{ticker}</code>")
                 lines.append(f"     {city_name} | {metric.upper()} {direction} {threshold}°F")
-                lines.append(f"     Win: <b>{wp:.1f}%</b>{d}  |  NO: {no_p}c  |  +{profit}c/con")
+                lines.append(f"     Win: <b>{wp:.1f}%</b>{d}  |  NO: {no_p}c")
 
                 # Weather analysis detail
                 src_parts = []
@@ -6863,21 +6956,20 @@ class WinterSoldier:
             log.info(f"  ╠{'═' * IW}╣")
             log.info(L(f"{'LONG SHOTS (NO 65c–80c)':^{IW}}"))
             log.info(sep("─"))
-            log.info(L(f"  {'#':<3} {'Ticker':<22} {'Win %':>8} {'Δ':>6}  {'NO':>4}c  {'Profit':<10}"))
+            log.info(L(f"  {'#':<3} {'Ticker':<22} {'Win %':>8} {'Δ':>6}  {'NO':>4}c"))
             log.info(sep("─"))
 
             for i, cand in enumerate(long_shots):
                 ticker = cand.get("ticker", "???")[:21]
                 win_pct = cand.get("projected_win_pct", 0)
                 no_price = cand.get("no_price_cents", 0)
-                profit_c = 100 - no_price
 
                 d = delta_str(cand.get("ticker", ""), win_pct)
 
                 bar_len = int(min(win_pct, 100) / 100 * 10)
                 bar = "█" * bar_len + "░" * (10 - bar_len)
 
-                log.info(L(f"  {i+1:<3} {ticker:<22} {win_pct:>7.1f}% {d}  {no_price:>4}c  {profit_c}c/con"))
+                log.info(L(f"  {i+1:<3} {ticker:<22} {win_pct:>7.1f}% {d}  {no_price:>4}c"))
                 log.info(L(f"      {bar}"))
 
         log.info(f"  ╠{'═' * IW}╣")
