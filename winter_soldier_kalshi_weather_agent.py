@@ -3376,15 +3376,26 @@ class DeepAnalysisEngine:
                 # Select the correct observation based on market metric:
                 # HIGH markets use the daily max, LOW markets use the daily min
                 observed_max = day_obs["max"] if metric == "high" else day_obs["min"]
-                # For LOW markets: if the station has sparse observations, the
-                # recorded min may be much higher than the true min (sensor offline
-                # during coldest hours). Do NOT trust the min for lock decisions.
+                # For LOW markets: sparse obs guard with daytime exception.
+                # If few readings, the min may be too high (coldest hour missed).
+                # BUT if it's past the coolest hours (daytime, temp rising) and
+                # we have at least 4 readings, the min is reliable.
                 if metric == "low" and day_obs.get("obs_count", 0) < 12:
-                    log.warning(
-                        f"  Discarding sparse obs min={observed_max}°F for {target_date_str} "
-                        f"({day_obs.get('obs_count', 0)} readings < 12 required)"
-                    )
-                    observed_max = None
+                    current_hour = get_city_local_hour(candidate["city_code"])
+                    min_hour = get_min_cooling_hour(candidate["city_code"])
+                    past_coolest = current_hour > min_hour + 2  # 2h past dawn
+                    if past_coolest and day_obs.get("obs_count", 0) >= 4:
+                        log.info(
+                            f"  Sparse obs ({day_obs.get('obs_count')} readings) but past "
+                            f"coolest hour — accepting min={observed_max}°F for {target_date_str}"
+                        )
+                    else:
+                        log.warning(
+                            f"  Discarding sparse obs min={observed_max}°F for {target_date_str} "
+                            f"({day_obs.get('obs_count', 0)} readings < 12 required, "
+                            f"and still in/near cooling window)"
+                        )
+                        observed_max = None
                 # Reject stale observations for lock decisions — a 3+ hour old
                 # "daily max" is missing the afternoon peak, and a stale "daily min"
                 # may be from before the coldest overnight hour.
@@ -3956,9 +3967,22 @@ class DeepAnalysisEngine:
                 day_obs = observations.get(target_date_str)
                 if day_obs is not None:
                     observed_max = day_obs["max"] if metric == "high" else day_obs["min"]
-                    # Discard sparse LOW mins (sensor offline during coldest hours)
+                    # Sparse LOW obs guard: if few readings, the recorded min may be
+                    # too high because the coldest hour was missed. HOWEVER, if it's
+                    # past the minimum cooling hour (daytime, temp is rising) AND
+                    # we have at least a few readings, the min is reliable because
+                    # the overnight cooling period is over.
                     if metric == "low" and day_obs.get("obs_count", 0) < 12:
-                        observed_max = None
+                        current_hour = get_city_local_hour(city_code)
+                        min_hour = get_min_cooling_hour(city_code)
+                        past_coolest = current_hour > min_hour + 2  # 2h past dawn
+                        if past_coolest and day_obs.get("obs_count", 0) >= 4:
+                            log.info(
+                                f"  Sparse obs ({day_obs.get('obs_count')} readings) but past "
+                                f"coolest hour ({min_hour}+2) — accepting min={observed_max}°F"
+                            )
+                        else:
+                            observed_max = None
 
         if observed_max is not None:
             obs_label = "max" if metric == "high" else "min"
@@ -4898,7 +4922,49 @@ class DeepAnalysisEngine:
             log.info(f"  │ {status} {name}: {result['detail']}")
         log.info(f"  └{'─' * 50}")
 
-        # ALL simulations that ran must pass. Any veto = reject.
+        # OBSERVED locks have special verification rules:
+        # When the station has ALREADY RECORDED a temp that proves the outcome
+        # (e.g., today's low is 77°F and strike is 63°F), forecast-based
+        # simulations (NWS hourly, ensemble, multi-model, GEV) are computing
+        # UNCONDITIONAL probabilities that don't account for what's already
+        # happened. Only the PHYSICS ENVELOPE (which starts from the actual
+        # observation) is a valid check — it verifies that the temp can't
+        # physically reverse course and reach the strike.
+        #
+        # For OBSERVED locks: physics envelope MUST pass. Other simulations
+        # are logged for transparency but cannot veto ground truth.
+        if lock_type == "OBSERVED":
+            physics_sim = simulations.get("physics_envelope", {})
+            if physics_sim.get("passes") is False:
+                return {
+                    "verified": False,
+                    "reason": "PHYSICS ENVELOPE vetoes OBSERVED lock — temp could still reach strike",
+                    "summary": "",
+                    "simulations": simulations,
+                }
+            if physics_sim.get("passes") is None:
+                return {
+                    "verified": False,
+                    "reason": "OBSERVED lock requires physics envelope verification but no obs data available",
+                    "summary": "",
+                    "simulations": simulations,
+                }
+            # Physics passes — override forecast-based vetoes
+            overridden = [v for v in vetoes if not v.startswith("PHYSICS")]
+            if overridden:
+                log.info(
+                    f"  OBSERVED LOCK: Overriding {len(overridden)} forecast-based veto(s) — "
+                    f"live observation supersedes prior forecasts: [{'; '.join(overridden)}]"
+                )
+            return {
+                "verified": True,
+                "reason": "OBSERVED lock verified via physics envelope (ground truth)",
+                "summary": f"{len(passed)}/{len(ran)} sims passed, physics envelope confirmed",
+                "simulations": simulations,
+            }
+
+        # For PHYSICS and SETTLEMENT locks: ALL simulations that ran must pass.
+        # Any veto = reject.
         if vetoes:
             return {
                 "verified": False,
@@ -5139,10 +5205,14 @@ class TradeExecutor:
                 day_obs = fresh_obs.get(target_date_str)
                 if day_obs is not None:
                     fresh_temp = day_obs["max"] if metric == "high" else day_obs["min"]
-                    # For LOW markets, discard sparse obs (same guard as analysis)
+                    # For LOW markets: sparse guard with daytime exception
                     obs_count = day_obs.get("obs_count", 0)
                     if metric == "low" and obs_count < 12:
-                        fresh_temp = None
+                        current_hour = get_city_local_hour(city_code)
+                        min_hour = get_min_cooling_hour(city_code)
+                        past_coolest = current_hour > min_hour + 2
+                        if not (past_coolest and obs_count >= 4):
+                            fresh_temp = None
 
                     if fresh_temp is not None:
                         # Re-run the physics check with fresh data
