@@ -26,7 +26,7 @@ STRICT TRADING RULES (enforced by code):
   1. ONLY trade CLIMATE / WEATHER markets (temperature high/low bins).
   2. ONLY bet NO on markets where outcome is mathematically impossible (STRIKER mode).
   3. Scan ALL open temperature markets, prioritize mathematically near-impossible bins.
-  4. Use multi-source weather data + GEV extreme value statistics to confirm edge.
+  4. Use multi-source live weather data to confirm edge.
   5. If edge confirmed: bet ENTIRE account balance on NO (one market only).
   6. After placing trade, PAUSE until market resolves.
   7. Repeat daily.
@@ -65,7 +65,7 @@ import numpy as np
 import pandas as pd
 import requests
 from scipy import stats
-from scipy.stats import genextreme, norm
+from scipy.stats import norm
 from scipy.optimize import minimize
 from dotenv import load_dotenv
 
@@ -519,22 +519,6 @@ class WinterSoldierDB:
             )
         """)
 
-        # GEV model parameters per city/month — updated by Bayesian learning
-        cursor.execute("""
-            CREATE TABLE IF NOT EXISTS gev_params (
-                id INTEGER PRIMARY KEY AUTOINCREMENT,
-                city_code TEXT NOT NULL,
-                month INTEGER NOT NULL,
-                metric TEXT NOT NULL,
-                shape REAL NOT NULL,
-                loc REAL NOT NULL,
-                scale REAL NOT NULL,
-                n_observations INTEGER DEFAULT 0,
-                last_updated TEXT DEFAULT CURRENT_TIMESTAMP,
-                UNIQUE(city_code, month, metric)
-            )
-        """)
-
         # Daily learning log
         cursor.execute("""
             CREATE TABLE IF NOT EXISTS learning_log (
@@ -695,30 +679,6 @@ class WinterSoldierDB:
         cursor = self.conn.cursor()
         cursor.execute("SELECT * FROM trades WHERE status = 'resolved'")
         return [dict(row) for row in cursor.fetchall()]
-
-    def save_gev_params(self, city_code: str, month: int, metric: str,
-                        shape: float, loc: float, scale: float, n_obs: int):
-        """Upsert GEV distribution parameters for a city/month/metric."""
-        self.conn.cursor().execute("""
-            INSERT INTO gev_params (city_code, month, metric, shape, loc, scale,
-                                     n_observations, last_updated)
-            VALUES (?, ?, ?, ?, ?, ?, ?, ?)
-            ON CONFLICT(city_code, month, metric) DO UPDATE SET
-                shape=excluded.shape, loc=excluded.loc, scale=excluded.scale,
-                n_observations=excluded.n_observations, last_updated=excluded.last_updated
-        """, (city_code, month, metric, shape, loc, scale, n_obs,
-              datetime.datetime.now(datetime.timezone.utc).isoformat()))
-        self.conn.commit()
-
-    def get_gev_params(self, city_code: str, month: int, metric: str) -> Optional[Dict]:
-        """Retrieve stored GEV parameters if available."""
-        cursor = self.conn.cursor()
-        cursor.execute(
-            "SELECT * FROM gev_params WHERE city_code=? AND month=? AND metric=?",
-            (city_code, month, metric)
-        )
-        row = cursor.fetchone()
-        return dict(row) if row else None
 
     def log_learning(self, data: Dict):
         """Insert a daily learning log entry."""
@@ -1161,10 +1121,11 @@ class KalshiAPIClient:
 class WeatherDataEngine:
     """
     Multi-source weather data engine providing:
-      1. Historical daily max/min temperatures (30-50 years) from NOAA/Visual Crossing
-      2. Current NWS forecasts (official settlement source)
-      3. Ensemble forecasts from Open-Meteo (GFS 31-member ensemble)
-      4. Visual Crossing forecasts as independent cross-check
+      1. Current NWS forecasts (official settlement source)
+      2. Ensemble forecasts from Open-Meteo (GFS 31-member ensemble)
+      3. Visual Crossing forecasts as independent cross-check
+      4. NWS station observations (METAR/SPECI)
+      5. NWS CLI reports (Kalshi settlement source)
     """
 
     def __init__(self):
@@ -1172,9 +1133,6 @@ class WeatherDataEngine:
         self.session.headers.update({"User-Agent": NWS_USER_AGENT})
         # Thread-local sessions for concurrent API calls (requests.Session is NOT thread-safe)
         self._thread_local = threading.local()
-        # Cache for historical data to avoid redundant API calls within a session
-        self._hist_cache: Dict[str, pd.DataFrame] = {}
-        self._hist_cache_lock = threading.Lock()
 
     @property
     def _thread_session(self) -> requests.Session:
@@ -1184,192 +1142,7 @@ class WeatherDataEngine:
             self._thread_local.session.headers.update({"User-Agent": NWS_USER_AGENT})
         return self._thread_local.session
 
-    # --- Historical Data (NOAA CDO or Visual Crossing fallback) ---
-
-    def get_historical_temps(self, city_code: str, metric: str = "high",
-                              years_back: int = 30) -> pd.DataFrame:
-        """
-        Fetch historical daily temperatures for a city.
-
-        Tries NOAA CDO first (if token available), falls back to Visual Crossing.
-        Caches results for the session to avoid repeated API calls.
-
-        Args:
-            city_code: City identifier from CITY_CONFIG (e.g., "NY")
-            metric: "high" for daily max or "low" for daily min
-            years_back: Number of years of historical data to fetch
-
-        Returns:
-            DataFrame with columns ['date', 'temp'] where temp is in Fahrenheit.
-        """
-        cache_key = f"{city_code}_{metric}_{years_back}"
-
-        # Thread-safe cache check — prevents thundering herd where 6 threads
-        # all miss the cache and redundantly load the same 11K-row CSV
-        with self._hist_cache_lock:
-            if cache_key in self._hist_cache:
-                return self._hist_cache[cache_key]
-
-            # Check for cached CSV on disk
-            csv_path = DATA_DIR / f"hist_{city_code}_{metric}_{years_back}y.csv"
-            if csv_path.exists():
-                # Use cached data if less than 30 days old
-                file_age_days = (time.time() - csv_path.stat().st_mtime) / 86400
-                if file_age_days < 30:
-                    df = pd.read_csv(csv_path, parse_dates=["date"])
-                    self._hist_cache[cache_key] = df
-                    log.info(f"Loaded cached historical data: {csv_path} ({len(df)} records)")
-                    return df
-
-        cfg = CITY_CONFIG.get(city_code)
-        if not cfg:
-            raise ValueError(f"Unknown city code: {city_code}")
-
-        df = None
-
-        # Attempt 1: NOAA CDO API
-        if NOAA_API_TOKEN:
-            df = self._fetch_noaa_historical(cfg, metric, years_back)
-
-        # Attempt 2: Visual Crossing API (free tier — limited history)
-        if df is None or df.empty:
-            if VISUAL_CROSSING_API_KEY:
-                df = self._fetch_visual_crossing_historical(cfg, metric, years_back)
-
-        # Attempt 3: Open-Meteo historical archive (free, no key needed)
-        if df is None or df.empty:
-            df = self._fetch_open_meteo_historical(cfg, metric, years_back)
-
-        if df is not None and not df.empty:
-            # Cache to disk
-            df.to_csv(csv_path, index=False)
-            with self._hist_cache_lock:
-                self._hist_cache[cache_key] = df
-            log.info(f"Fetched & cached historical data for {city_code}/{metric}: {len(df)} records")
-        else:
-            log.warning(f"No historical data available for {city_code}/{metric}")
-            df = pd.DataFrame(columns=["date", "temp"])
-
-        return df
-
-    def _fetch_noaa_historical(self, cfg: Dict, metric: str,
-                                years_back: int) -> Optional[pd.DataFrame]:
-        """Fetch from NOAA Climate Data Online (CDO) API."""
-        try:
-            datatype = "TMAX" if metric == "high" else "TMIN"
-            end_date = datetime.date.today()
-            start_date = end_date.replace(year=end_date.year - years_back)
-
-            records = []
-            # NOAA limits to 1 year per request, so iterate year by year
-            current_start = start_date
-            while current_start < end_date:
-                current_end = min(
-                    current_start.replace(year=current_start.year + 1) - datetime.timedelta(days=1),
-                    end_date
-                )
-                url = "https://www.ncdc.noaa.gov/cdo-web/api/v2/data"
-                params = {
-                    "datasetid": "GHCND",
-                    "stationid": f"GHCND:{cfg['noaa_station']}",
-                    "datatypeid": datatype,
-                    "startdate": current_start.isoformat(),
-                    "enddate": current_end.isoformat(),
-                    "units": "standard",  # Fahrenheit
-                    "limit": 1000,
-                }
-                headers = {"token": NOAA_API_TOKEN}
-
-                resp = self._thread_session.get(url, params=params, headers=headers, timeout=30)
-                if resp.status_code == 200:
-                    data = resp.json().get("results", [])
-                    for r in data:
-                        records.append({
-                            "date": r["date"][:10],
-                            "temp": r["value"],
-                        })
-                else:
-                    log.debug(f"NOAA API returned {resp.status_code} for {current_start}")
-
-                current_start = current_end + datetime.timedelta(days=1)
-                time.sleep(0.3)  # Rate limit courtesy
-
-            if records:
-                df = pd.DataFrame(records)
-                df["date"] = pd.to_datetime(df["date"])
-                return df
-        except Exception as e:
-            log.debug(f"NOAA historical fetch failed: {e}")
-        return None
-
-    def _fetch_visual_crossing_historical(self, cfg: Dict, metric: str,
-                                           years_back: int) -> Optional[pd.DataFrame]:
-        """Fetch from Visual Crossing Weather API (free tier: limited days)."""
-        try:
-            end_date = datetime.date.today()
-            # Free tier is limited; fetch last 5 years max from VC
-            vc_years = min(years_back, 5)
-            start_date = end_date.replace(year=end_date.year - vc_years)
-
-            url = (
-                f"https://weather.visualcrossing.com/VisualCrossingWebServices/rest/services/"
-                f"timeline/{cfg['lat']},{cfg['lon']}/{start_date.isoformat()}/{end_date.isoformat()}"
-            )
-            params = {
-                "unitGroup": "us",
-                "include": "days",
-                "key": VISUAL_CROSSING_API_KEY,
-                "contentType": "json",
-            }
-
-            resp = self._thread_session.get(url, params=params, timeout=60)
-            if resp.status_code == 200:
-                data = resp.json().get("days", [])
-                col = "tempmax" if metric == "high" else "tempmin"
-                records = [{"date": d["datetime"], "temp": d[col]} for d in data if col in d]
-                df = pd.DataFrame(records)
-                df["date"] = pd.to_datetime(df["date"])
-                return df
-        except Exception as e:
-            log.debug(f"Visual Crossing historical fetch failed: {e}")
-        return None
-
-    def _fetch_open_meteo_historical(self, cfg: Dict, metric: str,
-                                      years_back: int) -> Optional[pd.DataFrame]:
-        """
-        Fetch from Open-Meteo Historical Weather API (free, no key needed).
-        Provides ERA5 reanalysis data going back to 1940.
-        """
-        try:
-            end_date = datetime.date.today() - datetime.timedelta(days=5)  # ERA5 has ~5 day lag
-            start_date = end_date.replace(year=end_date.year - years_back)
-
-            var = "temperature_2m_max" if metric == "high" else "temperature_2m_min"
-            url = "https://archive-api.open-meteo.com/v1/archive"
-            params = {
-                "latitude": cfg["lat"],
-                "longitude": cfg["lon"],
-                "start_date": start_date.isoformat(),
-                "end_date": end_date.isoformat(),
-                "daily": var,
-                "temperature_unit": "fahrenheit",
-                "timezone": cfg.get("timezone", "America/New_York"),
-            }
-
-            resp = self._thread_session.get(url, params=params, timeout=120)
-            if resp.status_code == 200:
-                data = resp.json()
-                daily = data.get("daily", {})
-                dates = daily.get("time", [])
-                temps = daily.get(var, [])
-                if dates and temps:
-                    df = pd.DataFrame({"date": dates, "temp": temps})
-                    df["date"] = pd.to_datetime(df["date"])
-                    df = df.dropna(subset=["temp"])
-                    return df
-        except Exception as e:
-            log.debug(f"Open-Meteo historical fetch failed: {e}")
-        return None
+    # --- Current Forecasts and Live Data ---
 
     # --- Current Forecasts (NWS + Open-Meteo Ensemble + Visual Crossing) ---
 
@@ -2260,276 +2033,24 @@ class WeatherDataEngine:
 
 
 # ============================================================================
-# STATISTICAL ANALYSIS ENGINE — GEV + Monte Carlo + Bayesian Learning
+# STATISTICAL ANALYSIS ENGINE — Monte Carlo + Live Probability Combining
 # ============================================================================
 
 class StatisticalEngine:
     """
-    Extreme value theory (EVT) engine for computing tail probabilities.
+    Statistical engine for computing probabilities from live weather data.
 
     Core methods:
-      1. Fit Generalized Extreme Value (GEV) distribution to historical temperature data
-      2. Compute exact tail probabilities P(T >= threshold) or P(T <= threshold)
-      3. Monte Carlo simulation using ensemble forecasts
-      4. Bootstrap confidence intervals on model probabilities
-      5. Bayesian updating of GEV parameters from past trade outcomes
+      1. Monte Carlo simulation using GFS ensemble forecasts (31 members)
+      2. Combined model probability from multiple live forecast sources
+      3. NWS accuracy tracking for forecast edge detection
     """
 
     def __init__(self, db: WinterSoldierDB):
         self.db = db
 
-    def fit_gev(self, temps: np.ndarray, city_code: str, month: int,
-                metric: str) -> Tuple[float, float, float]:
-        """
-        Fit a Generalized Extreme Value distribution to temperature data.
-
-        The GEV distribution is the theoretical limit distribution for block maxima
-        (or minima), making it the correct statistical model for extreme temperatures.
-
-        For daily highs: we fit GEV to annual/monthly maxima (block maxima approach).
-        For daily lows: we negate and fit GEV to capture the lower tail.
-
-        Args:
-            temps: Array of temperature observations (filtered to relevant month/DOY).
-            city_code: City identifier for caching parameters.
-            month: Month number (1-12).
-            metric: "high" or "low".
-
-        Returns:
-            Tuple of (shape, loc, scale) GEV parameters.
-        """
-        if len(temps) < 20:
-            log.warning(f"Insufficient data for GEV fit ({len(temps)} obs). Using stored params.")
-            stored = self.db.get_gev_params(city_code, month, metric)
-            if stored:
-                return stored["shape"], stored["loc"], stored["scale"]
-            # Fallback: use normal approximation
-            return 0.0, float(np.mean(temps)), float(np.std(temps))
-
-        try:
-            # For lows, we negate to make it a maxima problem, then negate back
-            fit_data = temps if metric == "high" else -temps
-
-            # MLE fit of GEV distribution
-            shape, loc, scale = genextreme.fit(fit_data, method="MLE")
-
-            # Validate fit quality — degenerate parameters cause downstream crashes
-            if not (np.isfinite(shape) and np.isfinite(loc) and np.isfinite(scale) and scale > 0):
-                log.warning(f"  GEV fit produced invalid params: shape={shape}, loc={loc}, scale={scale}")
-                return 0.0, float(np.mean(temps)), max(float(np.std(temps)), 1.0)
-
-            # For lows, negate location back to original domain.
-            # When fitting -data for minima→maxima transformation, only the location
-            # parameter is negated. The shape parameter governs tail heaviness and
-            # retains its sign — negating it would invert the tail behavior and
-            # underestimate extreme cold probabilities.
-            if metric == "low":
-                loc = -loc
-
-            # Persist the fitted parameters
-            self.db.save_gev_params(city_code, month, metric, shape, loc, scale, len(temps))
-
-            log.debug(
-                f"GEV fit for {city_code}/{month}/{metric}: "
-                f"shape={shape:.4f}, loc={loc:.2f}, scale={scale:.2f} (n={len(temps)})"
-            )
-            return shape, loc, scale
-
-        except Exception as e:
-            log.warning(f"GEV fit failed: {e}. Falling back to stored/normal params.")
-            stored = self.db.get_gev_params(city_code, month, metric)
-            if stored:
-                return stored["shape"], stored["loc"], stored["scale"]
-            return 0.0, float(np.mean(temps)), float(np.std(temps))
-
-    def compute_tail_probability(self, threshold: float, shape: float, loc: float,
-                                  scale: float, metric: str,
-                                  direction: str = "above") -> float:
-        """
-        Compute the probability of exceeding (or falling below) a temperature threshold
-        using the fitted GEV distribution.
-
-        For "high" markets asking "Will the high be >= X?":
-            P(YES) = P(T >= X) = 1 - GEV_CDF(X)
-
-        For "low" markets asking "Will the low be <= X?":
-            P(YES) = P(T <= X) = GEV_CDF(X) for the negated distribution
-
-        Args:
-            threshold: Temperature threshold in Fahrenheit.
-            shape, loc, scale: GEV parameters.
-            metric: "high" or "low".
-            direction: "above" for P(T >= threshold), "below" for P(T <= threshold).
-
-        Returns:
-            Probability as float in [0, 1].
-        """
-        try:
-            if metric == "low" and direction == "below":
-                # For low-side: P(T_min <= threshold) using negated GEV
-                # P(T_min <= X) = 1 - P(-T_min >= -X) = 1 - GEV_SF(-X; shape, -loc, scale)
-                p = genextreme.cdf(-threshold, shape, loc=-loc, scale=scale)
-                return float(np.clip(1.0 - p, 0, 1))
-            else:
-                # For high-side: P(T_max >= threshold) = 1 - GEV_CDF(threshold)
-                p = genextreme.sf(threshold, shape, loc=loc, scale=scale)
-                return float(np.clip(p, 0, 1))
-        except Exception as e:
-            log.warning(f"Tail probability computation failed: {e}")
-            return 0.5  # Uncertain — return 50% to prevent trading
-
-    def monte_carlo_probability(self, ensemble_temps: List[float],
-                                 threshold: float,
-                                 direction: str = "above",
-                                 n_simulations: int = 10000,
-                                 clip: bool = True) -> float:
-        """
-        Compute P(YES) via dual approach: ensemble counting + Monte Carlo simulation.
-
-        First computes raw ensemble counting probability (simple, transparent —
-        inspired by suislanchez bot which counts members directly). Then augments
-        with parametric Monte Carlo for smoother probability estimates, especially
-        when ensemble count gives coarse 3.2% steps (1/31 resolution).
-
-        The final probability is clipped to [0.05, 0.95] — a critical safety measure
-        from the suislanchez architecture that prevents catastrophic bets on outcomes
-        the model considers "certain" but weather can still surprise.
-
-        Args:
-            ensemble_temps: List of temperature values from ensemble members.
-            threshold: Temperature threshold.
-            direction: "above" for P(T >= threshold), "below" for P(T <= threshold).
-            n_simulations: Number of Monte Carlo draws.
-
-        Returns:
-            Monte Carlo estimated probability, clipped to [0.05, 0.95].
-        """
-        if not ensemble_temps or len(ensemble_temps) < 2:
-            return 0.5  # Insufficient data
-
-        ensemble = np.array(ensemble_temps, dtype=float)
-
-        # --- Method 1: Direct ensemble counting (transparent, no parametric assumptions) ---
-        if direction == "above":
-            count_p = float(np.mean(ensemble >= threshold))
-        else:
-            count_p = float(np.mean(ensemble <= threshold))
-
-        # --- Method 2: Parametric Monte Carlo (smoother, handles tail events better) ---
-        mean = np.mean(ensemble)
-        std = np.std(ensemble, ddof=1)
-        std = max(std, 0.1)  # Floor at 0.1°F (prevents div-by-zero without killing signal)
-
-        # Generate Monte Carlo samples from a t-distribution (heavier tails than normal)
-        samples = stats.t.rvs(df=5, loc=mean, scale=std, size=n_simulations)
-
-        if direction == "above":
-            mc_p = float(np.mean(samples >= threshold))
-        else:
-            mc_p = float(np.mean(samples <= threshold))
-
-        # --- Blend: weight ensemble counting (0.6) + Monte Carlo (0.4) ---
-        # Ensemble counting is more trustworthy but coarser; MC is smoother for tails
-        blended = 0.6 * count_p + 0.4 * mc_p
-
-        # --- Safety clip to [0.05, 0.95] for non-striker modes ---
-        # Prevents catastrophic losses from overconfident models.
-        # In striker mode (clip=False), the raw blended value is returned so that
-        # settlement locks requiring model_p_yes < 0.5% are not blocked by
-        # the artificial 5% floor.
-        if clip:
-            return float(np.clip(blended, 0.05, 0.95))
-        return float(np.clip(blended, 0.0, 1.0))
-
-    def bootstrap_confidence(self, temps: np.ndarray, threshold: float,
-                              metric: str, direction: str = "above",
-                              n_bootstrap: int = 500,
-                              precomputed_fits: Optional[List] = None) -> Tuple[float, float, float]:
-        """
-        Compute bootstrap confidence interval on the tail probability estimate.
-
-        Resamples the historical data, refits GEV each time, and computes the
-        tail probability — giving a distribution of P(YES) estimates.
-
-        If precomputed_fits is provided, skip the expensive resampling/fitting
-        and just evaluate tail probabilities using cached (shape, loc, scale) tuples.
-
-        Returns:
-            Tuple of (median_p, lower_95, upper_95) probability estimates.
-        """
-        if len(temps) < 30:
-            # Insufficient data for meaningful bootstrap. Return the point
-            # estimate with wide uncertainty bands that reflect our ignorance,
-            # not arbitrary 0.5x/2x multipliers.
-            p = self.compute_tail_probability(
-                threshold, *self.fit_gev(temps, "bootstrap", 1, metric), metric, direction
-            )
-            # Scale uncertainty by how little data we have (wider = less data)
-            uncertainty_scale = max(0.3, 1.0 - len(temps) / 60.0)  # 0.3-0.8 range
-            lower = float(np.clip(p - uncertainty_scale * p, 0.0, 1.0))
-            upper = float(np.clip(p + uncertainty_scale * (1.0 - p), 0.0, 1.0))
-            return p, lower, upper
-
-        # Use precomputed fits if available (shared across candidates with same city/metric/month)
-        if precomputed_fits is not None:
-            probabilities = []
-            for shape, loc, scale in precomputed_fits:
-                p = self.compute_tail_probability(threshold, shape, loc, scale, metric, direction)
-                probabilities.append(p)
-        else:
-            probabilities = []
-            for _ in range(n_bootstrap):
-                # Resample with replacement
-                boot_sample = np.random.choice(temps, size=len(temps), replace=True)
-                try:
-                    shape, loc, scale = genextreme.fit(boot_sample if metric == "high" else -boot_sample)
-                    if not (np.isfinite(shape) and np.isfinite(loc) and np.isfinite(scale) and scale > 0):
-                        continue  # Skip degenerate bootstrap sample
-                    if metric == "low":
-                        loc = -loc
-                        # Do NOT negate shape — consistent with fit_gev(). Shape governs
-                        # tail heaviness and retains its sign after the negation transform.
-                    p = self.compute_tail_probability(threshold, shape, loc, scale, metric, direction)
-                    probabilities.append(p)
-                except Exception:
-                    continue
-
-        if not probabilities:
-            return 0.5, 0.0, 1.0
-
-        probs = np.array(probabilities)
-        return (
-            float(np.median(probs)),
-            float(np.percentile(probs, 2.5)),
-            float(np.percentile(probs, 97.5)),
-        )
-
-    def bootstrap_resample_fits(self, temps: np.ndarray, metric: str,
-                                n_bootstrap: int = 500) -> List[Tuple[float, float, float]]:
-        """
-        Perform the expensive part of bootstrap: resample + fit GEV N times.
-
-        Returns a list of (shape, loc, scale) tuples that can be reused across
-        multiple candidates sharing the same city/metric/month (different thresholds).
-        This avoids fitting GEV 500× per candidate when 6 candidates share the same data.
-        """
-        fits = []
-        for _ in range(n_bootstrap):
-            boot_sample = np.random.choice(temps, size=len(temps), replace=True)
-            try:
-                shape, loc, scale = genextreme.fit(boot_sample if metric == "high" else -boot_sample)
-                if not (np.isfinite(shape) and np.isfinite(loc) and np.isfinite(scale) and scale > 0):
-                    continue
-                if metric == "low":
-                    loc = -loc
-                fits.append((shape, loc, scale))
-            except Exception:
-                continue
-        return fits
-
     def combined_model_probability(
         self,
-        gev_p_yes: float,
         mc_p_yes: float,
         nws_p_yes: Optional[float],
         vc_p_yes: Optional[float],
@@ -2537,20 +2058,11 @@ class StatisticalEngine:
         multi_model_p_yes: Optional[float] = None,
     ) -> float:
         """
-        Combine multiple probability estimates into a single model P(YES).
+        Combine multiple live probability estimates into a single model P(YES).
 
-        LIVE-DATA-DOMINANT weighting: current forecast sources (NWS, GFS ensemble,
-        VC, multi-model, NWS hourly) are the primary inputs. GEV 30-year historical
-        climatology is REFERENCE ONLY — it provides context but does not influence
-        the combined probability used for lock decisions.
-
-        GEV answers: "historically, how often does city X reach temp Y in month Z?"
-        That's useful context but irrelevant when we have 6+ live forecast sources
-        telling us what will happen TODAY. We're making intraday decisions based on
-        current conditions, not 30-year averages.
+        Uses only current/forecast data sources — no historical climatology.
 
         Args:
-            gev_p_yes: GEV tail probability from historical data (REFERENCE ONLY).
             mc_p_yes: Monte Carlo probability from GFS ensemble forecasts.
             nws_p_yes: Estimated P(YES) from NWS point forecast (can be None).
             vc_p_yes: Estimated P(YES) from Visual Crossing forecast (can be None).
@@ -2558,18 +2070,10 @@ class StatisticalEngine:
             multi_model_p_yes: Estimated P(YES) from multi-model consensus (can be None).
 
         Returns:
-            Weighted combined P(YES) from LIVE sources only.
+            Weighted combined P(YES) from live sources.
         """
         estimates = []
         weights = []
-
-        # GEV historical — REFERENCE ONLY. Logged for context but excluded from
-        # the weighted combination. GEV is an unconditional 30-year climatological
-        # probability that doesn't account for today's weather pattern, current
-        # observations, or the specific forecast for this day. Including it in the
-        # weighted average pulls model_p_yes toward the historical base rate,
-        # blocking locks that live data confirms as guaranteed.
-        # (GEV is still used independently for informational logging upstream.)
 
         # Ensemble Monte Carlo — high weight (31-member GFS ensemble, current run)
         estimates.append(mc_p_yes)
@@ -3321,19 +2825,6 @@ class DeepAnalysisEngine:
         self.stats = stats_engine
         self.scanner = scanner
         self.db = db
-        # Cache GEV fit parameters per city/metric/month to avoid re-fitting
-        # for multiple candidates in the same city on the same date
-        self._gev_cache: Dict[str, Dict] = {}
-        self._gev_cache_lock = threading.Lock()
-        # Cache bootstrap GEV fits per city/metric/month — the expensive part
-        # (500 resamples × genextreme.fit) is done ONCE and shared across all
-        # candidates with different thresholds in the same city/metric/month
-        self._bootstrap_fits_cache: Dict[str, List] = {}
-        self._bootstrap_cache_lock = threading.Lock()
-        # Per-key locks: threads for the SAME city/metric/month wait for the
-        # first thread's result; threads for DIFFERENT keys proceed in parallel
-        self._bootstrap_key_locks: Dict[str, threading.Lock] = {}
-        self._gev_key_locks: Dict[str, threading.Lock] = {}
 
     # --- Market Microstructure Analysis (inspired by cpratim/Kalshi-Weather-Trading) ---
 
@@ -4000,119 +3491,9 @@ class DeepAnalysisEngine:
         log.info(f"  Threshold: {threshold}°F ({direction}) | Market P(YES): {market_p_yes:.1%}")
         log.info(f"{'='*60}")
 
-        # --- Step 1: Historical GEV Analysis ---
         target_date_str = candidate.get("target_date")
-        if target_date_str:
-            target_date = datetime.date.fromisoformat(target_date_str)
-            target_month = target_date.month
-            target_doy = target_date.timetuple().tm_yday
-        else:
-            target_month = datetime.date.today().month
-            target_doy = datetime.date.today().timetuple().tm_yday
 
-        # Check if we have a cached GEV fit for this city/metric/month
-        # Per-key locking: threads for the SAME city/metric/month wait for the
-        # first thread to compute; threads for DIFFERENT keys proceed in parallel
-        gev_cache_key = f"{city_code}_{metric}_{target_month}"
-
-        # Get or create per-key lock
-        with self._gev_cache_lock:
-            if gev_cache_key not in self._gev_key_locks:
-                self._gev_key_locks[gev_cache_key] = threading.Lock()
-            gev_key_lock = self._gev_key_locks[gev_cache_key]
-
-        with gev_key_lock:
-            cached_gev = self._gev_cache.get(gev_cache_key)
-
-            if cached_gev:
-                seasonal_temps = cached_gev["seasonal_temps"]
-                shape, loc, scale = cached_gev["shape"], cached_gev["loc"], cached_gev["scale"]
-            else:
-                hist_df = self.weather.get_historical_temps(city_code, metric, years_back=30)
-                if hist_df.empty:
-                    analysis["rejection_reason"] = "No historical data available"
-                    log.warning(f"  REJECTED: {analysis['rejection_reason']}")
-                    return analysis
-
-                # Filter historical data to same time of year (±15 days window)
-                hist_df["doy"] = hist_df["date"].dt.dayofyear
-                doy_window = 15
-                if target_doy <= doy_window:
-                    mask = (hist_df["doy"] <= target_doy + doy_window) | \
-                           (hist_df["doy"] >= 365 + target_doy - doy_window)
-                elif target_doy >= 365 - doy_window:
-                    mask = (hist_df["doy"] >= target_doy - doy_window) | \
-                           (hist_df["doy"] <= target_doy + doy_window - 365)
-                else:
-                    mask = (hist_df["doy"] >= target_doy - doy_window) & \
-                           (hist_df["doy"] <= target_doy + doy_window)
-
-                seasonal_temps = hist_df.loc[mask, "temp"].dropna().values
-
-                if len(seasonal_temps) < 30:
-                    mask_wide = (hist_df["date"].dt.month == target_month)
-                    seasonal_temps = hist_df.loc[mask_wide, "temp"].dropna().values
-
-                if len(seasonal_temps) < 20:
-                    analysis["rejection_reason"] = f"Insufficient historical data ({len(seasonal_temps)} obs)"
-                    log.warning(f"  REJECTED: {analysis['rejection_reason']}")
-                    return analysis
-
-                # Fit GEV and cache it — protected by per-key lock
-                shape, loc, scale = self.stats.fit_gev(seasonal_temps, city_code, target_month, metric)
-                self._gev_cache[gev_cache_key] = {
-                    "seasonal_temps": seasonal_temps,
-                    "shape": shape, "loc": loc, "scale": scale,
-                }
-
-        gev_p_yes = self.stats.compute_tail_probability(
-            threshold, shape, loc, scale, metric, direction
-        )
-
-        # Bootstrap confidence interval — reuse cached GEV fits across candidates
-        # that share the same city/metric/month (e.g., 6 CHI/low candidates at
-        # different thresholds). The expensive part (500 × genextreme.fit) is done
-        # ONCE by the first thread; subsequent threads reuse the cached fits and
-        # only evaluate the cheap CDF for their specific threshold.
-        bootstrap_key = gev_cache_key
-
-        # Get or create per-key lock for bootstrap
-        with self._bootstrap_cache_lock:
-            if bootstrap_key not in self._bootstrap_key_locks:
-                self._bootstrap_key_locks[bootstrap_key] = threading.Lock()
-            bs_key_lock = self._bootstrap_key_locks[bootstrap_key]
-
-        # Per-key lock: first thread computes 500 fits, others wait then reuse
-        with bs_key_lock:
-            cached_fits = self._bootstrap_fits_cache.get(bootstrap_key)
-            if cached_fits is None and len(seasonal_temps) >= 30:
-                cached_fits = self.stats.bootstrap_resample_fits(seasonal_temps, metric)
-                self._bootstrap_fits_cache[bootstrap_key] = cached_fits
-
-        p_median, p_lower, p_upper = self.stats.bootstrap_confidence(
-            seasonal_temps, threshold, metric, direction,
-            precomputed_fits=cached_fits
-        )
-
-        analysis["gev_p_yes"] = gev_p_yes
-        analysis["gev_shape"] = shape
-        analysis["gev_loc"] = loc
-        analysis["gev_scale"] = scale
-        analysis["bootstrap_p_median"] = p_median
-        analysis["bootstrap_p_lower"] = p_lower
-        analysis["bootstrap_p_upper"] = p_upper
-        analysis["hist_n_obs"] = len(seasonal_temps)
-        analysis["hist_mean"] = float(np.mean(seasonal_temps))
-        analysis["hist_std"] = float(np.std(seasonal_temps))
-        analysis["hist_min"] = float(np.min(seasonal_temps))
-        analysis["hist_max"] = float(np.max(seasonal_temps))
-
-        log.info(f"  GEV P(YES) = {gev_p_yes:.4%}")
-        log.info(f"  Bootstrap: median={p_median:.4%}, 95%CI=[{p_lower:.4%}, {p_upper:.4%}]")
-        log.info(f"  Historical: mean={analysis['hist_mean']:.1f}, std={analysis['hist_std']:.1f}, "
-                 f"range=[{analysis['hist_min']:.0f}, {analysis['hist_max']:.0f}]")
-
-        # --- Step 2: Ensemble Monte Carlo (reuse prefetched data if available) ---
+        # --- Step 1: Ensemble Monte Carlo (reuse prefetched data if available) ---
         ensemble = prefetched["ensemble"] if prefetched else self.weather.get_ensemble_forecast(city_code)
         mc_p_yes = 0.5  # Default if ensemble unavailable
 
@@ -4300,7 +3681,7 @@ class DeepAnalysisEngine:
         # --- Step 5b: Combined Model P(YES) ---
         # All sources now flow into the weighted combination
         model_p_yes = self.stats.combined_model_probability(
-            gev_p_yes, mc_p_yes, nws_p_yes, vc_p_yes,
+            mc_p_yes, nws_p_yes, vc_p_yes,
             nws_hourly_p_yes=nws_hourly_p_yes,
             multi_model_p_yes=multi_model_p_yes,
         )
@@ -4638,11 +4019,6 @@ class DeepAnalysisEngine:
                 if nws_hourly_max is not None and (nws_hourly_max - threshold) > 20:
                     source_gaps.append(f"NWS_HR(gap={nws_hourly_max - threshold:.0f}°F above)")
 
-            # GEV historical
-            gev_p = analysis.get("gev_p_yes")
-            if gev_p is not None and gev_p < 0.001:
-                source_gaps.append("GEV")
-
             # Monte Carlo ensemble
             mc_p = analysis.get("mc_p_yes")
             if mc_p is not None and mc_p < 0.005:
@@ -4697,9 +4073,7 @@ class DeepAnalysisEngine:
                         f"ALL sources confirm impossibility: [{', '.join(source_gaps)}] "
                         f"({len(source_gaps)}/{min_settlement_sources} required"
                         f"{', FUTURE DATE' if is_future else ''}). "
-                        f"Model P(YES)={model_p_yes:.4%} (live sources). "
-                        f"GEV reference: P(YES)={analysis.get('gev_p_yes', 0):.4%}, "
-                        f"bootstrap upper={p_upper:.4%}. "
+                        f"Model P(YES)={model_p_yes:.4%}. "
                         f"Strike {threshold}°F is unreachable."
                     )
                     log.info(f"  SETTLEMENT LOCK: {lock_reason}")
@@ -4895,7 +4269,6 @@ class DeepAnalysisEngine:
             "roi_pct": roi_pct,
             "position_cap": position_cap,
             "model_p_yes": model_p_yes,
-            "bootstrap_p_upper": p_upper,
             "observed_temp": analysis.get("observed_max"),
             "nws_hourly_temp": analysis.get("nws_hourly_max"),
             "lock_reason": lock_reason,
@@ -5130,27 +4503,6 @@ class DeepAnalysisEngine:
         # ─── SIMULATION 5: HISTORICAL GEV TAIL (REFERENCE ONLY) ───
         # GEV 30-year historical probability is logged for context but does NOT
         # veto locks. It answers "historically, how often does this happen?" —
-        # which is irrelevant when live data confirms what IS happening today.
-        # The 4 live simulations above (physics, NWS hourly, ensemble, multi-model)
-        # are the actual verification; GEV is a reference data point.
-        gev_p = analysis.get("gev_p_yes")
-        p_upper = analysis.get("bootstrap_p_upper", 1.0)
-        if gev_p is not None:
-            gev_ok = p_upper < 0.02
-            simulations["historical_gev"] = {
-                "gev_p_yes": gev_p,
-                "bootstrap_upper": p_upper,
-                "passes": None,  # Advisory only — never vetoes
-                "detail": f"GEV P(YES)={gev_p:.4%}, bootstrap upper={p_upper:.4%} [REFERENCE]"
-            }
-            if not gev_ok:
-                log.info(
-                    f"  GEV REFERENCE: 30-year P(YES)={gev_p:.2%}, bootstrap upper={p_upper:.2%} "
-                    f"(historical context only — does not veto live data)"
-                )
-        else:
-            simulations["historical_gev"] = {"passes": None, "detail": "No GEV data"}
-
         # ─── VERDICT ───
         # Count how many simulations ran and how many passed.
         ran = [k for k, v in simulations.items() if v.get("passes") is not None]
@@ -5793,14 +5145,11 @@ class TradeExecutor:
                 "trade_mode": TRADE_MODE,
                 "sizing": "kelly" if TRADE_MODE != "conservative" else "full_account",
                 "limit_sell_price": 99,
-                "gev_p_yes": analysis.get("gev_p_yes"),
                 "mc_p_yes": analysis.get("mc_p_yes"),
                 "nws_p_yes": analysis.get("nws_p_yes"),
                 "nws_hourly_max": analysis.get("nws_hourly_max"),
                 "observed_max": analysis.get("observed_max"),
                 "vc_p_yes": analysis.get("vc_p_yes"),
-                "bootstrap_p_upper": analysis.get("bootstrap_p_upper"),
-                "hist_n_obs": analysis.get("hist_n_obs"),
                 "orderbook_depth_no": analysis.get("orderbook_depth_no"),
                 "forecast_edge_pct": analysis.get("forecast_edge_pct"),
                 "striker_lock_type": analysis.get("striker_lock_type"),
@@ -6248,44 +5597,7 @@ class ResolutionEngine:
             except (json.JSONDecodeError, TypeError):
                 notes = {}
 
-            # Bayesian scale adjustment: losses widen tails (+5%), wins
-            # shrink them slightly (-1%) so the model doesn't ratchet in
-            # one direction forever.  The asymmetry (5× stronger for losses)
-            # ensures rare tail events still dominate the update signal.
             outcome = trade.get("resolved_outcome")
-            if outcome in ("win", "loss"):
-                target_date = trade.get("timestamp", "")[:10]
-                try:
-                    month = int(target_date.split("-")[1]) if target_date else 1
-                except (ValueError, IndexError):
-                    month = 1
-
-                metric = "high"  # Determine from series ticker
-                series = trade.get("series_ticker", "")
-                if "LOW" in (series or "").upper():
-                    metric = "low"
-
-                stored = self.db.get_gev_params(city_code, month, metric)
-                if stored:
-                    if outcome == "loss":
-                        # Tail event occurred — fatten tails
-                        new_scale = stored["scale"] * 1.05
-                        label = "loss-adjusted +5%"
-                    else:
-                        # Win — gently shrink tails back toward MLE
-                        new_scale = stored["scale"] * 0.99
-                        label = "win-adjusted -1%"
-                    # Bound scale to prevent runaway drift from compounding updates
-                    new_scale = max(0.5, min(new_scale, stored["scale"] * 2.0))
-                    self.db.save_gev_params(
-                        city_code, month, metric,
-                        stored["shape"], stored["loc"], new_scale,
-                        stored["n_observations"]
-                    )
-                    log.debug(
-                        f"  Bayesian update: {city_code}/{month}/{metric} "
-                        f"scale {stored['scale']:.2f} -> {new_scale:.2f} ({label})"
-                    )
 
 
 
@@ -7419,22 +6731,6 @@ class WinterSoldier:
             else:
                 # Data source rows
                 sources = []
-
-                gev_p = cand.get("gev_p_yes")
-                if gev_p is not None:
-                    n_obs = cand.get("hist_n_obs", 0)
-                    h_mean = cand.get("hist_mean", 0)
-                    sources.append(("GEV Historical", f"P(YES)={gev_p:.4%}", f"{n_obs} obs, mean={h_mean:.1f}\u00b0F", True))
-                else:
-                    sources.append(("GEV Historical", "\u2014", "", False))
-
-                bs_med = cand.get("bootstrap_p_median")
-                bs_lo = cand.get("bootstrap_p_lower")
-                bs_hi = cand.get("bootstrap_p_upper")
-                if bs_med is not None:
-                    sources.append(("Bootstrap 95% CI", f"[{bs_lo:.4%}..{bs_hi:.4%}]", f"med={bs_med:.4%}", True))
-                else:
-                    sources.append(("Bootstrap 95% CI", "\u2014", "", False))
 
                 mc_p = cand.get("mc_p_yes")
                 if mc_p is not None:
