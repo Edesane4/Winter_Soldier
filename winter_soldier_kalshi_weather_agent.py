@@ -3788,6 +3788,27 @@ class DeepAnalysisEngine:
             else:
                 log.warning(f"  Ensemble: no member data for {key}")
 
+        # Fallback: synthesize MC estimate from multi-model spread when ensemble
+        # is unavailable (rate-limited). Uses 7 model forecasts + Gaussian noise
+        # to approximate 31-member ensemble behavior. Much better than 0.5 default.
+        if abs(mc_p_yes - 0.5) < 0.0001 and prefetched and prefetched.get("multi_model"):
+            multi = prefetched["multi_model"]
+            model_temps = [f.get(metric) for f in multi.values() if f.get(metric) is not None]
+            if len(model_temps) >= 3:
+                model_mean = float(np.mean(model_temps))
+                model_std = max(float(np.std(model_temps)), 1.0)  # Floor at 1°F
+                # Generate 31 synthetic samples matching ensemble member count
+                rng = np.random.default_rng(hash((city_code, target_date_str, threshold)) & 0xFFFFFFFF)
+                synthetic_temps = rng.normal(model_mean, model_std, 31).tolist()
+                mc_p_yes = self.stats.monte_carlo_probability(
+                    synthetic_temps, threshold, direction,
+                    clip=(TRADE_MODE != "striker"),
+                )
+                analysis["mc_member_count"] = 31
+                analysis["mc_synthetic"] = True
+                log.info(f"  Ensemble unavailable — synthetic MC from {len(model_temps)} models: "
+                         f"mean={model_mean:.1f}°F, std={model_std:.1f}°F → P(YES)={mc_p_yes:.4%}")
+
         analysis["mc_p_yes"] = mc_p_yes
         log.info(f"  Monte Carlo P(YES) = {mc_p_yes:.4%}")
 
