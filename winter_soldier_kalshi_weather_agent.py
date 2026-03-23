@@ -3003,7 +3003,7 @@ class DeepAnalysisEngine:
             return self.weather.get_visual_crossing_forecast(city_code)
 
         def fetch_multi():
-            return self.weather.get_multi_model_forecast(city_code, None)
+            return self.weather.get_multi_model_forecast(city_code, today_str)
 
         def fetch_ensemble():
             return self.weather.get_ensemble_forecast(city_code)
@@ -3750,7 +3750,17 @@ class DeepAnalysisEngine:
         analysis["vc_p_yes"] = vc_p_yes
 
         # --- Step 5a: Multi-Model Forecast (compute BEFORE combined probability) ---
-        multi_model = prefetched["multi_model"] if prefetched else self.weather.get_multi_model_forecast(city_code, target_date_str)
+        # Prefetched multi_model is keyed to today's date. If this candidate targets
+        # a future date, re-fetch with the correct target_date to avoid using today's
+        # forecast temps for a different day.
+        multi_model = None
+        if prefetched and prefetched.get("multi_model"):
+            if target_date_str == datetime.date.today().isoformat():
+                multi_model = prefetched["multi_model"]
+            else:
+                multi_model = self.weather.get_multi_model_forecast(city_code, target_date_str)
+        elif not prefetched:
+            multi_model = self.weather.get_multi_model_forecast(city_code, target_date_str)
         multi_model_p_yes = None
         if multi_model:
             model_temps = [f.get(metric) for f in multi_model.values() if f.get(metric) is not None]
@@ -4106,56 +4116,74 @@ class DeepAnalysisEngine:
         # ═══════════════════════════════════════════════════════════════
         if lock_type is None:
             source_gaps = []
+            # Track source FAMILIES to prevent correlated GFS sources from
+            # being triple-counted. NWS point forecast, NWS hourly, and MC
+            # ensemble all derive from the GFS model — they are NOT independent.
+            # We count them individually for logging, but enforce that at least
+            # one NON-GFS source (VC, OBS, CLI, MULTI) must also confirm.
+            gfs_family_count = 0   # NWS, NWS_HR, MC — all GFS-derived
+            non_gfs_count = 0      # VC, OBS, CLI, MULTI — truly independent
 
-            # NWS forecast
+            # NWS forecast (GFS-derived)
             nws_p = analysis.get("nws_p_yes")
             if nws_p is not None and nws_p < 0.001:
                 source_gaps.append("NWS")
+                gfs_family_count += 1
 
-            # NWS hourly
+            # NWS hourly (GFS-derived)
             nws_hourly_max = analysis.get("nws_hourly_max")
             if direction == "above":
                 if nws_hourly_max is not None and (threshold - nws_hourly_max) > 20:
                     source_gaps.append(f"NWS_HR(gap={threshold - nws_hourly_max:.0f}°F)")
+                    gfs_family_count += 1
             else:  # below — forecast min must be 20°F+ ABOVE strike
                 if nws_hourly_max is not None and (nws_hourly_max - threshold) > 20:
                     source_gaps.append(f"NWS_HR(gap={nws_hourly_max - threshold:.0f}°F above)")
+                    gfs_family_count += 1
 
-            # Monte Carlo ensemble
+            # Monte Carlo ensemble (GFS-derived)
             mc_p = analysis.get("mc_p_yes")
             if mc_p is not None and mc_p < 0.005:
                 source_gaps.append("MC")
+                gfs_family_count += 1
 
-            # Visual Crossing
+            # Visual Crossing (INDEPENDENT — uses proprietary model)
             vc_p = analysis.get("vc_p_yes")
             if vc_p is not None and vc_p < 0.001:
                 source_gaps.append("VC")
+                non_gfs_count += 1
 
-            # Multi-model consensus
+            # Multi-model consensus (INDEPENDENT — aggregates 7+ models)
             multi_mean = analysis.get("multi_model_mean")
             multi_count = analysis.get("multi_model_count", 0)
             if direction == "above":
                 if multi_mean is not None and multi_count >= 3 and (threshold - multi_mean) > 20:
                     source_gaps.append(f"MULTI({multi_count},gap={threshold - multi_mean:.0f}°F)")
+                    non_gfs_count += 1
             else:
                 if multi_mean is not None and multi_count >= 3 and (multi_mean - threshold) > 20:
                     source_gaps.append(f"MULTI({multi_count},gap={multi_mean - threshold:.0f}°F above)")
+                    non_gfs_count += 1
 
-            # Station observation (strongest evidence)
+            # Station observation (INDEPENDENT — ground truth)
             if direction == "above":
                 if observed_max is not None and (threshold - observed_max) > 20:
                     source_gaps.append(f"OBS(gap={threshold - observed_max:.0f}°F)")
+                    non_gfs_count += 1
             else:
                 if observed_max is not None and (observed_max - threshold) > 20:
                     source_gaps.append(f"OBS(gap={observed_max - threshold:.0f}°F above)")
+                    non_gfs_count += 1
 
-            # NWS CLI — Kalshi's EXACT settlement source (strongest possible evidence)
+            # NWS CLI — Kalshi's EXACT settlement source (INDEPENDENT — official record)
             cli_temp = analysis.get("cli_temp")
             if cli_temp is not None:
                 if direction == "above" and (threshold - cli_temp) > 20:
                     source_gaps.append(f"CLI(gap={threshold - cli_temp:.0f}°F)")
+                    non_gfs_count += 1
                 elif direction == "below" and (cli_temp - threshold) > 20:
                     source_gaps.append(f"CLI(gap={cli_temp - threshold:.0f}°F above)")
+                    non_gfs_count += 1
 
             # Future dates require MORE evidence than today (no observations possible).
             # Today: 3+ sources is sufficient (observations are the strongest evidence).
@@ -4163,7 +4191,12 @@ class DeepAnalysisEngine:
             is_future = (target_date_str != today_str)
             min_settlement_sources = 4 if is_future else 3
 
-            if len(source_gaps) >= min_settlement_sources:
+            # CRITICAL: GFS-family sources (NWS, NWS_HR, MC) share the same
+            # underlying model. Count GFS family as at most 1 independent source
+            # for the purpose of meeting the minimum, then add non-GFS sources.
+            independent_source_count = min(gfs_family_count, 1) + non_gfs_count
+
+            if len(source_gaps) >= min_settlement_sources and independent_source_count >= 2:
                 # Settlement lock condition: model_p_yes (from LIVE sources only,
                 # GEV excluded) must be < 0.5%. Bootstrap/GEV upper bound is
                 # logged for reference but does NOT gate the lock — it's a
@@ -4173,12 +4206,25 @@ class DeepAnalysisEngine:
                     lock_type = "SETTLEMENT"
                     lock_reason = (
                         f"ALL sources confirm impossibility: [{', '.join(source_gaps)}] "
-                        f"({len(source_gaps)}/{min_settlement_sources} required"
+                        f"({len(source_gaps)}/{min_settlement_sources} required, "
+                        f"{independent_source_count} independent families"
                         f"{', FUTURE DATE' if is_future else ''}). "
                         f"Model P(YES)={model_p_yes:.4%}. "
                         f"Strike {threshold}°F is unreachable."
                     )
                     log.info(f"  SETTLEMENT LOCK: {lock_reason}")
+                elif len(source_gaps) >= min_settlement_sources:
+                    log.info(
+                        f"  SETTLEMENT BLOCKED: {len(source_gaps)} sources confirm but "
+                        f"model P(YES)={model_p_yes:.4%} >= 0.50% threshold"
+                    )
+            elif len(source_gaps) >= min_settlement_sources and independent_source_count < 2:
+                log.info(
+                    f"  SETTLEMENT BLOCKED: {len(source_gaps)} sources confirm but only "
+                    f"{independent_source_count} independent families (need 2+). "
+                    f"GFS-family={gfs_family_count}, non-GFS={non_gfs_count}. "
+                    f"Cannot lock on correlated GFS sources alone."
+                )
 
         # ═══════════════════════════════════════════════════════════════
         # VERDICT
@@ -4259,6 +4305,21 @@ class DeepAnalysisEngine:
             f"  CORROBORATION: {corroboration['count']}/{min_corroboration} sources "
             f"[{', '.join(corroboration['names'])}]"
         )
+        # If any source actively contradicts (predicts YES), reject immediately.
+        # A "guaranteed NO" cannot coexist with a source predicting YES.
+        if corroboration.get("contradictions"):
+            analysis["striker_lock_type"] = None
+            analysis["recommendation"] = "REJECT"
+            analysis["projected_win_pct"] = model_p_no * 100.0
+            analysis["rejection_reason"] = (
+                f"SOURCE CONTRADICTION: {lock_type} lock rejected — "
+                f"{len(corroboration['contradictions'])} source(s) actively predict YES: "
+                f"{corroboration['contradictions']}. "
+                f"Cannot call this a guaranteed NO when sources disagree on direction."
+            )
+            log.error(f"  {analysis['rejection_reason']}")
+            return analysis
+
         if corroboration["count"] < min_corroboration:
             analysis["striker_lock_type"] = None
             analysis["recommendation"] = "REJECT"
@@ -4412,13 +4473,16 @@ class DeepAnalysisEngine:
                 sources.append(f"NWS_HR({nws_hourly_max}°F)")
 
         # 3. NWS point forecast (P(YES) near zero)
+        # Threshold matches SETTLEMENT detection (0.001) — corroboration must
+        # be at least as strict as the detection that triggered the lock.
         nws_p = analysis.get("nws_p_yes")
-        if nws_p is not None and nws_p < 0.01:
+        if nws_p is not None and nws_p < 0.001:
             sources.append(f"NWS(p={nws_p:.4f})")
 
         # 4. Visual Crossing forecast
+        # Threshold matches SETTLEMENT detection (0.001)
         vc_p = analysis.get("vc_p_yes")
-        if vc_p is not None and vc_p < 0.01:
+        if vc_p is not None and vc_p < 0.001:
             sources.append(f"VC(p={vc_p:.4f})")
 
         # 5. GEV historical distribution (REFERENCE — logged but not counted
@@ -4428,8 +4492,9 @@ class DeepAnalysisEngine:
         # the real corroboration.
 
         # 6. Monte Carlo ensemble
+        # Threshold matches SETTLEMENT detection (0.005)
         mc_p = analysis.get("mc_p_yes")
-        if mc_p is not None and mc_p < 0.01:
+        if mc_p is not None and mc_p < 0.005:
             sources.append(f"MC(p={mc_p:.4f})")
 
         # 7. Multi-model consensus (counts as 1 source since same API)
@@ -4450,6 +4515,65 @@ class DeepAnalysisEngine:
                 sources.append(f"CLI({cli_temp}°F)")
             elif direction == "below" and (cli_temp - threshold) > STRIKER_SAFETY_BUFFER_F:
                 sources.append(f"CLI({cli_temp}°F)")
+
+        # ─── SOURCE CONTRADICTION CHECK ─────────────────────────────────
+        # If ANY source actively predicts the opposite outcome, this is NOT
+        # a guaranteed NO. A "100% guarantee" cannot coexist with a source
+        # that thinks YES has a real chance.
+        #
+        # Temperature sources: contradicts if temp is on the WRONG side of
+        #   the strike (i.e., the observation/forecast already reached or
+        #   exceeded the threshold).
+        # Probability sources: contradicts if P(YES) > 10%. Any model
+        #   giving YES a double-digit probability means this is NOT certain.
+        contradictions = []
+
+        # Temperature-based contradictions (temp on wrong side of strike)
+        for src_name, src_temp in [("OBS", observed_max), ("NWS_HR", nws_hourly_max),
+                                    ("MULTI", multi_mean), ("CLI", cli_temp)]:
+            if src_temp is None:
+                continue
+            if direction == "above" and src_temp >= threshold:
+                contradictions.append(f"{src_name}({src_temp}°F >= strike {threshold}°F)")
+            elif direction == "below" and src_temp <= threshold:
+                contradictions.append(f"{src_name}({src_temp}°F <= strike {threshold}°F)")
+
+        # Probability-based contradictions (source thinks YES is plausible)
+        for src_name, src_p in [("NWS", nws_p), ("VC", vc_p), ("MC", mc_p)]:
+            if src_p is not None and src_p > 0.10:
+                contradictions.append(f"{src_name}(p_yes={src_p:.2%})")
+
+        if contradictions:
+            log.warning(
+                f"  SOURCE CONTRADICTION: {len(contradictions)} source(s) actively "
+                f"predict YES may happen: {contradictions} — zeroing corroboration"
+            )
+            return {"count": 0, "names": [], "contradictions": contradictions}
+
+        # ─── SOURCE DISAGREEMENT CHECK ──────────────────────────────────
+        # If temperature-reporting sources disagree by >5°F, something is
+        # wrong (stale data, station error, rapid weather change). Reject
+        # ALL corroboration to force the lock to fail safely.
+        temp_readings = []
+        if observed_max is not None:
+            temp_readings.append(("OBS", observed_max))
+        if nws_hourly_max is not None:
+            temp_readings.append(("NWS_HR", nws_hourly_max))
+        if multi_mean is not None:
+            temp_readings.append(("MULTI", multi_mean))
+        if cli_temp is not None:
+            temp_readings.append(("CLI", cli_temp))
+
+        if len(temp_readings) >= 2:
+            temps_only = [t[1] for t in temp_readings]
+            max_spread = max(temps_only) - min(temps_only)
+            if max_spread > 5.0:
+                log.warning(
+                    f"  SOURCE DISAGREEMENT: {max_spread:.1f}°F spread across "
+                    f"{[f'{n}={t}°F' for n, t in temp_readings]} — "
+                    f"zeroing corroboration for safety"
+                )
+                return {"count": 0, "names": [], "disagreement": max_spread}
 
         return {"count": len(sources), "names": sources}
 
@@ -4895,6 +5019,36 @@ class TradeExecutor:
         threshold = analysis.get("threshold")
         target_date_str = analysis.get("target_date")
 
+        if lock_type == "SETTLEMENT" and city_code and target_date_str and self.weather:
+            # SETTLEMENT TOCTOU: Re-fetch observations if available. For future
+            # dates we can't get obs, but for today we can verify the gap still
+            # holds. If fresh obs show the temp has moved closer to the strike
+            # than our 20°F SETTLEMENT gap requires, abort.
+            fresh_obs = self.weather.get_nws_station_observations(city_code, hours=24)
+            if fresh_obs:
+                day_obs = fresh_obs.get(target_date_str)
+                if day_obs is not None:
+                    fresh_temp = day_obs["max"] if metric == "high" else day_obs["min"]
+                    if fresh_temp is not None:
+                        if direction == "above":
+                            fresh_gap = threshold - fresh_temp
+                        else:
+                            fresh_gap = fresh_temp - threshold
+                        if fresh_gap <= 10:
+                            # Gap has shrunk to ≤10°F — SETTLEMENT premise is
+                            # weakening. The original lock required 20°F+ from
+                            # ALL sources, and fresh obs show movement toward
+                            # the strike. Abort for safety.
+                            log.error(
+                                f"  SETTLEMENT LOCK EXPIRED: Fresh obs={fresh_temp}°F, "
+                                f"gap to strike={fresh_gap:.0f}°F (need >10°F). ABORTING."
+                            )
+                            return None
+                        log.info(
+                            f"  SETTLEMENT RE-VALIDATED: Fresh obs={fresh_temp}°F, "
+                            f"gap={fresh_gap:.0f}°F to strike={threshold}°F — lock holds."
+                        )
+
         if lock_type in ("OBSERVED", "PHYSICS") and city_code and target_date_str and self.weather:
             fresh_obs = self.weather.get_nws_station_observations(city_code, hours=24)
             if fresh_obs:
@@ -4989,6 +5143,14 @@ class TradeExecutor:
         total_cost = 0
         total_guaranteed_profit = 0
         last_trade_id = None
+        consecutive_failures = 0  # Reset for each sweep — never carry across markets
+
+        # --- Apply position cap from verification gauntlet ---
+        position_cap = analysis.get("striker_max_pct", STRIKER_MAX_POSITION_PCT)
+        deployable_cents = int(balance_cents * position_cap)
+        if deployable_cents < balance_cents:
+            log.info(f"  Position cap: {position_cap:.0%} → deploying ${deployable_cents/100:.2f} of ${balance_dollars:,.2f}")
+        remaining_budget_cents = deployable_cents
 
         log.info(f"  Orderbook levels: {len(no_levels)}")
 
@@ -4996,13 +5158,18 @@ class TradeExecutor:
         # NEVER buy above 98c — must leave room for 99c sell limit.
         # We NEVER hold to settlement. Always: buy ≤98c → sell limit 99c → recycle.
         for price_cents, qty_available in sorted(no_levels, key=lambda x: x[0]):
+            if remaining_budget_cents <= 0:
+                log.info("  Position cap reached — stopping sweep")
+                break
             if balance_cents <= 0:
                 break
             if price_cents <= 0 or price_cents > MAX_NO_BUY_PRICE_CENTS:
                 continue
 
-            # Buy as many as we can afford at this level
-            affordable = balance_cents // price_cents
+            # Buy as many as we can afford at this level, respecting position cap
+            affordable_by_balance = balance_cents // price_cents
+            affordable_by_cap = remaining_budget_cents // price_cents
+            affordable = min(affordable_by_balance, affordable_by_cap)
             contracts = min(affordable, qty_available)
             if contracts <= 0:
                 continue
@@ -5027,12 +5194,12 @@ class TradeExecutor:
                 total_contracts += contracts
                 total_cost += cost_cents
                 total_guaranteed_profit += level_profit
+                remaining_budget_cents -= cost_cents
                 # Re-read AVAILABLE balance after each fill
                 balance_cents = self.kalshi.get_balance()
                 consecutive_failures = 0
             else:
-                consecutive_failures = getattr(self, '_sweep_failures', 0) + 1
-                self._sweep_failures = consecutive_failures
+                consecutive_failures += 1
                 if consecutive_failures >= 2:
                     # Two consecutive failures = likely out of funds, stop sweeping
                     log.warning(f"  {consecutive_failures} consecutive failures — stopping sweep (likely insufficient balance)")
@@ -5184,6 +5351,25 @@ class TradeExecutor:
                 raise RuntimeError(
                     f"Order placement returned no order_id: {order_response}"
                 )
+
+            # PARTIAL FILL DEFENSE: Read the actual filled count from the
+            # response. If Kalshi only partially filled (e.g., 50 of 100),
+            # we must only sell what we actually own — never more. Posting
+            # a sell for unfilled contracts = naked short = money loss.
+            order_detail = order_response.get("order", order_response)
+            filled_count = order_detail.get("filled_count",
+                           order_detail.get("filled_quantity", contracts))
+            if filled_count < contracts:
+                log.warning(
+                    f"  PARTIAL FILL: Requested {contracts}, filled {filled_count}. "
+                    f"Adjusting sell quantity to match actual fills."
+                )
+                contracts = filled_count
+                total_cost_cents = contracts * price_cents
+
+            if contracts <= 0:
+                log.warning(f"  ZERO FILL: Order accepted but 0 contracts filled. Skipping sell.")
+                return None
 
             win_pct = analysis.get("projected_win_pct", analysis.get("model_p_no", 0) * 100.0)
 
