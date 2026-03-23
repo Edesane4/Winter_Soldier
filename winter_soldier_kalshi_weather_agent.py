@@ -1135,6 +1135,10 @@ class WeatherDataEngine:
         self.session.headers.update({"User-Agent": NWS_USER_AGENT})
         # Thread-local sessions for concurrent API calls (requests.Session is NOT thread-safe)
         self._thread_local = threading.local()
+        # Cross-cycle ensemble cache: {city_code: {"data": ..., "fetched_at": timestamp}}
+        # GFS ensemble updates every 6h, so cache for 2h to avoid burning rate limit.
+        self._ensemble_cache = {}
+        self._ensemble_cache_ttl = 7200  # 2 hours in seconds
 
     @property
     def _thread_session(self) -> requests.Session:
@@ -1982,6 +1986,7 @@ class WeatherDataEngine:
         per member. The ensemble API only returns per-member keys for hourly
         variables (temperature_2m_member00..member30), not daily aggregates.
 
+        Results are cached for 2 hours (GFS ensemble updates every 6h).
         Includes retry with exponential backoff for HTTP 429 (rate limit).
 
         Returns:
@@ -1992,6 +1997,13 @@ class WeatherDataEngine:
         if not cfg:
             return None
 
+        # Check cross-cycle cache first — ensemble data changes slowly (GFS runs every 6h)
+        import time as _time
+        cached = self._ensemble_cache.get(city_code)
+        if cached and (_time.time() - cached["fetched_at"]) < self._ensemble_cache_ttl:
+            log.debug(f"  Ensemble cache hit for {city_code} (age={(_time.time() - cached['fetched_at']):.0f}s)")
+            return cached["data"]
+
         tz_name = cfg.get("timezone", "America/New_York")
 
         url = "https://ensemble-api.open-meteo.com/v1/ensemble"
@@ -2001,25 +2013,25 @@ class WeatherDataEngine:
             "hourly": "temperature_2m",
             "temperature_unit": "fahrenheit",
             "timezone": tz_name,
-            "forecast_days": 5,
+            "forecast_days": LOOKAHEAD_DAYS,
             "models": "gfs_seamless",
         }
 
-        # Retry with exponential backoff for rate limiting
-        # Open-Meteo ensemble endpoint is aggressively rate-limited — need 5
-        # retries with longer waits (2s, 4s, 8s, 16s) to survive bursts.
-        max_retries = 5
+        # Retry with exponential backoff for rate limiting.
+        # The ensemble endpoint has a stricter rate limit than the standard
+        # forecast API — use fewer retries with shorter waits to fail fast
+        # and let the caller handle the None return gracefully.
+        max_retries = 3
         for attempt in range(max_retries):
             try:
                 resp = self._thread_session.get(url, params=params, timeout=30)
                 if resp.status_code == 200:
                     break
                 elif resp.status_code == 429:
-                    wait = 2 ** (attempt + 1)  # 2s, 4s, 8s, 16s, 32s
+                    wait = 2 ** (attempt + 1)  # 2s, 4s, 8s
                     if attempt < max_retries - 1:
                         log.info(f"  Ensemble API rate-limited for {city_code}, retrying in {wait}s...")
-                        import time
-                        time.sleep(wait)
+                        _time.sleep(wait)
                         continue
                     else:
                         log.warning(f"  Ensemble API rate-limited for {city_code}, all retries exhausted")
@@ -2099,11 +2111,17 @@ class WeatherDataEngine:
             else:
                 log.info(f"  Ensemble: only 1 member for {city_code} (fallback mode)")
 
-            return {
+            result = {
                 "dates": date_set,
                 "temp_max_members": max_members,
                 "temp_min_members": min_members,
             }
+            # Cache successful result for reuse across cycles
+            self._ensemble_cache[city_code] = {
+                "data": result,
+                "fetched_at": _time.time(),
+            }
+            return result
         except Exception as e:
             log.warning(f"  Ensemble fetch failed for {city_code}: {e}")
         return None
@@ -3727,7 +3745,10 @@ class DeepAnalysisEngine:
         target_date_str = candidate.get("target_date")
 
         # --- Step 1: Ensemble Monte Carlo (reuse prefetched data if available) ---
-        ensemble = prefetched["ensemble"] if prefetched else self.weather.get_ensemble_forecast(city_code)
+        # Always use prefetched/cached ensemble — never make a fresh API call here.
+        # Ensemble is fetched in the sequential rate-limited loop in run_daily_cycle.
+        # Fresh calls from _full_analysis were causing 429s that cascaded across cities.
+        ensemble = prefetched.get("ensemble") if prefetched else self.weather._ensemble_cache.get(city_code, {}).get("data")
         mc_p_yes = 0.5  # Default if ensemble unavailable
 
         if ensemble:
@@ -3895,15 +3916,14 @@ class DeepAnalysisEngine:
         analysis["vc_p_yes"] = vc_p_yes
 
         # --- Step 5a: Multi-Model Forecast (compute BEFORE combined probability) ---
-        # Prefetched multi_model is keyed to today's date. If this candidate targets
-        # a future date, re-fetch with the correct target_date to avoid using today's
-        # forecast temps for a different day.
-        multi_model = None
+        # Use prefetched multi_model when available. Only re-fetch for future dates
+        # that weren't in the original prefetch (which was keyed to today).
         multi_model = None
         if prefetched and prefetched.get("multi_model"):
             if target_date_str == datetime.date.today().isoformat():
                 multi_model = prefetched["multi_model"]
             else:
+                # Future date: need fresh fetch with correct target_date
                 multi_model = self.weather.get_multi_model_forecast(city_code, target_date_str)
         elif not prefetched or not prefetched.get("multi_model"):
             multi_model = self.weather.get_multi_model_forecast(city_code, target_date_str)
@@ -6926,15 +6946,26 @@ class WinterSoldier:
                         city_forecast_cache[cc] = forecasts
 
                 # Fetch ensemble data SEQUENTIALLY with delays between cities.
-                # Open-Meteo ensemble API counts each of 31 members as a separate
-                # API call unit. Running these concurrently with multi-model
-                # requests exceeds the 600 calls/min free-tier limit.
-                # Sequential + 3s delay = ~31 calls/city × 10 cities over ~30s = safe.
+                # The ensemble endpoint (ensemble-api.open-meteo.com) has a separate,
+                # much stricter rate limit than the standard forecast endpoint.
+                # Multi-model (api.open-meteo.com) succeeds at 70 req/cycle but
+                # ensemble returns 429 even at low volumes.
+                #
+                # Strategy: 6s between cities, 2h cross-cycle cache (GFS ensemble
+                # updates every 6h anyway), and fail fast (3 retries max) to avoid
+                # burning 30s+ per city on hopeless retries.
                 import time as _ens_time
                 ensemble_ok = 0
                 ensemble_fail = 0
+                ensemble_cached = 0
                 for cc in city_forecast_cache:
                     if city_forecast_cache[cc] is None:
+                        continue
+                    # Check if cache already has fresh data (avoid hitting API at all)
+                    existing = self.analyzer.weather._ensemble_cache.get(cc)
+                    if existing and (_ens_time.time() - existing["fetched_at"]) < self.analyzer.weather._ensemble_cache_ttl:
+                        city_forecast_cache[cc]["ensemble"] = existing["data"]
+                        ensemble_cached += 1
                         continue
                     try:
                         ens_data = self.analyzer.weather.get_ensemble_forecast(cc)
@@ -6946,10 +6977,11 @@ class WinterSoldier:
                     except Exception as e:
                         log.debug(f"  Ensemble fetch failed for {cc}: {e}")
                         ensemble_fail += 1
-                    _ens_time.sleep(3)  # 3s between cities to stay under rate limit
-                if ensemble_ok > 0 or ensemble_fail > 0:
-                    log.info(f"  Ensemble fetch: {ensemble_ok}/{ensemble_ok + ensemble_fail} cities OK "
-                             f"(sequential, 3s delay)")
+                    _ens_time.sleep(6)  # 6s between cities — ensemble endpoint is strict
+                total = ensemble_ok + ensemble_fail + ensemble_cached
+                if total > 0:
+                    log.info(f"  Ensemble fetch: {ensemble_ok} fresh, {ensemble_cached} cached, "
+                             f"{ensemble_fail} failed (of {total} cities)")
 
                 # Now pre-screen all candidates using cached forecasts
                 fast_rejected_candidates = []  # Track rejected ones for brief display
