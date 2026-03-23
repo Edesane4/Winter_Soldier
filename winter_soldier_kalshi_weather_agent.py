@@ -4835,8 +4835,9 @@ class DeepAnalysisEngine:
 
         # ─── SIMULATION 3: ENSEMBLE SPREAD ───
         # Use existing Monte Carlo P(YES) — must be < 1% for verification.
+        # Skip if MC is the 0.5 default (no ensemble data available).
         mc_p = analysis.get("mc_p_yes")
-        if mc_p is not None:
+        if mc_p is not None and abs(mc_p - 0.5) > 0.0001:
             passes = mc_p < 0.01
             simulations["ensemble"] = {
                 "p_yes": mc_p,
@@ -4846,7 +4847,7 @@ class DeepAnalysisEngine:
             if not passes:
                 vetoes.append(f"ENSEMBLE: P(YES)={mc_p:.2%} (>= 1%)")
         else:
-            simulations["ensemble"] = {"passes": None, "detail": "No ensemble data"}
+            simulations["ensemble"] = {"passes": None, "detail": "No ensemble data (MC=50% is default)"}
 
         # ─── SIMULATION 4: MULTI-MODEL CONSENSUS ───
         multi_mean = analysis.get("multi_model_mean")
@@ -6825,7 +6826,8 @@ class WinterSoldier:
                 prescreened = []
                 fast_rejected = 0
 
-                # Fetch ALL city forecasts in parallel (10 cities × 2s each → ~2-3s total)
+                # Fetch city forecasts with limited concurrency to avoid API rate limits.
+                # Open-Meteo rate-limits ensemble requests — 3 concurrent cities avoids 429s.
                 city_forecast_cache = {}
 
                 def _fetch_city(city_code):
@@ -6837,7 +6839,7 @@ class WinterSoldier:
                         log.warning(f"  Forecast fetch failed for {city_name}: {e}")
                         return city_code, None
 
-                with concurrent.futures.ThreadPoolExecutor(max_workers=10) as pool:
+                with concurrent.futures.ThreadPoolExecutor(max_workers=3) as pool:
                     futures = [pool.submit(_fetch_city, cc) for cc in city_groups]
                     for f in concurrent.futures.as_completed(futures):
                         cc, forecasts = f.result()
