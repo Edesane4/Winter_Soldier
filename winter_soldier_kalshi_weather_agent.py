@@ -5227,6 +5227,20 @@ class TradeExecutor:
         log.info(_BL(f"  Return: +{compound_pct:.1f}%"))
         log.info(f"  ╚{'═' * _BIW}╝")
 
+        # --- Telegram alert: trade completed ---
+        try:
+            tg_trade_msg = (
+                f"<b>🚨🚨 Homecoming…One…Freight car. 🚨🚨</b>\n\n"
+                f"<b>Ticker:</b> <code>{ticker}</code>\n"
+                f"<b>Agent Win %:</b> {win_pct:.2f}%\n"
+                f"<b>Total Contracts:</b> {total_contracts}\n"
+                f"<b>Total Wagered:</b> ${total_cost / 100:,.2f}\n"
+                f"<b>Avg Price:</b> {avg_price:.0f}c per contract"
+            )
+            self._send_telegram(tg_trade_msg)
+        except Exception as e:
+            log.debug(f"Telegram trade alert failed: {e}")
+
         return last_trade_id
 
     def execute_full_kelly(self, analysis: Dict) -> Optional[int]:
@@ -6342,6 +6356,8 @@ class WinterSoldier:
 
     # === TELEGRAM: Send intelligence brief alerts ===
 
+    _last_telegram_brief_time: float = 0.0  # throttle: epoch timestamp of last brief sent
+
     def _send_telegram(self, message: str):
         """Send a message to the configured Telegram chat. Non-blocking, fire-and-forget."""
         if not TELEGRAM_BOT_TOKEN or not TELEGRAM_CHAT_ID:
@@ -6869,12 +6885,15 @@ class WinterSoldier:
 
             if top5 or long_shots:
                 self._display_intelligence_brief(top5, long_shots)
-                # Send Telegram alert with intelligence brief
-                try:
-                    tg_msg = self._build_telegram_brief(top5, long_shots)
-                    self._send_telegram(tg_msg)
-                except Exception as e:
-                    log.debug(f"Telegram brief failed: {e}")
+                # Send Telegram alert with intelligence brief (throttled to every 15 minutes)
+                _now_tg = time.time()
+                if _now_tg - self._last_telegram_brief_time >= 900:  # 15 minutes
+                    try:
+                        tg_msg = self._build_telegram_brief(top5, long_shots)
+                        self._send_telegram(tg_msg)
+                        self._last_telegram_brief_time = _now_tg
+                    except Exception as e:
+                        log.debug(f"Telegram brief failed: {e}")
             else:
                 log.info(f"\n  INTELLIGENCE BRIEF: No candidates survived filtering.")
 
