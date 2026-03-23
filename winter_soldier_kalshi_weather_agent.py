@@ -1887,7 +1887,7 @@ class WeatherDataEngine:
                     "models": model_name,
                 }
 
-                resp = self._thread_session.get(url, params=params, timeout=15)
+                resp = self._thread_session.get(url, params=params, timeout=30)
                 if resp.status_code == 200:
                     data = resp.json()
                     daily = data.get("daily", {})
@@ -1902,6 +1902,10 @@ class WeatherDataEngine:
                                 "low": lows[i] if i < len(lows) else None,
                                 "model": model_name,
                             }
+                    log.debug(f"  Multi-model {model_name}: target date {target_date} "
+                              f"not found in {dates[:3]}...")
+                else:
+                    log.debug(f"  Multi-model {model_name}: HTTP {resp.status_code}")
             except Exception as e:
                 log.debug(f"Multi-model forecast failed for {model_name}: {e}")
             return model_name, None
@@ -1987,16 +1991,41 @@ class WeatherDataEngine:
             if resp.status_code == 200:
                 data = resp.json()
                 daily = data.get("daily", {})
+                dates = daily.get("time", [])
+
+                # Open-Meteo ensemble API returns per-member keys:
+                #   temperature_2m_max_member00, temperature_2m_max_member01, ...
+                # Collect all member arrays into nested lists for MC simulation.
+                max_members = []
+                min_members = []
+                for key, vals in daily.items():
+                    if key.startswith("temperature_2m_max_member"):
+                        max_members.append(vals)
+                    elif key.startswith("temperature_2m_min_member"):
+                        min_members.append(vals)
+
+                # Fallback: if no per-member keys found, try the aggregated key
+                # (shouldn't happen with ensemble API, but defensive)
+                if not max_members:
+                    agg = daily.get("temperature_2m_max")
+                    if agg and isinstance(agg, list):
+                        max_members = [agg]
+                if not min_members:
+                    agg = daily.get("temperature_2m_min")
+                    if agg and isinstance(agg, list):
+                        min_members = [agg]
+
                 return {
-                    "dates": daily.get("time", []),
-                    "temp_max_members": daily.get("temperature_2m_max", []),
-                    "temp_min_members": daily.get("temperature_2m_min", []),
+                    "dates": dates,
+                    "temp_max_members": max_members,
+                    "temp_min_members": min_members,
                 }
         except Exception as e:
             log.debug(f"Open-Meteo ensemble fetch failed for {city_code}: {e}")
         return None
 
-    def get_visual_crossing_forecast(self, city_code: str) -> Optional[Dict]:
+    def get_visual_crossing_forecast(self, city_code: str,
+                                      target_date: str = None) -> Optional[Dict]:
         """Fetch Visual Crossing forecast as independent cross-check."""
         if not VISUAL_CROSSING_API_KEY:
             return None
@@ -2006,14 +2035,18 @@ class WeatherDataEngine:
             return None
 
         try:
-            today = datetime.date.today().isoformat()
+            if target_date is None:
+                target_date = datetime.date.today().isoformat()
+            # Request a date range to cover today + lookahead days
+            end_date = (datetime.date.fromisoformat(target_date)
+                        + datetime.timedelta(days=LOOKAHEAD_DAYS)).isoformat()
             url = (
                 f"https://weather.visualcrossing.com/VisualCrossingWebServices/rest/services/"
-                f"timeline/{cfg['lat']},{cfg['lon']}/{today}"
+                f"timeline/{cfg['lat']},{cfg['lon']}/{target_date}/{end_date}"
             )
             params = {
                 "unitGroup": "us",
-                "include": "days,hours",
+                "include": "days",
                 "key": VISUAL_CROSSING_API_KEY,
                 "contentType": "json",
             }
@@ -2022,12 +2055,24 @@ class WeatherDataEngine:
             if resp.status_code == 200:
                 data = resp.json()
                 days = data.get("days", [])
+                # Return all days keyed by date for multi-day lookups
+                result = {}
+                for day in days:
+                    d = day.get("datetime")
+                    if d:
+                        result[d] = {
+                            "high": day.get("tempmax"),
+                            "low": day.get("tempmin"),
+                            "conditions": day.get("conditions"),
+                        }
+                # For backward compatibility, also include first day at top level
                 if days:
-                    return {
-                        "high": days[0].get("tempmax"),
-                        "low": days[0].get("tempmin"),
-                        "conditions": days[0].get("conditions"),
-                    }
+                    result["high"] = days[0].get("tempmax")
+                    result["low"] = days[0].get("tempmin")
+                    result["conditions"] = days[0].get("conditions")
+                return result if result else None
+            else:
+                log.debug(f"Visual Crossing returned HTTP {resp.status_code} for {city_code}")
         except Exception as e:
             log.debug(f"Visual Crossing forecast failed for {city_code}: {e}")
         return None
@@ -3623,6 +3668,7 @@ class DeepAnalysisEngine:
                         ensemble_temps, threshold, direction,
                         clip=(TRADE_MODE != "striker"),
                     )
+                    analysis["mc_member_count"] = len(ensemble_temps)
 
         analysis["mc_p_yes"] = mc_p_yes
         log.info(f"  Monte Carlo P(YES) = {mc_p_yes:.4%}")
@@ -3739,7 +3785,9 @@ class DeepAnalysisEngine:
         vc_p_yes = None
 
         if vc:
-            vc_temp = vc.get("high") if metric == "high" else vc.get("low")
+            # VC now returns multi-day data keyed by date; look up target date
+            vc_day = vc.get(target_date_str, vc) if target_date_str else vc
+            vc_temp = vc_day.get("high") if metric == "high" else vc_day.get("low")
             if vc_temp is not None:
                 if direction == "above":
                     vc_p_yes = float(norm.sf(threshold, loc=vc_temp, scale=3.0))
@@ -7216,7 +7264,8 @@ class WinterSoldier:
 
                 mc_p = cand.get("mc_p_yes")
                 if mc_p is not None:
-                    sources.append(("GFS Ensemble MC", f"P(YES)={mc_p:.4%}", "31 members", True))
+                    mc_members = cand.get("mc_member_count", 31)
+                    sources.append(("GFS Ensemble MC", f"P(YES)={mc_p:.4%}", f"{mc_members} members", True))
                 else:
                     sources.append(("GFS Ensemble MC", "\u2014", "", False))
 
