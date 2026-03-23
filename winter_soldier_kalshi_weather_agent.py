@@ -4305,6 +4305,21 @@ class DeepAnalysisEngine:
             f"  CORROBORATION: {corroboration['count']}/{min_corroboration} sources "
             f"[{', '.join(corroboration['names'])}]"
         )
+        # If any source actively contradicts (predicts YES), reject immediately.
+        # A "guaranteed NO" cannot coexist with a source predicting YES.
+        if corroboration.get("contradictions"):
+            analysis["striker_lock_type"] = None
+            analysis["recommendation"] = "REJECT"
+            analysis["projected_win_pct"] = model_p_no * 100.0
+            analysis["rejection_reason"] = (
+                f"SOURCE CONTRADICTION: {lock_type} lock rejected — "
+                f"{len(corroboration['contradictions'])} source(s) actively predict YES: "
+                f"{corroboration['contradictions']}. "
+                f"Cannot call this a guaranteed NO when sources disagree on direction."
+            )
+            log.error(f"  {analysis['rejection_reason']}")
+            return analysis
+
         if corroboration["count"] < min_corroboration:
             analysis["striker_lock_type"] = None
             analysis["recommendation"] = "REJECT"
@@ -4500,6 +4515,40 @@ class DeepAnalysisEngine:
                 sources.append(f"CLI({cli_temp}°F)")
             elif direction == "below" and (cli_temp - threshold) > STRIKER_SAFETY_BUFFER_F:
                 sources.append(f"CLI({cli_temp}°F)")
+
+        # ─── SOURCE CONTRADICTION CHECK ─────────────────────────────────
+        # If ANY source actively predicts the opposite outcome, this is NOT
+        # a guaranteed NO. A "100% guarantee" cannot coexist with a source
+        # that thinks YES has a real chance.
+        #
+        # Temperature sources: contradicts if temp is on the WRONG side of
+        #   the strike (i.e., the observation/forecast already reached or
+        #   exceeded the threshold).
+        # Probability sources: contradicts if P(YES) > 10%. Any model
+        #   giving YES a double-digit probability means this is NOT certain.
+        contradictions = []
+
+        # Temperature-based contradictions (temp on wrong side of strike)
+        for src_name, src_temp in [("OBS", observed_max), ("NWS_HR", nws_hourly_max),
+                                    ("MULTI", multi_mean), ("CLI", cli_temp)]:
+            if src_temp is None:
+                continue
+            if direction == "above" and src_temp >= threshold:
+                contradictions.append(f"{src_name}({src_temp}°F >= strike {threshold}°F)")
+            elif direction == "below" and src_temp <= threshold:
+                contradictions.append(f"{src_name}({src_temp}°F <= strike {threshold}°F)")
+
+        # Probability-based contradictions (source thinks YES is plausible)
+        for src_name, src_p in [("NWS", nws_p), ("VC", vc_p), ("MC", mc_p)]:
+            if src_p is not None and src_p > 0.10:
+                contradictions.append(f"{src_name}(p_yes={src_p:.2%})")
+
+        if contradictions:
+            log.warning(
+                f"  SOURCE CONTRADICTION: {len(contradictions)} source(s) actively "
+                f"predict YES may happen: {contradictions} — zeroing corroboration"
+            )
+            return {"count": 0, "names": [], "contradictions": contradictions}
 
         # ─── SOURCE DISAGREEMENT CHECK ──────────────────────────────────
         # If temperature-reporting sources disagree by >5°F, something is
