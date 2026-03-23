@@ -7334,9 +7334,9 @@ class WinterSoldier:
             log.info(f"  ┌{'─' * AW}┐")
             log.info(A(f"{'ACCOUNT SUMMARY':^{AW}}"))
             log.info(f"  ├{'─' * AW}┤")
-            log.info(A(f"  Day 1 ({starting_date})  ${starting_dollars:>12,.2f}"))
             log.info(A(f"  Current Balance    ${balance_dollars:>12,.2f}"))
-            log.info(A(f"  ROI (since Day 1)  {roi_pct:>+12.2f}%"))
+            if real_trades > 0:
+                log.info(A(f"  ROI (since Day 1)  {roi_pct:>+12.2f}%"))
             log.info(f"  ├{'─' * AW}┤")
             log.info(A(f"  Trades      {real_trades:>6}  ({wins}W / {losses}L)"))
             log.info(A(f"  Win Rate    {win_rate:>22}"))
