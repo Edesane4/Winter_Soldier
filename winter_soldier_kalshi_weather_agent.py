@@ -3140,8 +3140,11 @@ class DeepAnalysisEngine:
         def fetch_multi():
             return self.weather.get_multi_model_forecast(city_code, today_str)
 
-        def fetch_ensemble():
-            return self.weather.get_ensemble_forecast(city_code)
+        # NOTE: Ensemble is fetched SEPARATELY (not here) to avoid rate limiting.
+        # Open-Meteo counts ensemble members as separate API calls (31 members =
+        # ~31 API call units). Fetching ensemble concurrently with multi-model
+        # across multiple cities exceeds the 600/min free-tier limit.
+        # See the ensemble fetch loop in the city scan phase.
 
         def fetch_cli_today():
             return self.weather.get_nws_cli_report(city_code, target_date=today_str)
@@ -3157,7 +3160,6 @@ class DeepAnalysisEngine:
             f_awc = pool.submit(fetch_awc_speci)
             f_vc = pool.submit(fetch_vc)
             f_multi = pool.submit(fetch_multi)
-            f_ensemble = pool.submit(fetch_ensemble)
             f_cli_today = pool.submit(fetch_cli_today)
             f_cli_yesterday = pool.submit(fetch_cli_yesterday)
 
@@ -3212,7 +3214,7 @@ class DeepAnalysisEngine:
                 "latest_obs": latest_result,
                 "vc": f_vc.result(),
                 "multi_model": f_multi.result(),
-                "ensemble": f_ensemble.result(),
+                "ensemble": None,  # Filled in by sequential ensemble fetch loop
                 "cli_today": f_cli_today.result(),
                 "cli_yesterday": f_cli_yesterday.result(),
             }
@@ -6904,8 +6906,8 @@ class WinterSoldier:
                 prescreened = []
                 fast_rejected = 0
 
-                # Fetch city forecasts with limited concurrency to avoid API rate limits.
-                # Open-Meteo rate-limits ensemble requests — 2 concurrent cities reduces 429s.
+                # Fetch city forecasts with concurrency. Ensemble is fetched separately
+                # (sequential with delays) to stay under Open-Meteo rate limits.
                 city_forecast_cache = {}
 
                 def _fetch_city(city_code):
@@ -6917,11 +6919,37 @@ class WinterSoldier:
                         log.warning(f"  Forecast fetch failed for {city_name}: {e}")
                         return city_code, None
 
-                with concurrent.futures.ThreadPoolExecutor(max_workers=2) as pool:
+                with concurrent.futures.ThreadPoolExecutor(max_workers=3) as pool:
                     futures = [pool.submit(_fetch_city, cc) for cc in city_groups]
                     for f in concurrent.futures.as_completed(futures):
                         cc, forecasts = f.result()
                         city_forecast_cache[cc] = forecasts
+
+                # Fetch ensemble data SEQUENTIALLY with delays between cities.
+                # Open-Meteo ensemble API counts each of 31 members as a separate
+                # API call unit. Running these concurrently with multi-model
+                # requests exceeds the 600 calls/min free-tier limit.
+                # Sequential + 3s delay = ~31 calls/city × 10 cities over ~30s = safe.
+                import time as _ens_time
+                ensemble_ok = 0
+                ensemble_fail = 0
+                for cc in city_forecast_cache:
+                    if city_forecast_cache[cc] is None:
+                        continue
+                    try:
+                        ens_data = self.analyzer.weather.get_ensemble_forecast(cc)
+                        city_forecast_cache[cc]["ensemble"] = ens_data
+                        if ens_data is not None:
+                            ensemble_ok += 1
+                        else:
+                            ensemble_fail += 1
+                    except Exception as e:
+                        log.debug(f"  Ensemble fetch failed for {cc}: {e}")
+                        ensemble_fail += 1
+                    _ens_time.sleep(3)  # 3s between cities to stay under rate limit
+                if ensemble_ok > 0 or ensemble_fail > 0:
+                    log.info(f"  Ensemble fetch: {ensemble_ok}/{ensemble_ok + ensemble_fail} cities OK "
+                             f"(sequential, 3s delay)")
 
                 # Now pre-screen all candidates using cached forecasts
                 fast_rejected_candidates = []  # Track rejected ones for brief display
