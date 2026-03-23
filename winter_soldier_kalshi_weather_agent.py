@@ -1875,42 +1875,53 @@ class WeatherDataEngine:
         city_tz = cfg.get("timezone", "America/New_York")
 
         def _fetch_model(model_name):
-            try:
-                url = "https://api.open-meteo.com/v1/forecast"
-                params = {
-                    "latitude": cfg["lat"],
-                    "longitude": cfg["lon"],
-                    "daily": "temperature_2m_max,temperature_2m_min",
-                    "temperature_unit": "fahrenheit",
-                    "timezone": city_tz,
-                    "forecast_days": LOOKAHEAD_DAYS,
-                    "models": model_name,
-                }
+            import time as _time
+            url = "https://api.open-meteo.com/v1/forecast"
+            params = {
+                "latitude": cfg["lat"],
+                "longitude": cfg["lon"],
+                "daily": "temperature_2m_max,temperature_2m_min",
+                "temperature_unit": "fahrenheit",
+                "timezone": city_tz,
+                "forecast_days": LOOKAHEAD_DAYS,
+                "models": model_name,
+            }
 
-                resp = self._thread_session.get(url, params=params, timeout=30)
-                if resp.status_code == 200:
-                    data = resp.json()
-                    daily = data.get("daily", {})
-                    dates = daily.get("time", [])
-                    highs = daily.get("temperature_2m_max", [])
-                    lows = daily.get("temperature_2m_min", [])
+            for attempt in range(3):
+                try:
+                    resp = self._thread_session.get(url, params=params, timeout=30)
+                    if resp.status_code == 200:
+                        data = resp.json()
+                        daily = data.get("daily", {})
+                        dates = daily.get("time", [])
+                        highs = daily.get("temperature_2m_max", [])
+                        lows = daily.get("temperature_2m_min", [])
 
-                    for i, d in enumerate(dates):
-                        if d == target_date and i < len(highs):
-                            return model_name, {
-                                "high": highs[i],
-                                "low": lows[i] if i < len(lows) else None,
-                                "model": model_name,
-                            }
-                    log.debug(f"  Multi-model {model_name}: target date {target_date} "
-                              f"not found in {dates[:3]}...")
-                else:
-                    log.debug(f"  Multi-model {model_name}: HTTP {resp.status_code}")
-            except Exception as e:
-                log.debug(f"Multi-model forecast failed for {model_name}: {e}")
+                        for i, d in enumerate(dates):
+                            if d == target_date and i < len(highs):
+                                return model_name, {
+                                    "high": highs[i],
+                                    "low": lows[i] if i < len(lows) else None,
+                                    "model": model_name,
+                                }
+                        log.debug(f"  Multi-model {model_name}: target date {target_date} "
+                                  f"not found in {dates[:3]}...")
+                        break
+                    elif resp.status_code == 429:
+                        if attempt < 2:
+                            _time.sleep(2 ** (attempt + 1))
+                            continue
+                        log.debug(f"  Multi-model {model_name}: rate-limited, retries exhausted")
+                        break
+                    else:
+                        log.debug(f"  Multi-model {model_name}: HTTP {resp.status_code}")
+                        break
+                except Exception as e:
+                    log.debug(f"Multi-model forecast failed for {model_name}: {e}")
+                    break
             return model_name, None
 
-        with concurrent.futures.ThreadPoolExecutor(max_workers=7) as pool:
+        with concurrent.futures.ThreadPoolExecutor(max_workers=3) as pool:
             for model_name, result in pool.map(_fetch_model, models):
                 if result is not None:
                     results[model_name] = result
@@ -1971,6 +1982,8 @@ class WeatherDataEngine:
         per member. The ensemble API only returns per-member keys for hourly
         variables (temperature_2m_member00..member30), not daily aggregates.
 
+        Includes retry with exponential backoff for HTTP 429 (rate limit).
+
         Returns:
             Dict with 'dates', 'temp_max_members' (list of 31 lists, each
             containing daily max temps), and 'temp_min_members' (same for min).
@@ -1981,23 +1994,44 @@ class WeatherDataEngine:
 
         tz_name = cfg.get("timezone", "America/New_York")
 
-        try:
-            url = "https://ensemble-api.open-meteo.com/v1/ensemble"
-            params = {
-                "latitude": cfg["lat"],
-                "longitude": cfg["lon"],
-                "hourly": "temperature_2m",
-                "temperature_unit": "fahrenheit",
-                "timezone": tz_name,
-                "forecast_days": 7,
-                "models": "gfs_seamless",
-            }
+        url = "https://ensemble-api.open-meteo.com/v1/ensemble"
+        params = {
+            "latitude": cfg["lat"],
+            "longitude": cfg["lon"],
+            "hourly": "temperature_2m",
+            "temperature_unit": "fahrenheit",
+            "timezone": tz_name,
+            "forecast_days": 5,
+            "models": "gfs_seamless",
+        }
 
-            resp = self._thread_session.get(url, params=params, timeout=30)
-            if resp.status_code != 200:
-                log.warning(f"  Ensemble API HTTP {resp.status_code} for {city_code}")
+        # Retry with exponential backoff for rate limiting
+        max_retries = 3
+        for attempt in range(max_retries):
+            try:
+                resp = self._thread_session.get(url, params=params, timeout=30)
+                if resp.status_code == 200:
+                    break
+                elif resp.status_code == 429:
+                    wait = 2 ** (attempt + 1)  # 2s, 4s, 8s
+                    if attempt < max_retries - 1:
+                        log.info(f"  Ensemble API rate-limited for {city_code}, retrying in {wait}s...")
+                        import time
+                        time.sleep(wait)
+                        continue
+                    else:
+                        log.warning(f"  Ensemble API rate-limited for {city_code}, all retries exhausted")
+                        return None
+                else:
+                    log.warning(f"  Ensemble API HTTP {resp.status_code} for {city_code}")
+                    return None
+            except Exception as e:
+                log.warning(f"  Ensemble fetch failed for {city_code}: {e}")
                 return None
+        else:
+            return None
 
+        try:
             data = resp.json()
             hourly = data.get("hourly", {})
             hours = hourly.get("time", [])
@@ -4406,7 +4440,7 @@ class DeepAnalysisEngine:
         # Every lock, regardless of type, needs at least 2 independent sources
         # confirming that the temperature cannot reach the strike.
         corroboration = self._count_corroborating_sources(
-            analysis, candidate, threshold, direction
+            analysis, candidate, threshold, direction, lock_type=lock_type
         )
         min_corroboration = 2
         log.info(
@@ -4550,7 +4584,8 @@ class DeepAnalysisEngine:
         return analysis
 
     def _count_corroborating_sources(self, analysis: Dict, candidate: Dict,
-                                      threshold: float, direction: str) -> Dict:
+                                      threshold: float, direction: str,
+                                      lock_type: str = None) -> Dict:
         """
         Count how many independent data sources corroborate the NO outcome.
 
@@ -4558,11 +4593,24 @@ class DeepAnalysisEngine:
         the strike. Sources are truly independent (different models, different
         data collection methods).
 
+        For OBSERVED and PHYSICS locks (which prove physical impossibility),
+        probability corroboration thresholds are relaxed to P(YES) < 5%
+        since the lock itself is grounded in observed temperature + physics.
+        SETTLEMENT locks keep strict P(YES) < 0.1% thresholds since
+        they're purely probability-based.
+
         Returns:
             Dict with 'count' (int) and 'names' (list of source names).
         """
         sources = []
         metric = candidate.get("metric", "high")
+
+        # For OBSERVED/PHYSICS locks, relax probability thresholds since
+        # the lock is already proven by physical impossibility.
+        # Only need corroborating sources to agree on direction, not extremity.
+        is_physical_lock = lock_type in ("OBSERVED", "PHYSICS")
+        prob_threshold = 0.05 if is_physical_lock else 0.001  # 5% vs 0.1%
+        mc_prob_threshold = 0.05 if is_physical_lock else 0.005  # 5% vs 0.5%
 
         # 1. NWS station observations (ground truth)
         observed_max = analysis.get("observed_max")
@@ -4581,16 +4629,13 @@ class DeepAnalysisEngine:
                 sources.append(f"NWS_HR({nws_hourly_max}°F)")
 
         # 3. NWS point forecast (P(YES) near zero)
-        # Threshold matches SETTLEMENT detection (0.001) — corroboration must
-        # be at least as strict as the detection that triggered the lock.
         nws_p = analysis.get("nws_p_yes")
-        if nws_p is not None and nws_p < 0.001:
+        if nws_p is not None and nws_p < prob_threshold:
             sources.append(f"NWS(p={nws_p:.4f})")
 
         # 4. Visual Crossing forecast
-        # Threshold matches SETTLEMENT detection (0.001)
         vc_p = analysis.get("vc_p_yes")
-        if vc_p is not None and vc_p < 0.001:
+        if vc_p is not None and vc_p < prob_threshold:
             sources.append(f"VC(p={vc_p:.4f})")
 
         # 5. GEV historical distribution (REFERENCE — logged but not counted
@@ -4600,9 +4645,9 @@ class DeepAnalysisEngine:
         # the real corroboration.
 
         # 6. Monte Carlo ensemble
-        # Threshold matches SETTLEMENT detection (0.005)
         mc_p = analysis.get("mc_p_yes")
-        if mc_p is not None and mc_p < 0.005:
+        # Skip MC at 0.5 (default/no-data) — it doesn't count as corroboration either
+        if mc_p is not None and mc_p < mc_prob_threshold and abs(mc_p - 0.5) > 0.0001:
             sources.append(f"MC(p={mc_p:.4f})")
 
         # 7. Multi-model consensus (counts as 1 source since same API)
