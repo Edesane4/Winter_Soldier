@@ -1916,9 +1916,9 @@ class WeatherDataEngine:
                     results[model_name] = result
 
         if results:
-            log.debug(f"  Multi-model forecasts for {city_code} on {target_date}: "
-                      f"{len(results)} models")
+            log.info(f"  Multi-model: {len(results)}/7 models OK for {city_code} on {target_date}")
             return results
+        log.warning(f"  Multi-model: all 7 models failed for {city_code} on {target_date}")
         return None
 
     def select_best_forecast(self, multi_model: Dict, market_fair_value: float,
@@ -1967,67 +1967,116 @@ class WeatherDataEngine:
         This provides probabilistic temperature forecasts — essential for
         computing Monte Carlo P(YES) estimates.
 
+        Uses HOURLY per-member temperature data and computes daily max/min
+        per member. The ensemble API only returns per-member keys for hourly
+        variables (temperature_2m_member00..member30), not daily aggregates.
+
         Returns:
-            Dict with 'members' (list of 31 forecast dicts) each containing
-            'temp_max' and 'temp_min' arrays for upcoming days.
+            Dict with 'dates', 'temp_max_members' (list of 31 lists, each
+            containing daily max temps), and 'temp_min_members' (same for min).
         """
         cfg = CITY_CONFIG.get(city_code)
         if not cfg:
             return None
+
+        tz_name = cfg.get("timezone", "America/New_York")
 
         try:
             url = "https://ensemble-api.open-meteo.com/v1/ensemble"
             params = {
                 "latitude": cfg["lat"],
                 "longitude": cfg["lon"],
-                "daily": "temperature_2m_max,temperature_2m_min",
+                "hourly": "temperature_2m",
                 "temperature_unit": "fahrenheit",
-                "timezone": cfg.get("timezone", "America/New_York"),
+                "timezone": tz_name,
                 "forecast_days": 7,
                 "models": "gfs_seamless",
             }
 
             resp = self._thread_session.get(url, params=params, timeout=30)
-            if resp.status_code == 200:
-                data = resp.json()
-                daily = data.get("daily", {})
-                dates = daily.get("time", [])
+            if resp.status_code != 200:
+                log.warning(f"  Ensemble API HTTP {resp.status_code} for {city_code}")
+                return None
 
-                # Open-Meteo ensemble API returns per-member keys:
-                #   temperature_2m_max_member00, temperature_2m_max_member01, ...
-                # Collect all member arrays into nested lists for MC simulation.
-                max_members = []
-                min_members = []
-                for key, vals in daily.items():
-                    if key.startswith("temperature_2m_max_member"):
-                        max_members.append(vals)
-                    elif key.startswith("temperature_2m_min_member"):
-                        min_members.append(vals)
+            data = resp.json()
+            hourly = data.get("hourly", {})
+            hours = hourly.get("time", [])
 
-                # Fallback: if no per-member keys found, try the aggregated key
-                # (shouldn't happen with ensemble API, but defensive)
-                if not max_members:
-                    agg = daily.get("temperature_2m_max")
-                    if agg and isinstance(agg, list):
-                        max_members = [agg]
-                if not min_members:
-                    agg = daily.get("temperature_2m_min")
-                    if agg and isinstance(agg, list):
-                        min_members = [agg]
+            if not hours:
+                log.warning(f"  Ensemble API returned no hourly data for {city_code}")
+                return None
 
-                return {
-                    "dates": dates,
-                    "temp_max_members": max_members,
-                    "temp_min_members": min_members,
-                }
+            # Collect per-member hourly arrays:
+            #   temperature_2m_member00, temperature_2m_member01, ...
+            member_arrays = {}
+            for key, vals in hourly.items():
+                if key.startswith("temperature_2m_member"):
+                    try:
+                        member_num = int(key.replace("temperature_2m_member", ""))
+                        member_arrays[member_num] = vals
+                    except ValueError:
+                        continue
+
+            if not member_arrays:
+                # Fallback: try non-member key (single deterministic forecast)
+                agg = hourly.get("temperature_2m")
+                if agg and isinstance(agg, list):
+                    member_arrays[0] = agg
+                    log.info(f"  Ensemble: no per-member keys, using single forecast for {city_code}")
+                else:
+                    log.warning(f"  Ensemble: no member data found for {city_code}")
+                    return None
+
+            # Group hourly data by date and compute daily max/min per member
+            # hours format: "2026-03-23T00:00", "2026-03-23T01:00", ...
+            date_set = sorted(set(h[:10] for h in hours if len(h) >= 10))
+
+            # Build hour-to-date index mapping
+            hour_date_map = [h[:10] for h in hours]
+
+            max_members = []  # max_members[member_idx][day_idx]
+            min_members = []
+            sorted_member_nums = sorted(member_arrays.keys())
+
+            for m_num in sorted_member_nums:
+                m_vals = member_arrays[m_num]
+                daily_maxes = []
+                daily_mins = []
+                for date_str in date_set:
+                    day_temps = [
+                        m_vals[i] for i in range(len(m_vals))
+                        if i < len(hour_date_map) and hour_date_map[i] == date_str
+                        and m_vals[i] is not None
+                    ]
+                    if day_temps:
+                        daily_maxes.append(max(day_temps))
+                        daily_mins.append(min(day_temps))
+                    else:
+                        daily_maxes.append(None)
+                        daily_mins.append(None)
+                max_members.append(daily_maxes)
+                min_members.append(daily_mins)
+
+            n_members = len(sorted_member_nums)
+            if n_members > 1:
+                log.info(f"  Ensemble: {n_members} members parsed for {city_code}, {len(date_set)} days")
+            else:
+                log.info(f"  Ensemble: only 1 member for {city_code} (fallback mode)")
+
+            return {
+                "dates": date_set,
+                "temp_max_members": max_members,
+                "temp_min_members": min_members,
+            }
         except Exception as e:
-            log.debug(f"Open-Meteo ensemble fetch failed for {city_code}: {e}")
+            log.warning(f"  Ensemble fetch failed for {city_code}: {e}")
         return None
 
     def get_visual_crossing_forecast(self, city_code: str,
                                       target_date: str = None) -> Optional[Dict]:
         """Fetch Visual Crossing forecast as independent cross-check."""
         if not VISUAL_CROSSING_API_KEY:
+            log.debug(f"  Visual Crossing: VISUAL_CROSSING_API_KEY not set — skipping")
             return None
 
         cfg = CITY_CONFIG.get(city_code)
@@ -2165,8 +2214,13 @@ class StatisticalEngine:
         weights = []
 
         # Ensemble Monte Carlo — high weight (31-member GFS ensemble, current run)
+        # BUT if mc_p_yes is exactly 0.5 (the default when ensemble data is missing),
+        # use near-zero weight so it doesn't pollute the combined estimate.
         estimates.append(mc_p_yes)
-        weights.append(2.5)
+        if abs(mc_p_yes - 0.5) < 0.0001:
+            weights.append(0.01)  # Negligible weight — no real data
+        else:
+            weights.append(2.5)
 
         # NWS hourly gridpoint forecast — highest weight (most granular, tightest uncertainty)
         if nws_hourly_p_yes is not None:
@@ -3657,9 +3711,9 @@ class DeepAnalysisEngine:
                     if isinstance(member_data[0], list):
                         # Nested: member_data[member_idx][day_idx]
                         ensemble_temps = [m[target_idx] for m in member_data
-                                         if target_idx < len(m)]
+                                         if target_idx < len(m) and m[target_idx] is not None]
                     else:
-                        ensemble_temps = member_data
+                        ensemble_temps = [t for t in member_data if t is not None]
                 else:
                     ensemble_temps = []
 
@@ -3669,6 +3723,11 @@ class DeepAnalysisEngine:
                         clip=(TRADE_MODE != "striker"),
                     )
                     analysis["mc_member_count"] = len(ensemble_temps)
+                    log.info(f"  Ensemble: {len(ensemble_temps)} members with data for target day")
+                else:
+                    log.warning(f"  Ensemble: no valid temps for target day {target_date_str}")
+            else:
+                log.warning(f"  Ensemble: no member data for {key}")
 
         analysis["mc_p_yes"] = mc_p_yes
         log.info(f"  Monte Carlo P(YES) = {mc_p_yes:.4%}")
@@ -3802,12 +3861,13 @@ class DeepAnalysisEngine:
         # a future date, re-fetch with the correct target_date to avoid using today's
         # forecast temps for a different day.
         multi_model = None
+        multi_model = None
         if prefetched and prefetched.get("multi_model"):
             if target_date_str == datetime.date.today().isoformat():
                 multi_model = prefetched["multi_model"]
             else:
                 multi_model = self.weather.get_multi_model_forecast(city_code, target_date_str)
-        elif not prefetched:
+        elif not prefetched or not prefetched.get("multi_model"):
             multi_model = self.weather.get_multi_model_forecast(city_code, target_date_str)
         multi_model_p_yes = None
         if multi_model:
@@ -4587,8 +4647,15 @@ class DeepAnalysisEngine:
                 contradictions.append(f"{src_name}({src_temp}°F <= strike {threshold}°F)")
 
         # Probability-based contradictions (source thinks YES is plausible)
+        # IMPORTANT: MC at exactly 0.5 is the default "no data" value — it means
+        # the ensemble failed to parse, NOT that the model predicts 50% YES.
+        # Do NOT count it as a contradiction.
         for src_name, src_p in [("NWS", nws_p), ("VC", vc_p), ("MC", mc_p)]:
             if src_p is not None and src_p > 0.10:
+                # Skip MC default value — 0.5 means "no ensemble data", not a prediction
+                if src_name == "MC" and abs(src_p - 0.5) < 0.0001:
+                    log.info(f"  MC P(YES)=50.00% is the no-data default — not counting as contradiction")
+                    continue
                 contradictions.append(f"{src_name}(p_yes={src_p:.2%})")
 
         if contradictions:
@@ -7264,7 +7331,7 @@ class WinterSoldier:
 
                 mc_p = cand.get("mc_p_yes")
                 if mc_p is not None:
-                    mc_members = cand.get("mc_member_count", 31)
+                    mc_members = cand.get("mc_member_count", 0)
                     sources.append(("GFS Ensemble MC", f"P(YES)={mc_p:.4%}", f"{mc_members} members", True))
                 else:
                     sources.append(("GFS Ensemble MC", "\u2014", "", False))
