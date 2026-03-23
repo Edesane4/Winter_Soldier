@@ -2006,14 +2006,16 @@ class WeatherDataEngine:
         }
 
         # Retry with exponential backoff for rate limiting
-        max_retries = 3
+        # Open-Meteo ensemble endpoint is aggressively rate-limited — need 5
+        # retries with longer waits (2s, 4s, 8s, 16s) to survive bursts.
+        max_retries = 5
         for attempt in range(max_retries):
             try:
                 resp = self._thread_session.get(url, params=params, timeout=30)
                 if resp.status_code == 200:
                     break
                 elif resp.status_code == 429:
-                    wait = 2 ** (attempt + 1)  # 2s, 4s, 8s
+                    wait = 2 ** (attempt + 1)  # 2s, 4s, 8s, 16s, 32s
                     if attempt < max_retries - 1:
                         log.info(f"  Ensemble API rate-limited for {city_code}, retrying in {wait}s...")
                         import time
@@ -4605,27 +4607,33 @@ class DeepAnalysisEngine:
         sources = []
         metric = candidate.get("metric", "high")
 
-        # For OBSERVED/PHYSICS locks, relax probability thresholds since
-        # the lock is already proven by physical impossibility.
-        # Only need corroborating sources to agree on direction, not extremity.
+        # For OBSERVED/PHYSICS locks, relax thresholds since the lock is
+        # already proven by physical impossibility. Corroborating sources just
+        # need to agree on direction (temp on the NO side of strike), not show
+        # the full 8°F safety buffer gap. The lock detection itself applies
+        # the buffer — corroboration is a directional confirmation.
         is_physical_lock = lock_type in ("OBSERVED", "PHYSICS")
         prob_threshold = 0.05 if is_physical_lock else 0.001  # 5% vs 0.1%
         mc_prob_threshold = 0.05 if is_physical_lock else 0.005  # 5% vs 0.5%
+        # Temperature gap for corroboration: 1°F for physical locks (direction
+        # confirmation), full buffer for SETTLEMENT locks (no physical proof).
+        # Physical locks already have safety buffer baked into the lock detection.
+        temp_gap = 1.0 if is_physical_lock else STRIKER_SAFETY_BUFFER_F
 
         # 1. NWS station observations (ground truth)
         observed_max = analysis.get("observed_max")
         if observed_max is not None:
-            if direction == "above" and (threshold - observed_max) > STRIKER_SAFETY_BUFFER_F:
+            if direction == "above" and (threshold - observed_max) > temp_gap:
                 sources.append(f"OBS({observed_max}°F)")
-            elif direction == "below" and (observed_max - threshold) > STRIKER_SAFETY_BUFFER_F:
+            elif direction == "below" and (observed_max - threshold) > temp_gap:
                 sources.append(f"OBS({observed_max}°F)")
 
         # 2. NWS hourly forecast
         nws_hourly_max = analysis.get("nws_hourly_max")
         if nws_hourly_max is not None:
-            if direction == "above" and (threshold - nws_hourly_max) > STRIKER_SAFETY_BUFFER_F:
+            if direction == "above" and (threshold - nws_hourly_max) > temp_gap:
                 sources.append(f"NWS_HR({nws_hourly_max}°F)")
-            elif direction == "below" and (nws_hourly_max - threshold) > STRIKER_SAFETY_BUFFER_F:
+            elif direction == "below" and (nws_hourly_max - threshold) > temp_gap:
                 sources.append(f"NWS_HR({nws_hourly_max}°F)")
 
         # 3. NWS point forecast (P(YES) near zero)
@@ -4654,9 +4662,9 @@ class DeepAnalysisEngine:
         multi_mean = analysis.get("multi_model_mean")
         multi_count = analysis.get("multi_model_count", 0)
         if multi_mean is not None and multi_count >= 3:
-            if direction == "above" and (threshold - multi_mean) > STRIKER_SAFETY_BUFFER_F:
+            if direction == "above" and (threshold - multi_mean) > temp_gap:
                 sources.append(f"MULTI({multi_count}m,{multi_mean:.0f}°F)")
-            elif direction == "below" and (multi_mean - threshold) > STRIKER_SAFETY_BUFFER_F:
+            elif direction == "below" and (multi_mean - threshold) > temp_gap:
                 sources.append(f"MULTI({multi_count}m,{multi_mean:.0f}°F)")
 
         # 8. NWS CLI (Daily Climate Report) — KALSHI'S EXACT SETTLEMENT SOURCE
@@ -4664,9 +4672,9 @@ class DeepAnalysisEngine:
         # corroboration because it IS what Kalshi grades on.
         cli_temp = analysis.get("cli_temp")
         if cli_temp is not None:
-            if direction == "above" and (threshold - cli_temp) > STRIKER_SAFETY_BUFFER_F:
+            if direction == "above" and (threshold - cli_temp) > temp_gap:
                 sources.append(f"CLI({cli_temp}°F)")
-            elif direction == "below" and (cli_temp - threshold) > STRIKER_SAFETY_BUFFER_F:
+            elif direction == "below" and (cli_temp - threshold) > temp_gap:
                 sources.append(f"CLI({cli_temp}°F)")
 
         # ─── SOURCE CONTRADICTION CHECK ─────────────────────────────────
@@ -4682,9 +4690,24 @@ class DeepAnalysisEngine:
         contradictions = []
 
         # Temperature-based contradictions (temp on wrong side of strike)
+        # For OBSERVED/PHYSICS locks on same-day markets: multi-model gives a
+        # DAILY forecast that includes overnight hours already passed. NWS hourly
+        # and station obs are authoritative for remaining hours — skip MULTI.
+        target_date_str = analysis.get("target_date")
+        today_str = datetime.date.today().isoformat()
+        is_same_day = (target_date_str == today_str)
         for src_name, src_temp in [("OBS", observed_max), ("NWS_HR", nws_hourly_max),
                                     ("MULTI", multi_mean), ("CLI", cli_temp)]:
             if src_temp is None:
+                continue
+            # Multi-model daily forecast includes hours already elapsed — for
+            # same-day OBSERVED/PHYSICS locks, NWS hourly & station obs are
+            # more authoritative. Skip MULTI to avoid apples-to-oranges comparison.
+            if src_name == "MULTI" and is_physical_lock and is_same_day:
+                log.info(
+                    f"  MULTI mean={src_temp:.0f}°F skipped for same-day {lock_type} lock — "
+                    f"daily forecast includes elapsed hours"
+                )
                 continue
             if direction == "above" and src_temp >= threshold:
                 contradictions.append(f"{src_name}({src_temp}°F >= strike {threshold}°F)")
@@ -4695,11 +4718,25 @@ class DeepAnalysisEngine:
         # IMPORTANT: MC at exactly 0.5 is the default "no data" value — it means
         # the ensemble failed to parse, NOT that the model predicts 50% YES.
         # Do NOT count it as a contradiction.
+        #
+        # For OBSERVED/PHYSICS locks: the NWS point forecast is a DAILY high/low
+        # prediction that may be stale. When station data already shows the actual
+        # temp (OBSERVED) or NWS hourly shows remaining-hours forecast (PHYSICS),
+        # the daily forecast is superseded — don't let it veto a physical lock.
         for src_name, src_p in [("NWS", nws_p), ("VC", vc_p), ("MC", mc_p)]:
             if src_p is not None and src_p > 0.10:
                 # Skip MC default value — 0.5 means "no ensemble data", not a prediction
                 if src_name == "MC" and abs(src_p - 0.5) < 0.0001:
                     log.info(f"  MC P(YES)=50.00% is the no-data default — not counting as contradiction")
+                    continue
+                # Skip NWS daily forecast for OBSERVED/PHYSICS locks — station
+                # observations and hourly forecasts are more authoritative than
+                # a daily point prediction that hasn't updated for time-of-day.
+                if src_name == "NWS" and is_physical_lock:
+                    log.info(
+                        f"  NWS daily forecast P(YES)={src_p:.2%} skipped for {lock_type} lock — "
+                        f"station obs/hourly data supersedes daily forecast"
+                    )
                     continue
                 contradictions.append(f"{src_name}(p_yes={src_p:.2%})")
 
@@ -4719,21 +4756,33 @@ class DeepAnalysisEngine:
             temp_readings.append(("OBS", observed_max))
         if nws_hourly_max is not None:
             temp_readings.append(("NWS_HR", nws_hourly_max))
-        if multi_mean is not None:
-            temp_readings.append(("MULTI", multi_mean))
-        if cli_temp is not None:
-            temp_readings.append(("CLI", cli_temp))
+        # For same-day physical locks, skip the spread check entirely.
+        # OBS (recorded min/max) and NWS_HR (forecast remaining hours) naturally
+        # differ in magnitude (e.g., morning min=39°F vs forecast evening min=31°F)
+        # without actually disagreeing. The contradiction check above already
+        # catches sources predicting the opposite outcome. The spread check is
+        # designed for probabilistic analysis where no ground truth exists.
+        if is_physical_lock and is_same_day:
+            log.info(
+                f"  Skipping spread check for same-day {lock_type} lock — "
+                f"contradiction check is sufficient"
+            )
+        else:
+            if multi_mean is not None:
+                temp_readings.append(("MULTI", multi_mean))
+            if cli_temp is not None:
+                temp_readings.append(("CLI", cli_temp))
 
-        if len(temp_readings) >= 2:
-            temps_only = [t[1] for t in temp_readings]
-            max_spread = max(temps_only) - min(temps_only)
-            if max_spread > 5.0:
-                log.warning(
-                    f"  SOURCE DISAGREEMENT: {max_spread:.1f}°F spread across "
-                    f"{[f'{n}={t}°F' for n, t in temp_readings]} — "
-                    f"zeroing corroboration for safety"
-                )
-                return {"count": 0, "names": [], "disagreement": max_spread}
+            if len(temp_readings) >= 2:
+                temps_only = [t[1] for t in temp_readings]
+                max_spread = max(temps_only) - min(temps_only)
+                if max_spread > 5.0:
+                    log.warning(
+                        f"  SOURCE DISAGREEMENT: {max_spread:.1f}°F spread across "
+                        f"{[f'{n}={t}°F' for n, t in temp_readings]} — "
+                        f"zeroing corroboration for safety"
+                    )
+                    return {"count": 0, "names": [], "disagreement": max_spread}
 
         return {"count": len(sources), "names": sources}
 
@@ -4944,6 +4993,32 @@ class DeepAnalysisEngine:
                 "simulations": simulations,
             }
 
+        # For same-day PHYSICS locks: multi-model gives a DAILY forecast that
+        # includes overnight hours already elapsed. When NWS hourly passes
+        # (covering actual remaining hours), multi-model vetoes based on
+        # full-day extremes should be overridden. Physics envelope may be
+        # unavailable (passes=None) when there's no station obs for the min.
+        if lock_type == "PHYSICS" and is_today:
+            hourly_pass = simulations.get("nws_hourly", {}).get("passes")
+            physics_pass = simulations.get("physics_envelope", {}).get("passes")
+            # NWS hourly is the BASIS of the PHYSICS lock — if it confirms,
+            # multi-model full-day forecasts shouldn't override it.
+            if hourly_pass and (physics_pass is True or physics_pass is None):
+                multi_vetoes = [v for v in vetoes if v.startswith("MULTI-MODEL")]
+                real_vetoes = [v for v in vetoes if not v.startswith("MULTI-MODEL")]
+                if multi_vetoes and not real_vetoes:
+                    log.info(
+                        f"  PHYSICS LOCK: Overriding multi-model veto — daily forecast "
+                        f"includes elapsed hours, NWS hourly confirms remaining hours safe"
+                    )
+                    vetoes = real_vetoes
+                    # Also mark multi_model as passed and update counts
+                    if "multi_model" in simulations:
+                        simulations["multi_model"]["passes"] = True
+                        simulations["multi_model"]["detail"] += " (overridden: daily forecast elapsed)"
+                    passed = [k for k in ran if simulations[k].get("passes")]
+                    failed = [k for k in ran if not simulations[k].get("passes")]
+
         # For PHYSICS and SETTLEMENT locks: ALL simulations that ran must pass.
         # Any veto = reject.
         if vetoes:
@@ -4954,11 +5029,14 @@ class DeepAnalysisEngine:
                 "simulations": simulations,
             }
 
-        # Must have at least 3 simulations run and pass
-        if len(passed) < 3:
+        # Must have at least 2 simulations run and pass for PHYSICS locks
+        # (NWS hourly is the lock basis; ensemble/obs may be unavailable),
+        # or at least 3 for SETTLEMENT locks which need broader coverage.
+        min_sims = 2 if lock_type == "PHYSICS" else 3
+        if len(passed) < min_sims:
             return {
                 "verified": False,
-                "reason": f"Insufficient simulation coverage: only {len(passed)}/3 minimum passed",
+                "reason": f"Insufficient simulation coverage: only {len(passed)}/{min_sims} minimum passed",
                 "summary": "",
                 "simulations": simulations,
             }
@@ -6827,7 +6905,7 @@ class WinterSoldier:
                 fast_rejected = 0
 
                 # Fetch city forecasts with limited concurrency to avoid API rate limits.
-                # Open-Meteo rate-limits ensemble requests — 3 concurrent cities avoids 429s.
+                # Open-Meteo rate-limits ensemble requests — 2 concurrent cities reduces 429s.
                 city_forecast_cache = {}
 
                 def _fetch_city(city_code):
@@ -6839,7 +6917,7 @@ class WinterSoldier:
                         log.warning(f"  Forecast fetch failed for {city_name}: {e}")
                         return city_code, None
 
-                with concurrent.futures.ThreadPoolExecutor(max_workers=3) as pool:
+                with concurrent.futures.ThreadPoolExecutor(max_workers=2) as pool:
                     futures = [pool.submit(_fetch_city, cc) for cc in city_groups]
                     for f in concurrent.futures.as_completed(futures):
                         cc, forecasts = f.result()
