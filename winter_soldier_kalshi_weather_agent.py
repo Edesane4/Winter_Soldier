@@ -2205,18 +2205,23 @@ class StatisticalEngine:
         threshold: float,
         direction: str,
         clip: bool = True,
+        range_low: float = None,
+        range_high: float = None,
     ) -> float:
         """
         Compute P(YES) from GFS ensemble member temperatures via Monte Carlo.
 
         Counts what fraction of ensemble members predict the temperature will
-        cross the threshold in the given direction.
+        cross the threshold in the given direction. For "range" direction,
+        counts members within [range_low, range_high].
 
         Args:
             ensemble_temps: List of forecast temperatures from ensemble members.
-            threshold: Strike temperature in °F.
-            direction: "above" (YES if temp >= threshold) or "below" (YES if temp <= threshold).
+            threshold: Strike temperature in °F (used for above/below).
+            direction: "above", "below", or "range" (bucket market).
             clip: If True, clip result to [0.01, 0.99] for non-striker modes.
+            range_low: Lower bound for "range" direction (bucket markets).
+            range_high: Upper bound for "range" direction (bucket markets).
 
         Returns:
             P(YES) as a float in [0, 1].
@@ -2229,7 +2234,9 @@ class StatisticalEngine:
         if len(valid) == 0:
             return 0.5
 
-        if direction == "above":
+        if direction == "range" and range_low is not None and range_high is not None:
+            hits = np.sum((valid >= range_low) & (valid <= range_high))
+        elif direction == "above":
             hits = np.sum(valid >= threshold)
         else:
             hits = np.sum(valid <= threshold)
@@ -2312,6 +2319,30 @@ class StatisticalEngine:
         combined = np.average(estimates, weights=weights)
         return float(np.clip(combined, 0, 1))
 
+    @staticmethod
+    def p_yes_from_forecast(forecast_temp: float, threshold: float,
+                            direction: str, scale: float = 3.0,
+                            range_low: float = None,
+                            range_high: float = None) -> float:
+        """
+        Compute P(YES) from a point forecast using Gaussian uncertainty.
+
+        Handles three market types:
+          - "above": P(temp >= threshold) = sf(threshold, loc=forecast, scale)
+          - "below": P(temp <= threshold) = cdf(threshold, loc=forecast, scale)
+          - "range": P(range_low <= temp <= range_high) = cdf(high) - cdf(low)
+
+        This centralizes the probability calculation so tail vs bucket logic
+        is consistent everywhere and can't diverge.
+        """
+        from scipy.stats import norm
+        if direction == "range" and range_low is not None and range_high is not None:
+            return float(norm.cdf(range_high, loc=forecast_temp, scale=scale)
+                         - norm.cdf(range_low, loc=forecast_temp, scale=scale))
+        elif direction == "above":
+            return float(norm.sf(threshold, loc=forecast_temp, scale=scale))
+        else:  # "below"
+            return float(norm.cdf(threshold, loc=forecast_temp, scale=scale))
 
 
 # ============================================================================
@@ -2491,6 +2522,9 @@ class MarketScanner:
             "threshold": parsed["threshold"],
             "metric": parsed["metric"],
             "direction": parsed["direction"],
+            "contract_type": parsed.get("contract_type", "tail"),
+            "range_low": parsed.get("range_low"),
+            "range_high": parsed.get("range_high"),
             "target_date": parsed.get("target_date"),
             "open_time": market.get("open_time"),
             "close_time": market.get("close_time"),
@@ -2548,18 +2582,66 @@ class MarketScanner:
             return None
 
         # Extract temperature threshold from ticker
-        # Pattern: -B{temp} or -T{temp} at end of ticker
-        threshold_match = re.search(r'[BT](\d+)', ticker.upper())
+        # Pattern: -B{temp} or -T{temp} at end of ticker (supports decimals like B54.5)
+        threshold_match = re.search(r'([BT])(\d+\.?\d*)', ticker.upper())
         if threshold_match:
-            result["threshold"] = float(threshold_match.group(1))
+            prefix_letter = threshold_match.group(1)
+            result["threshold"] = float(threshold_match.group(2))
+            result["ticker_prefix"] = prefix_letter  # "T" or "B"
         else:
             # Try to extract from title
             temp_match = re.search(r'(\d+)\s*[°]', title)
             if temp_match:
                 result["threshold"] = float(temp_match.group(1))
+                result["ticker_prefix"] = None
             else:
                 log.debug(f"Could not extract threshold from ticker={ticker}, title={title}")
                 return None
+
+        # ─── CONTRACT TYPE DETECTION ──────────────────────────────
+        # Kalshi weather markets use two contract types within each series:
+        #   TAIL contracts: "53° or below" / "80° or above" — one-sided CDF
+        #   BUCKET contracts: "54° to 55°" — range probability (CDF_upper - CDF_lower)
+        #
+        # Title parsing is the authoritative source. Ticker prefix (T/B) is
+        # used as fallback: on LOW series B=bucket, T=tail; on HIGH series
+        # T=bucket, B=tail.
+        #
+        # CRITICAL: Treating a BUCKET as a TAIL causes the agent to compute
+        # P(YES) = CDF(threshold) instead of CDF(upper) - CDF(lower), which
+        # can produce near-zero P(YES) for the most-likely-outcome bucket,
+        # causing the agent to recommend NO on a market that YES will win.
+        result["contract_type"] = "tail"  # default
+        result["range_low"] = None
+        result["range_high"] = None
+
+        title_lower = title.lower()
+        if re.search(r'or\s+(?:lower|below)', title_lower):
+            result["contract_type"] = "tail"
+            # Direction is already set correctly from series ("below" for LOW)
+        elif re.search(r'or\s+(?:higher|above)', title_lower):
+            result["contract_type"] = "tail"
+        elif re.search(r'(\d+)\s*[°]?\s*(?:to|-)\s*(\d+)', title_lower):
+            m = re.search(r'(\d+)\s*[°]?\s*(?:to|-)\s*(\d+)', title_lower)
+            result["contract_type"] = "bucket"
+            result["range_low"] = float(m.group(1))
+            result["range_high"] = float(m.group(2))
+            # For bucket markets, direction "above"/"below" from the series is
+            # irrelevant — YES wins if temp lands IN the range. We override
+            # direction to "range" so downstream calcs use range probability.
+            result["direction"] = "range"
+        elif result.get("ticker_prefix"):
+            # Fallback: infer from ticker prefix when title doesn't match
+            metric = result["metric"]
+            prefix = result["ticker_prefix"]
+            # LOW series: T = tail (below), B = bucket (range)
+            # HIGH series: B = tail (above), T = bucket (range)
+            if (metric == "low" and prefix == "B") or (metric == "high" and prefix == "T"):
+                result["contract_type"] = "bucket"
+                # Approximate range: threshold ± 0.5 (common 1°F buckets on Kalshi)
+                result["range_low"] = result["threshold"] - 0.5
+                result["range_high"] = result["threshold"] + 0.5
+                result["direction"] = "range"
 
         # Extract target date from ticker (format: -YYMMDD- or -YYMMMDD-)
         date_match = re.search(r'(\d{2})([A-Z]{3})(\d{2})', ticker.upper())
@@ -2964,8 +3046,8 @@ class ForecastEdgeScanner:
         if m:
             return (float(m.group(1)), float(m.group(2)))
 
-        # Fallback: parse from ticker (e.g., -B55 or -T55)
-        m = re.search(r'[BT](\d+)', ticker.upper())
+        # Fallback: parse from ticker (e.g., -B55 or -T55.5)
+        m = re.search(r'[BT](\d+\.?\d*)', ticker.upper())
         if m:
             threshold = float(m.group(1))
             return (threshold, threshold)
@@ -3360,18 +3442,54 @@ class DeepAnalysisEngine:
                         log.info(f"  CLI-OBS aligned: CLI={cli_temp}°F, obs={observed_max}°F (delta={cli_temp - observed_max:+.0f}°F)")
 
         # Check if observed temp already exceeds threshold (can't sell NO)
+        contract_type = candidate.get("contract_type", "tail")
+        range_low = candidate.get("range_low")
+        range_high = candidate.get("range_high")
+
         if direction == "above" and observed_max is not None and observed_max >= threshold:
             return None  # Observed already exceeded — NO loses
         # For LOW markets: if observed min already dropped to/below threshold, YES wins → NO loses
         if direction == "below" and observed_max is not None and observed_max <= threshold:
             return None  # Observed min already hit strike — NO loses
+        # BUCKET/RANGE markets: if observed temp is IN the bucket, YES wins → NO loses
+        if direction == "range" and range_low is not None and range_high is not None:
+            if observed_max is not None and range_low <= observed_max <= range_high:
+                return None  # Observed temp is in bucket — YES wins, NO loses
 
         # For striker mode: check if any lock could trigger
         if TRADE_MODE == "striker":
             could_lock = False
             is_today = (target_date_str == today_str)
 
-            if direction == "above":
+            if direction == "range" and range_low is not None and range_high is not None:
+                # --- BUCKET/RANGE MARKET LOCK CHECKS ---
+                # Bucket market: YES = temp in [range_low, range_high].
+                # NO wins if temp is OUTSIDE the bucket. Lock if temp can't
+                # physically reach the bucket (too high or too low).
+                # For LOW metric buckets: use cooling/heating to check if temp
+                # can drop into or rise into the bucket range.
+                if is_today and observed_max is not None:
+                    current_hour = get_city_local_hour(city_code)
+                    # Check if temp is too HIGH to drop into bucket
+                    min_cooling_hour = get_min_cooling_hour(city_code)
+                    hours_cooling_left = hours_until_min_cooling(current_hour, min_cooling_hour)
+                    min_possible = (observed_max -
+                                    STRIKER_MAX_COOLING_RATE_F_PER_HR * hours_cooling_left -
+                                    STRIKER_SAFETY_BUFFER_F)
+                    if min_possible > range_high:
+                        could_lock = True  # Can't cool enough to enter bucket
+
+                    # Check if temp is too LOW to rise into bucket
+                    if not could_lock:
+                        peak_hour = get_peak_heating_hour(city_code)
+                        hours_heating_left = max(0, peak_hour - current_hour)
+                        max_possible = (observed_max +
+                                        STRIKER_MAX_HEATING_RATE_F_PER_HR * hours_heating_left +
+                                        STRIKER_SAFETY_BUFFER_F)
+                        if max_possible < range_low:
+                            could_lock = True  # Can't heat enough to enter bucket
+
+            elif direction == "above":
                 # --- HIGH MARKET LOCK CHECKS ---
                 # Check OBSERVED LOCK potential (today only)
                 if is_today and observed_max is not None:
@@ -3427,6 +3545,7 @@ class DeepAnalysisEngine:
             # aren't pre-screened out before the real lock evaluator runs.
             if not could_lock:
                 gap_sources = 0
+                _p_yes_fn = WeatherStats.p_yes_from_forecast
                 if direction == "above":
                     if nws_temp is not None:
                         if (threshold - nws_temp) > 20:
@@ -3445,6 +3564,27 @@ class DeepAnalysisEngine:
                             if (threshold - mm) > 20:
                                 gap_sources += 1
                             elif float(norm.sf(threshold, loc=mm, scale=3.0)) < 0.001:
+                                gap_sources += 1
+                elif direction == "range":
+                    # BUCKET: source confirms impossibility if P(YES) < 0.1%
+                    # (i.e., forecast is far outside the bucket range)
+                    if nws_temp is not None:
+                        _p = _p_yes_fn(nws_temp, threshold, "range", 3.0,
+                                       range_low=range_low, range_high=range_high)
+                        if _p < 0.001:
+                            gap_sources += 1
+                    if nws_hourly_max is not None:
+                        _p = _p_yes_fn(nws_hourly_max, threshold, "range", 2.0,
+                                       range_low=range_low, range_high=range_high)
+                        if _p < 0.001:
+                            gap_sources += 1
+                    if multi_result:
+                        model_temps = [f.get(metric) for f in multi_result.values() if f.get(metric) is not None]
+                        if model_temps:
+                            mm = float(np.mean(model_temps))
+                            _p = _p_yes_fn(mm, threshold, "range", 3.0,
+                                           range_low=range_low, range_high=range_high)
+                            if _p < 0.001:
                                 gap_sources += 1
                 else:  # below
                     # For lows: forecast temp must be well ABOVE strike (too warm to drop)
@@ -3541,8 +3681,48 @@ class DeepAnalysisEngine:
                 log.debug(f"  FAST-REJECT {ticker}: {analysis['rejection_reason']}")
                 return analysis
 
+            # Extract range info for bucket markets
+            range_low = candidate.get("range_low")
+            range_high = candidate.get("range_high")
+
             # Check OBSERVED/PHYSICS LOCK (today only)
-            if target_date_str == today_str and direction == "above":
+            # --- BUCKET/RANGE MARKET: temp must be outside the bucket ---
+            if target_date_str == today_str and direction == "range" and range_low is not None:
+                if observed_max is not None:
+                    if range_low <= observed_max <= range_high:
+                        # Temp is IN the bucket — YES wins, NO loses
+                        analysis["rejection_reason"] = (
+                            f"Observed temp {observed_max}°F is inside bucket "
+                            f"[{range_low}–{range_high}]°F — YES wins"
+                        )
+                        return analysis
+                    # Temp is outside bucket — check if it can drift into it
+                    if observed_max > range_high:
+                        # Too warm — can it cool into bucket?
+                        current_hour = get_city_local_hour(city_code)
+                        min_cooling_hour = get_min_cooling_hour(city_code)
+                        hours_cooling_left = hours_until_min_cooling(current_hour, min_cooling_hour)
+                        min_possible = (observed_max -
+                                        STRIKER_MAX_COOLING_RATE_F_PER_HR * hours_cooling_left -
+                                        STRIKER_SAFETY_BUFFER_F)
+                        if min_possible > range_high:
+                            log.info(f"\n  FAST-LOCK {ticker}: BUCKET obs={observed_max}°F, "
+                                     f"min_possible={min_possible:.0f}°F > bucket_high={range_high}°F")
+                            return self._full_analysis(candidate, prefetched, analysis)
+                    elif observed_max < range_low:
+                        # Too cold — can it warm into bucket?
+                        current_hour = get_city_local_hour(city_code)
+                        peak_hour = get_peak_heating_hour(city_code)
+                        hours_left = max(0, peak_hour - current_hour)
+                        max_possible = (observed_max +
+                                        STRIKER_MAX_HEATING_RATE_F_PER_HR * hours_left +
+                                        STRIKER_SAFETY_BUFFER_F)
+                        if max_possible < range_low:
+                            log.info(f"\n  FAST-LOCK {ticker}: BUCKET obs={observed_max}°F, "
+                                     f"max_possible={max_possible:.0f}°F < bucket_low={range_low}°F")
+                            return self._full_analysis(candidate, prefetched, analysis)
+
+            elif target_date_str == today_str and direction == "above":
                 # --- HIGH MARKET: temp can't reach UP to strike ---
                 if observed_max is not None:
                     if observed_max >= threshold:
@@ -3615,8 +3795,27 @@ class DeepAnalysisEngine:
             multi_result = prefetched.get("multi_model")
             vc = prefetched.get("vc")
 
+            _p_yes_fn = WeatherStats.p_yes_from_forecast
             settlement_sources = 0
-            if direction == "above":
+            if direction == "range":
+                # BUCKET: source confirms impossibility if P(YES) < 0.1%
+                def _check_range_source(temp, scale):
+                    return _p_yes_fn(temp, threshold, "range", scale,
+                                     range_low=range_low, range_high=range_high) < 0.001
+                if nws_temp is not None and _check_range_source(nws_temp, 3.0):
+                    settlement_sources += 1
+                if nws_hourly_max is not None and _check_range_source(nws_hourly_max, 2.0):
+                    settlement_sources += 1
+                if multi_result:
+                    model_temps = [f.get(metric) for f in multi_result.values()
+                                  if f.get(metric) is not None]
+                    if model_temps and _check_range_source(float(np.mean(model_temps)), 3.0):
+                        settlement_sources += 1
+                if vc:
+                    vc_temp = vc.get("high") if metric == "high" else vc.get("low")
+                    if vc_temp is not None and _check_range_source(vc_temp, 3.0):
+                        settlement_sources += 1
+            elif direction == "above":
                 if nws_temp is not None:
                     if (threshold - nws_temp) > 20:
                         settlement_sources += 1
@@ -3679,32 +3878,29 @@ class DeepAnalysisEngine:
             # No lock possible — fast reject
             # Compute quick winning probability estimate from available forecast data
             # so every candidate has a projected_win_pct for the intelligence brief
+            _p_yes_fn = WeatherStats.p_yes_from_forecast
             quick_p_yes_sources = []
             if nws_temp is not None:
-                if direction == "above":
-                    quick_p_yes_sources.append(float(norm.sf(threshold, loc=nws_temp, scale=3.0)))
-                else:
-                    quick_p_yes_sources.append(float(norm.cdf(threshold, loc=nws_temp, scale=3.0)))
+                quick_p_yes_sources.append(_p_yes_fn(
+                    nws_temp, threshold, direction, 3.0,
+                    range_low=range_low, range_high=range_high))
             if nws_hourly_max is not None:
-                if direction == "above":
-                    quick_p_yes_sources.append(float(norm.sf(threshold, loc=nws_hourly_max, scale=2.0)))
-                else:
-                    quick_p_yes_sources.append(float(norm.cdf(threshold, loc=nws_hourly_max, scale=2.0)))
+                quick_p_yes_sources.append(_p_yes_fn(
+                    nws_hourly_max, threshold, direction, 2.0,
+                    range_low=range_low, range_high=range_high))
             if vc:
                 vc_temp = vc.get("high") if metric == "high" else vc.get("low")
                 if vc_temp is not None:
-                    if direction == "above":
-                        quick_p_yes_sources.append(float(norm.sf(threshold, loc=vc_temp, scale=3.0)))
-                    else:
-                        quick_p_yes_sources.append(float(norm.cdf(threshold, loc=vc_temp, scale=3.0)))
+                    quick_p_yes_sources.append(_p_yes_fn(
+                        vc_temp, threshold, direction, 3.0,
+                        range_low=range_low, range_high=range_high))
             if multi_result:
                 mm_temps = [f.get(metric) for f in multi_result.values() if f.get(metric) is not None]
                 if mm_temps:
                     mm_mean = float(np.mean(mm_temps))
-                    if direction == "above":
-                        quick_p_yes_sources.append(float(norm.sf(threshold, loc=mm_mean, scale=3.0)))
-                    else:
-                        quick_p_yes_sources.append(float(norm.cdf(threshold, loc=mm_mean, scale=3.0)))
+                    quick_p_yes_sources.append(_p_yes_fn(
+                        mm_mean, threshold, direction, 3.0,
+                        range_low=range_low, range_high=range_high))
             if quick_p_yes_sources:
                 quick_p_yes = sum(quick_p_yes_sources) / len(quick_p_yes_sources)
             else:
@@ -3736,10 +3932,17 @@ class DeepAnalysisEngine:
         threshold = candidate["threshold"]
         market_p_yes = candidate["market_p_yes"]
 
+        contract_type = candidate.get("contract_type", "tail")
+        range_low = candidate.get("range_low")
+        range_high = candidate.get("range_high")
+
         log.info(f"\n{'='*60}")
         log.info(f"DEEP ANALYSIS: {ticker}")
         log.info(f"  City: {CITY_CONFIG[city_code]['name']} | Metric: {metric}")
-        log.info(f"  Threshold: {threshold}°F ({direction}) | Market P(YES): {market_p_yes:.1%}")
+        if contract_type == "bucket" and range_low is not None:
+            log.info(f"  BUCKET: {range_low}°F–{range_high}°F | Direction: range | Market P(YES): {market_p_yes:.1%}")
+        else:
+            log.info(f"  Threshold: {threshold}°F ({direction}) | Market P(YES): {market_p_yes:.1%}")
         log.info(f"{'='*60}")
 
         target_date_str = candidate.get("target_date")
@@ -3780,6 +3983,7 @@ class DeepAnalysisEngine:
                     mc_p_yes = self.stats.monte_carlo_probability(
                         ensemble_temps, threshold, direction,
                         clip=(TRADE_MODE != "striker"),
+                        range_low=range_low, range_high=range_high,
                     )
                     analysis["mc_member_count"] = len(ensemble_temps)
                     log.info(f"  Ensemble: {len(ensemble_temps)} members with data for target day")
@@ -3803,6 +4007,7 @@ class DeepAnalysisEngine:
                 mc_p_yes = self.stats.monte_carlo_probability(
                     synthetic_temps, threshold, direction,
                     clip=(TRADE_MODE != "striker"),
+                    range_low=range_low, range_high=range_high,
                 )
                 analysis["mc_member_count"] = 31
                 analysis["mc_synthetic"] = True
@@ -3821,10 +4026,9 @@ class DeepAnalysisEngine:
             nws_temp = nws.get("high") if metric == "high" else nws.get("low")
             if nws_temp is not None:
                 # Estimate P(YES) from point forecast assuming ±3°F uncertainty
-                if direction == "above":
-                    nws_p_yes = float(norm.sf(threshold, loc=nws_temp, scale=3.0))
-                else:
-                    nws_p_yes = float(norm.cdf(threshold, loc=nws_temp, scale=3.0))
+                nws_p_yes = self.stats.p_yes_from_forecast(
+                    nws_temp, threshold, direction, scale=3.0,
+                    range_low=range_low, range_high=range_high)
                 log.info(f"  NWS forecast: {nws_temp}°F → estimated P(YES) = {nws_p_yes:.4%}")
 
         analysis["nws_p_yes"] = nws_p_yes
@@ -3839,10 +4043,9 @@ class DeepAnalysisEngine:
             nws_hourly_max = hourly[hourly_key].get(target_date_str)
             if nws_hourly_max is not None:
                 # Hourly forecast is tighter — use ±2°F uncertainty
-                if direction == "above":
-                    nws_hourly_p_yes = float(norm.sf(threshold, loc=nws_hourly_max, scale=2.0))
-                else:
-                    nws_hourly_p_yes = float(norm.cdf(threshold, loc=nws_hourly_max, scale=2.0))
+                nws_hourly_p_yes = self.stats.p_yes_from_forecast(
+                    nws_hourly_max, threshold, direction, scale=2.0,
+                    range_low=range_low, range_high=range_high)
                 log.info(f"  NWS hourly max: {nws_hourly_max}°F → P(YES) = {nws_hourly_p_yes:.4%}")
 
         analysis["nws_hourly_max"] = nws_hourly_max
@@ -3884,12 +4087,43 @@ class DeepAnalysisEngine:
                     f"Observed temp {observed_max}°F already >= threshold {threshold}°F"
                 )
                 return analysis
+            # RANGE/BUCKET market: if observed temp is IN the range, YES is winning.
+            # If observed temp is OUTSIDE the range, NO could still win.
+            if direction == "range" and range_low is not None and range_high is not None:
+                if range_low <= observed_max <= range_high:
+                    # Temp is in the bucket — YES has already been triggered for
+                    # bucket markets. NO loses. Short-circuit.
+                    log.warning(f"  OBSERVED {observed_max}°F IS INSIDE BUCKET "
+                                f"[{range_low}–{range_high}]°F — YES wins, NO loses!")
+                    analysis["observed_max"] = observed_max
+                    analysis["rejection_reason"] = (
+                        f"Observed temp {observed_max}°F already in bucket "
+                        f"[{range_low}–{range_high}]°F — YES wins"
+                    )
+                    return analysis
+                else:
+                    gap_below = range_low - observed_max
+                    gap_above = observed_max - range_high
+                    gap = max(gap_below, gap_above)
+                    log.info(f"  OBSERVED {observed_max}°F OUTSIDE BUCKET "
+                             f"[{range_low}–{range_high}]°F by {gap:.1f}°F — NO candidate")
+                    if TRADE_MODE != "striker":
+                        analysis["observed_max"] = observed_max
+                        analysis["model_p_yes"] = 0.001
+                        analysis["model_p_no"] = 0.999
+                        analysis["projected_win_pct"] = 99.9
+                        analysis["recommendation"] = "SKIP"
+                        analysis["rejection_reason"] = (
+                            f"Observed temp {observed_max}°F outside bucket "
+                            f"[{range_low}–{range_high}]°F — YES near-impossible"
+                        )
+                        return analysis
             # If observed LOW is already ABOVE threshold, YES outcome is impossible
             # for "below" markets — the low has already been recorded above the strike.
             # In striker mode: DON'T short-circuit — let this flow through to the
             # striker gate so it can properly evaluate as an OBSERVED lock and
             # set projected_win_pct=100.0% (not 99.9%).
-            if direction == "below" and observed_max > threshold:
+            elif direction == "below" and observed_max > threshold:
                 gap = observed_max - threshold
                 log.info(f"  OBSERVED LOW {observed_max}°F ALREADY ABOVE threshold "
                          f"{threshold}°F by {gap:.1f}°F — strong NO candidate")
@@ -3928,10 +4162,9 @@ class DeepAnalysisEngine:
             vc_day = vc.get(target_date_str, vc) if target_date_str else vc
             vc_temp = vc_day.get("high") if metric == "high" else vc_day.get("low")
             if vc_temp is not None:
-                if direction == "above":
-                    vc_p_yes = float(norm.sf(threshold, loc=vc_temp, scale=3.0))
-                else:
-                    vc_p_yes = float(norm.cdf(threshold, loc=vc_temp, scale=3.0))
+                vc_p_yes = self.stats.p_yes_from_forecast(
+                    vc_temp, threshold, direction, scale=3.0,
+                    range_low=range_low, range_high=range_high)
                 log.info(f"  Visual Crossing: {vc_temp}°F → estimated P(YES) = {vc_p_yes:.4%}")
 
         analysis["vc_p_yes"] = vc_p_yes
@@ -3961,10 +4194,9 @@ class DeepAnalysisEngine:
                          f"spread={model_spread:.1f}°F")
 
                 # Compute P(YES) from multi-model mean (same method as NWS)
-                if direction == "above":
-                    multi_model_p_yes = float(norm.sf(threshold, loc=float(model_mean), scale=3.0))
-                else:
-                    multi_model_p_yes = float(norm.cdf(threshold, loc=float(model_mean), scale=3.0))
+                multi_model_p_yes = self.stats.p_yes_from_forecast(
+                    float(model_mean), threshold, direction, scale=3.0,
+                    range_low=range_low, range_high=range_high)
                 analysis["multi_model_p_yes"] = multi_model_p_yes
                 log.info(f"  Multi-model P(YES) = {multi_model_p_yes:.4%}")
 
@@ -4217,11 +4449,106 @@ class DeepAnalysisEngine:
                     )
                     log.info(f"  OBSERVED LOCK (LOW): {lock_reason}")
 
+        # --- BUCKET/RANGE MARKET OBSERVED LOCK ---
+        # Bucket: "Will temp be between X° and Y°?" YES if temp in [X, Y].
+        # NO wins if temp is OUTSIDE the bucket. Lock = temp can't reach the bucket.
+        range_low = candidate.get("range_low")
+        range_high = candidate.get("range_high")
+        if lock_type is None and target_date_str == today_str and observed_max is not None and direction == "range":
+            if range_low is not None and range_high is not None:
+                current_hour = get_city_local_hour(city_code)
+
+                if observed_max > range_high:
+                    # Temp is ABOVE bucket — can it cool into the bucket?
+                    gap_above = observed_max - range_high
+                    if gap_above > STRIKER_SAFETY_BUFFER_F:
+                        min_cooling_hour = get_min_cooling_hour(city_code)
+                        hours_cooling_left = hours_until_min_cooling(current_hour, min_cooling_hour)
+                        min_possible = (observed_max -
+                                        STRIKER_MAX_COOLING_RATE_F_PER_HR * hours_cooling_left -
+                                        STRIKER_SAFETY_BUFFER_F)
+                        if min_possible > range_high:
+                            lock_type = "OBSERVED"
+                            lock_reason = (
+                                f"BUCKET LOCK: obs={observed_max}°F, bucket=[{range_low}–{range_high}]°F, "
+                                f"gap_above={gap_above:.0f}°F. Min possible={min_possible:.0f}°F "
+                                f"(rate=-{STRIKER_MAX_COOLING_RATE_F_PER_HR}°/h × {hours_cooling_left}h "
+                                f"- {STRIKER_SAFETY_BUFFER_F}°F buffer). "
+                                f"PHYSICALLY IMPOSSIBLE to cool into bucket."
+                            )
+                            log.info(f"  OBSERVED LOCK (BUCKET): {lock_reason}")
+
+                elif observed_max < range_low:
+                    # Temp is BELOW bucket — can it warm into the bucket?
+                    gap_below = range_low - observed_max
+                    if gap_below > STRIKER_SAFETY_BUFFER_F:
+                        peak_hour = get_peak_heating_hour(city_code)
+                        hours_heating_left = max(0, peak_hour - current_hour)
+                        max_possible = (observed_max +
+                                        STRIKER_MAX_HEATING_RATE_F_PER_HR * hours_heating_left +
+                                        STRIKER_SAFETY_BUFFER_F)
+                        if max_possible < range_low:
+                            lock_type = "OBSERVED"
+                            lock_reason = (
+                                f"BUCKET LOCK: obs={observed_max}°F, bucket=[{range_low}–{range_high}]°F, "
+                                f"gap_below={gap_below:.0f}°F. Max possible={max_possible:.0f}°F "
+                                f"(rate=+{STRIKER_MAX_HEATING_RATE_F_PER_HR}°/h × {hours_heating_left}h "
+                                f"+ {STRIKER_SAFETY_BUFFER_F}°F buffer). "
+                                f"PHYSICALLY IMPOSSIBLE to warm into bucket."
+                            )
+                            log.info(f"  OBSERVED LOCK (BUCKET): {lock_reason}")
+
         # ═══════════════════════════════════════════════════════════════
         # LOCK TYPE 2: PHYSICS LOCK
         # HIGH: Current temp + max heating rate can't reach the strike.
         # LOW:  Current temp - max cooling rate can't drop to the strike.
         # ═══════════════════════════════════════════════════════════════
+
+        # --- BUCKET/RANGE MARKET PHYSICS LOCK ---
+        if lock_type is None and target_date_str == today_str and direction == "range":
+            if range_low is not None and range_high is not None:
+                nws_hourly_temp = analysis.get("nws_hourly_max")
+                current_hour = get_city_local_hour(city_code)
+
+                physics_base = nws_hourly_temp
+                physics_label = "NWS hourly"
+                if observed_max is not None and nws_hourly_temp is not None:
+                    # Use the value closest to the bucket for most conservative check
+                    physics_base = observed_max if abs(observed_max - (range_low + range_high)/2) < abs(nws_hourly_temp - (range_low + range_high)/2) else nws_hourly_temp
+                    physics_label = "obs/hourly"
+                elif observed_max is not None:
+                    physics_base = observed_max
+                    physics_label = "observed"
+
+                if physics_base is not None:
+                    if physics_base > range_high:
+                        min_cooling_hour = get_min_cooling_hour(city_code)
+                        hours_cooling_left = hours_until_min_cooling(current_hour, min_cooling_hour)
+                        min_possible = (physics_base -
+                                        STRIKER_MAX_COOLING_RATE_F_PER_HR * hours_cooling_left -
+                                        STRIKER_SAFETY_BUFFER_F)
+                        if min_possible > range_high:
+                            lock_type = "PHYSICS"
+                            lock_reason = (
+                                f"BUCKET: {physics_label}={physics_base}°F, bucket=[{range_low}–{range_high}]°F. "
+                                f"Min possible={min_possible:.0f}°F > bucket_high={range_high}°F. "
+                                f"PHYSICS says temp can't cool into bucket."
+                            )
+                            log.info(f"  PHYSICS LOCK (BUCKET): {lock_reason}")
+                    elif physics_base < range_low:
+                        peak_hour = get_peak_heating_hour(city_code)
+                        hours_left = max(0, peak_hour - current_hour)
+                        max_possible = (physics_base +
+                                        STRIKER_MAX_HEATING_RATE_F_PER_HR * hours_left +
+                                        STRIKER_SAFETY_BUFFER_F)
+                        if max_possible < range_low:
+                            lock_type = "PHYSICS"
+                            lock_reason = (
+                                f"BUCKET: {physics_label}={physics_base}°F, bucket=[{range_low}–{range_high}]°F. "
+                                f"Max possible={max_possible:.0f}°F < bucket_low={range_low}°F. "
+                                f"PHYSICS says temp can't warm into bucket."
+                            )
+                            log.info(f"  PHYSICS LOCK (BUCKET): {lock_reason}")
 
         # --- HIGH MARKET PHYSICS LOCK ---
         if lock_type is None and target_date_str == today_str and direction == "above":
@@ -4319,7 +4646,13 @@ class DeepAnalysisEngine:
 
             # NWS hourly (GFS-derived)
             nws_hourly_max = analysis.get("nws_hourly_max")
-            if direction == "above":
+            nws_hourly_p = analysis.get("nws_hourly_p_yes")
+            if direction == "range":
+                # For bucket markets, use P(YES) < 0.1% as the sole criterion
+                if nws_hourly_p is not None and nws_hourly_p < 0.001:
+                    source_gaps.append(f"NWS_HR(p={nws_hourly_p:.6f})")
+                    gfs_family_count += 1
+            elif direction == "above":
                 if nws_hourly_max is not None and (threshold - nws_hourly_max) > 20:
                     source_gaps.append(f"NWS_HR(gap={threshold - nws_hourly_max:.0f}°F)")
                     gfs_family_count += 1
@@ -4343,7 +4676,12 @@ class DeepAnalysisEngine:
             # Multi-model consensus (INDEPENDENT — aggregates 7+ models)
             multi_mean = analysis.get("multi_model_mean")
             multi_count = analysis.get("multi_model_count", 0)
-            if direction == "above":
+            multi_p = analysis.get("multi_model_p_yes")
+            if direction == "range":
+                if multi_p is not None and multi_count >= 3 and multi_p < 0.001:
+                    source_gaps.append(f"MULTI({multi_count},p={multi_p:.6f})")
+                    non_gfs_count += 1
+            elif direction == "above":
                 if multi_mean is not None and multi_count >= 3 and (threshold - multi_mean) > 20:
                     source_gaps.append(f"MULTI({multi_count},gap={threshold - multi_mean:.0f}°F)")
                     non_gfs_count += 1
@@ -4353,7 +4691,14 @@ class DeepAnalysisEngine:
                     non_gfs_count += 1
 
             # Station observation (INDEPENDENT — ground truth)
-            if direction == "above":
+            if direction == "range" and range_low is not None and range_high is not None:
+                # For bucket: obs must be well outside the bucket
+                if observed_max is not None:
+                    gap_from_bucket = max(observed_max - range_high, range_low - observed_max)
+                    if gap_from_bucket > 20:
+                        source_gaps.append(f"OBS(gap={gap_from_bucket:.0f}°F outside bucket)")
+                        non_gfs_count += 1
+            elif direction == "above":
                 if observed_max is not None and (threshold - observed_max) > 20:
                     source_gaps.append(f"OBS(gap={threshold - observed_max:.0f}°F)")
                     non_gfs_count += 1
@@ -4365,7 +4710,12 @@ class DeepAnalysisEngine:
             # NWS CLI — Kalshi's EXACT settlement source (INDEPENDENT — official record)
             cli_temp = analysis.get("cli_temp")
             if cli_temp is not None:
-                if direction == "above" and (threshold - cli_temp) > 20:
+                if direction == "range" and range_low is not None and range_high is not None:
+                    gap_from_bucket = max(cli_temp - range_high, range_low - cli_temp)
+                    if gap_from_bucket > 20:
+                        source_gaps.append(f"CLI(gap={gap_from_bucket:.0f}°F outside bucket)")
+                        non_gfs_count += 1
+                elif direction == "above" and (threshold - cli_temp) > 20:
                     source_gaps.append(f"CLI(gap={threshold - cli_temp:.0f}°F)")
                     non_gfs_count += 1
                 elif direction == "below" and (cli_temp - threshold) > 20:
@@ -7066,22 +7416,24 @@ class WinterSoldier:
                         _m = cand.get("metric", "high")
                         _d = cand.get("direction", "above")
                         _t = cand.get("threshold", 0)
+                        _rl = cand.get("range_low")
+                        _rh = cand.get("range_high")
                         _sources = []
                         _nws = cf.get("nws") if cf else None
                         if _nws:
                             _nt = _nws.get("high") if _m == "high" else _nws.get("low")
                             if _nt is not None:
-                                _sources.append(float(_norm.sf(_t, loc=_nt, scale=3.0))
-                                                if _d == "above" else
-                                                float(_norm.cdf(_t, loc=_nt, scale=3.0)))
+                                _sources.append(WeatherStats.p_yes_from_forecast(
+                                    _nt, _t, _d, 3.0,
+                                    range_low=_rl, range_high=_rh))
                         _hr = cf.get("hourly") if cf else None
                         if _hr:
                             _hk = "daily_max" if _m == "high" else "daily_min"
                             _hv = _hr.get(_hk, {}).get(cand.get("target_date"))
                             if _hv is not None:
-                                _sources.append(float(_norm.sf(_t, loc=_hv, scale=2.0))
-                                                if _d == "above" else
-                                                float(_norm.cdf(_t, loc=_hv, scale=2.0)))
+                                _sources.append(WeatherStats.p_yes_from_forecast(
+                                    _hv, _t, _d, 2.0,
+                                    range_low=_rl, range_high=_rh))
                         _qp = sum(_sources) / len(_sources) if _sources else cand.get("market_p_yes", 0.5)
                         a = dict(cand)
                         a["model_p_yes"] = _qp
@@ -7235,6 +7587,42 @@ class WinterSoldier:
                 log.info("  No candidates passed all filters. Standing down.")
                 self._print_account_summary()
                 return
+
+            # --- Phase 6b: Cross-Validation — Catch Contradictory Recommendations ---
+            # CRITICAL SAFETY CHECK: Reject bucket/range market trades where
+            # the forecast actually favors YES (temp in the bucket). A bucket
+            # market with NO at 15c means the market thinks YES will win — if
+            # our model also shows high P(YES), we must NOT trade NO.
+            # Also flag when adjacent/overlapping markets from the same series
+            # have contradictory NO recommendations.
+            if TRADE_MODE == "striker":
+                pre_xv = len(ranked)
+                xv_rejected = []
+                for r in ranked:
+                    if r.get("contract_type") == "bucket" and r.get("direction") == "range":
+                        no_price = r.get("no_price_cents", 0)
+                        model_p_yes = r.get("model_p_yes", 0)
+                        # If model P(YES) > 30% for a bucket, NO is NOT safe
+                        if model_p_yes > 0.30:
+                            xv_rejected.append(r)
+                            log.warning(
+                                f"  CROSS-VALIDATION REJECT: {r['ticker']} is a BUCKET market "
+                                f"[{r.get('range_low')}–{r.get('range_high')}]°F with "
+                                f"P(YES)={model_p_yes:.1%} > 30%. NO at {no_price}c is too risky."
+                            )
+                        # Price sanity: if NO < 30c, market strongly favors YES
+                        elif no_price < 30:
+                            xv_rejected.append(r)
+                            log.warning(
+                                f"  CROSS-VALIDATION REJECT: {r['ticker']} BUCKET market "
+                                f"NO={no_price}c < 30c — market strongly favors YES. "
+                                f"Refusing to trade NO regardless of model."
+                            )
+                if xv_rejected:
+                    rejected_tickers = {r["ticker"] for r in xv_rejected}
+                    ranked = [r for r in ranked if r["ticker"] not in rejected_tickers]
+                    log.info(f"  Cross-validation: rejected {len(xv_rejected)}/{pre_xv} "
+                             f"contradictory bucket trades")
 
             # --- Phase 7: Execute trades ---
             # Safety: In STRIKER mode, only execute candidates with a confirmed lock type.
