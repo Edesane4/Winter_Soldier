@@ -1027,6 +1027,118 @@ class KalshiAPIClient:
         result = self._request("GET", f"/events/{event_ticker}")
         return result.get("event", result)
 
+    def get_trades(self, ticker: str = None, limit: int = 100,
+                   min_ts: int = None, max_ts: int = None,
+                   cursor: str = None) -> List[Dict]:
+        """
+        Fetch recent trades, optionally filtered by market ticker.
+
+        Each trade includes taker_side (who crossed the spread), price,
+        size, and timestamp — critical for detecting informed flow.
+
+        Args:
+            ticker: Filter to a specific market ticker.
+            limit: Max trades per page (1-1000).
+            min_ts: Minimum timestamp (Unix seconds).
+            max_ts: Maximum timestamp (Unix seconds).
+            cursor: Pagination cursor.
+
+        Returns:
+            List of trade dicts with: trade_id, ticker, count_fp,
+            yes_price_dollars, no_price_dollars, taker_side, created_time.
+        """
+        params = {"limit": limit}
+        if ticker:
+            params["ticker"] = ticker
+        if min_ts is not None:
+            params["min_ts"] = min_ts
+        if max_ts is not None:
+            params["max_ts"] = max_ts
+        if cursor:
+            params["cursor"] = cursor
+
+        result = self._request("GET", "/markets/trades", params=params)
+        return result.get("trades", [])
+
+    def get_market_flow(self, ticker: str, lookback_hours: float = 2.0) -> Dict:
+        """
+        Analyze recent trade flow for a market to detect informed trading.
+
+        Returns a summary of who is aggressively trading (taker side),
+        volume-weighted average prices, and flow imbalance.
+
+        Args:
+            ticker: Market ticker to analyze.
+            lookback_hours: How far back to look (default 2 hours).
+
+        Returns:
+            Dict with:
+                yes_taker_volume: Total contracts where taker bought YES
+                no_taker_volume: Total contracts where taker bought NO
+                flow_imbalance: (yes_vol - no_vol) / total — positive = YES pressure
+                avg_yes_price: Volume-weighted avg YES price (cents)
+                avg_no_price: Volume-weighted avg NO price (cents)
+                trade_count: Number of trades in window
+                last_trade_time: Timestamp of most recent trade
+        """
+        import datetime as _dt
+        min_ts = int((_dt.datetime.now(_dt.timezone.utc) -
+                       _dt.timedelta(hours=lookback_hours)).timestamp())
+
+        trades = self.get_trades(ticker=ticker, limit=200, min_ts=min_ts)
+        if not trades:
+            return {
+                "yes_taker_volume": 0, "no_taker_volume": 0,
+                "flow_imbalance": 0.0, "avg_yes_price": 0,
+                "avg_no_price": 0, "trade_count": 0,
+                "last_trade_time": None,
+            }
+
+        yes_vol = 0
+        no_vol = 0
+        yes_price_sum = 0
+        no_price_sum = 0
+
+        for t in trades:
+            # Parse count (handle both fp string and integer)
+            count = 0
+            if "count_fp" in t:
+                try:
+                    count = int(round(float(t["count_fp"])))
+                except (ValueError, TypeError):
+                    count = t.get("count", 0)
+            else:
+                count = t.get("count", 0)
+
+            # Parse prices
+            yes_price = 0
+            if "yes_price_dollars" in t:
+                try:
+                    yes_price = int(round(float(t["yes_price_dollars"]) * 100))
+                except (ValueError, TypeError):
+                    yes_price = t.get("yes_price", 0)
+            else:
+                yes_price = t.get("yes_price", 0)
+
+            taker_side = t.get("taker_side", "").lower()
+            if taker_side == "yes":
+                yes_vol += count
+                yes_price_sum += yes_price * count
+            elif taker_side == "no":
+                no_vol += count
+                no_price_sum += (100 - yes_price) * count
+
+        total_vol = yes_vol + no_vol
+        return {
+            "yes_taker_volume": yes_vol,
+            "no_taker_volume": no_vol,
+            "flow_imbalance": (yes_vol - no_vol) / total_vol if total_vol > 0 else 0.0,
+            "avg_yes_price": yes_price_sum / yes_vol if yes_vol > 0 else 0,
+            "avg_no_price": no_price_sum / no_vol if no_vol > 0 else 0,
+            "trade_count": len(trades),
+            "last_trade_time": trades[0].get("created_time") if trades else None,
+        }
+
     # --- Portfolio Methods ---
 
     def get_balance(self) -> int:
@@ -2503,6 +2615,9 @@ class MarketScanner:
         volume_24h = self._parse_fp_value(market, "volume_24h") or volume
         dollar_volume = volume  # Volume is in contracts; at ~$1/contract this approximates dollars
 
+        # Extract open interest (total outstanding contracts)
+        open_interest = self._parse_fp_value(market, "open_interest") or 0
+
         # Parse city code and temperature threshold from ticker/title
         parsed = self._parse_market_info(ticker, title, series_ticker)
         if not parsed:
@@ -2518,6 +2633,7 @@ class MarketScanner:
             "volume": volume,
             "volume_24h": volume_24h,
             "dollar_volume": dollar_volume,
+            "open_interest": open_interest,
             "city_code": parsed["city_code"],
             "threshold": parsed["threshold"],
             "metric": parsed["metric"],
@@ -5731,6 +5847,36 @@ class TradeExecutor:
                     log.error("  LOCK STALE: Cannot re-fetch observations for OBSERVED lock. ABORTING.")
                     return None
                 log.warning("  Could not re-fetch observations. Proceeding with PHYSICS/SETTLEMENT lock.")
+
+        # --- TRADE FLOW CHECK: Detect informed counter-flow ---
+        # If the last 2 hours of trades show heavy YES buying (taker_side=yes),
+        # the market is moving against our NO position. For SETTLEMENT locks
+        # (which rely on forecast consensus, not physical impossibility), this
+        # is a red flag — someone may have better information.
+        # OBSERVED/PHYSICS locks are immune (physically guaranteed).
+        try:
+            flow = self.kalshi.get_market_flow(ticker, lookback_hours=2.0)
+            analysis["trade_flow"] = flow
+            if flow["trade_count"] > 0:
+                log.info(
+                    f"  TRADE FLOW ({flow['trade_count']} trades, 2h): "
+                    f"YES takers={flow['yes_taker_volume']}, "
+                    f"NO takers={flow['no_taker_volume']}, "
+                    f"imbalance={flow['flow_imbalance']:+.2f}"
+                )
+                # Strong YES flow + SETTLEMENT lock = potential danger
+                if (lock_type == "SETTLEMENT"
+                    and flow["flow_imbalance"] > 0.6
+                    and flow["yes_taker_volume"] >= 20):
+                    log.warning(
+                        f"  FLOW WARNING: Strong YES buying pressure "
+                        f"(imbalance={flow['flow_imbalance']:+.2f}, "
+                        f"YES volume={flow['yes_taker_volume']}) on a "
+                        f"SETTLEMENT lock. Someone may know something. ABORTING."
+                    )
+                    return None
+        except Exception as e:
+            log.debug(f"  Trade flow check failed (non-blocking): {e}")
 
         # --- Fetch orderbook and compute NO ask prices ---
         # CRITICAL: Kalshi's orderbook returns BIDS only (not asks).
