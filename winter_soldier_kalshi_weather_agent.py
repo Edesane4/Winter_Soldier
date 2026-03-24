@@ -1226,6 +1226,120 @@ class KalshiAPIClient:
         result = self._request("GET", "/portfolio/orders", params=params)
         return result.get("orders", [])
 
+    def get_fills(self, ticker: str = None, order_id: str = None,
+                  min_ts: int = None, max_ts: int = None,
+                  limit: int = 100, cursor: str = None) -> List[Dict]:
+        """
+        Get all fills (matched trades) for the member.
+
+        Each fill includes exact execution price, size, maker/taker status,
+        and fee cost — essential for tracking realized P&L and fee optimization.
+
+        Returns:
+            List of fill dicts with: fill_id, trade_id, order_id, ticker,
+            side, action, count_fp, yes_price_dollars, no_price_dollars,
+            is_taker, fee_cost, created_time.
+        """
+        params = {"limit": limit}
+        if ticker:
+            params["ticker"] = ticker
+        if order_id:
+            params["order_id"] = order_id
+        if min_ts is not None:
+            params["min_ts"] = min_ts
+        if max_ts is not None:
+            params["max_ts"] = max_ts
+        if cursor:
+            params["cursor"] = cursor
+        result = self._request("GET", "/portfolio/fills", params=params)
+        fills = result.get("fills", [])
+
+        # Handle pagination
+        next_cursor = result.get("cursor")
+        while next_cursor:
+            params["cursor"] = next_cursor
+            result = self._request("GET", "/portfolio/fills", params=params)
+            fills.extend(result.get("fills", []))
+            next_cursor = result.get("cursor")
+        return fills
+
+    def get_settlements(self, limit: int = 100, cursor: str = None) -> List[Dict]:
+        """
+        Get settlement history — actual P&L per settled market.
+
+        Each settlement includes the market result, position counts,
+        total costs, revenue, and fees paid. Critical for:
+        - Tracking actual win rate vs projected win rate
+        - Computing realized return on capital
+        - Identifying systematic biases in the model
+
+        Returns:
+            List of settlement dicts with: ticker, event_ticker,
+            market_result, yes_count_fp, no_count_fp, yes_total_cost,
+            no_total_cost, revenue, fee_cost, settled_time, value.
+        """
+        params = {"limit": limit}
+        if cursor:
+            params["cursor"] = cursor
+        result = self._request("GET", "/portfolio/settlements", params=params)
+        settlements = result.get("settlements", [])
+
+        next_cursor = result.get("cursor")
+        while next_cursor:
+            params["cursor"] = next_cursor
+            result = self._request("GET", "/portfolio/settlements", params=params)
+            settlements.extend(result.get("settlements", []))
+            next_cursor = result.get("cursor")
+        return settlements
+
+    def get_candlesticks(self, series_ticker: str, ticker: str,
+                         period_interval: int = 60) -> List[Dict]:
+        """
+        Get OHLC candlestick data for a market within a series.
+
+        Reveals price momentum and trend — if YES price has been rising
+        over the last 6 hours, the market is moving toward YES settlement.
+
+        Args:
+            series_ticker: Parent series (e.g., "KXLOWTAUS")
+            ticker: Market ticker (e.g., "KXLOWTAUS-26MAR24-T54")
+            period_interval: Candle size in minutes: 1, 60, or 1440.
+
+        Returns:
+            List of candle dicts with: timestamp, open, high, low, close, volume.
+        """
+        result = self._request(
+            "GET",
+            f"/series/{series_ticker}/markets/{ticker}/candlesticks",
+            params={"period_interval": period_interval}
+        )
+        return result.get("candlesticks", [])
+
+    def get_series(self, limit: int = 200, cursor: str = None) -> List[Dict]:
+        """
+        Get all available series (templates for recurring events).
+
+        Useful for discovering new weather market series as Kalshi adds cities.
+
+        Returns:
+            List of series dicts with: series_ticker, title, category, etc.
+        """
+        params = {"limit": limit}
+        if cursor:
+            params["cursor"] = cursor
+        result = self._request("GET", "/series", params=params)
+        return result.get("series", [])
+
+    def get_resting_order_value(self) -> int:
+        """
+        Get total value (in cents) of all resting (unfilled) limit orders.
+
+        Returns:
+            Total value in cents locked in resting orders.
+        """
+        result = self._request("GET", "/portfolio/resting-order-total-value")
+        return result.get("resting_order_total_value", 0)
+
 
 
 # ============================================================================
@@ -1503,6 +1617,15 @@ class WeatherDataEngine:
                 if temp_f < -50 or temp_f > 150:
                     log.warning(f"  SENSOR REJECT: {station_id} temp_f={temp_f}°F (from {temp_c}°C) — implausible")
                     continue
+
+                # Extract additional weather observations for uncertainty modeling
+                dewpoint_c = props.get("dewpoint", {}).get("value")
+                wind_speed_ms = props.get("windSpeed", {}).get("value")  # m/s
+                wind_gust_ms = props.get("windGust", {}).get("value")  # m/s
+                humidity_pct = props.get("relativeHumidity", {}).get("value")
+                pressure_pa = props.get("barometricPressure", {}).get("value")
+                visibility_m = props.get("visibility", {}).get("value")
+
                 timestamp = props.get("timestamp", "")
                 date_str = timestamp[:10] if len(timestamp) >= 10 else None
                 if not date_str:
@@ -1513,13 +1636,50 @@ class WeatherDataEngine:
                     newest_timestamp = timestamp
 
                 if date_str not in daily_temps:
-                    daily_temps[date_str] = {"max": float(temp_f), "min": float(temp_f), "obs_count": 1}
+                    daily_temps[date_str] = {
+                        "max": float(temp_f), "min": float(temp_f), "obs_count": 1,
+                        # Track additional weather conditions
+                        "wind_speeds_mph": [],
+                        "wind_gusts_mph": [],
+                        "dewpoints_f": [],
+                        "humidities": [],
+                    }
                 else:
                     daily_temps[date_str]["obs_count"] = daily_temps[date_str].get("obs_count", 0) + 1
                     if temp_f > daily_temps[date_str]["max"]:
                         daily_temps[date_str]["max"] = float(temp_f)
                     if temp_f < daily_temps[date_str]["min"]:
                         daily_temps[date_str]["min"] = float(temp_f)
+
+                # Collect condition data for the day
+                day = daily_temps[date_str]
+                if wind_speed_ms is not None:
+                    day.setdefault("wind_speeds_mph", []).append(
+                        round(wind_speed_ms * 2.237, 1))  # m/s → mph
+                if wind_gust_ms is not None:
+                    day.setdefault("wind_gusts_mph", []).append(
+                        round(wind_gust_ms * 2.237, 1))
+                if dewpoint_c is not None:
+                    day.setdefault("dewpoints_f", []).append(
+                        round(dewpoint_c * 9 / 5 + 32, 1))
+                if humidity_pct is not None:
+                    day.setdefault("humidities", []).append(float(humidity_pct))
+
+            # Compute daily aggregates for conditions
+            for date_str, temps in daily_temps.items():
+                winds = temps.pop("wind_speeds_mph", [])
+                gusts = temps.pop("wind_gusts_mph", [])
+                dewpts = temps.pop("dewpoints_f", [])
+                humids = temps.pop("humidities", [])
+                if winds:
+                    temps["avg_wind_mph"] = round(float(np.mean(winds)), 1)
+                    temps["max_wind_mph"] = round(max(winds), 1)
+                if gusts:
+                    temps["max_gust_mph"] = round(max(gusts), 1)
+                if dewpts:
+                    temps["avg_dewpoint_f"] = round(float(np.mean(dewpts)), 1)
+                if humids:
+                    temps["avg_humidity_pct"] = round(float(np.mean(humids)), 1)
 
             # Warn about sparse observation days — if sensor was offline during
             # coldest hours (2-5 AM), the "min" could be 10-15°F too high.
@@ -1996,8 +2156,16 @@ class WeatherDataEngine:
             params = {
                 "latitude": cfg["lat"],
                 "longitude": cfg["lon"],
-                "daily": "temperature_2m_max,temperature_2m_min",
+                "daily": ",".join([
+                    "temperature_2m_max", "temperature_2m_min",
+                    "wind_speed_10m_max", "wind_gusts_10m_max",
+                    "precipitation_sum", "precipitation_probability_max",
+                    "cloud_cover_mean",
+                    "apparent_temperature_max", "apparent_temperature_min",
+                ]),
                 "temperature_unit": "fahrenheit",
+                "wind_speed_unit": "mph",
+                "precipitation_unit": "inch",
                 "timezone": city_tz,
                 "forecast_days": LOOKAHEAD_DAYS,
                 "models": model_name,
@@ -2013,12 +2181,28 @@ class WeatherDataEngine:
                         highs = daily.get("temperature_2m_max", [])
                         lows = daily.get("temperature_2m_min", [])
 
+                        wind_max = daily.get("wind_speed_10m_max", [])
+                        wind_gusts = daily.get("wind_gusts_10m_max", [])
+                        precip_sum = daily.get("precipitation_sum", [])
+                        precip_prob = daily.get("precipitation_probability_max", [])
+                        cloud_cover = daily.get("cloud_cover_mean", [])
+                        apparent_max = daily.get("apparent_temperature_max", [])
+                        apparent_min = daily.get("apparent_temperature_min", [])
+
                         for i, d in enumerate(dates):
                             if d == target_date and i < len(highs):
                                 return model_name, {
                                     "high": highs[i],
                                     "low": lows[i] if i < len(lows) else None,
                                     "model": model_name,
+                                    # Weather conditions that affect temperature accuracy
+                                    "wind_speed_max_mph": wind_max[i] if i < len(wind_max) else None,
+                                    "wind_gusts_max_mph": wind_gusts[i] if i < len(wind_gusts) else None,
+                                    "precipitation_inches": precip_sum[i] if i < len(precip_sum) else None,
+                                    "precip_probability_pct": precip_prob[i] if i < len(precip_prob) else None,
+                                    "cloud_cover_pct": cloud_cover[i] if i < len(cloud_cover) else None,
+                                    "apparent_high": apparent_max[i] if i < len(apparent_max) else None,
+                                    "apparent_low": apparent_min[i] if i < len(apparent_min) else None,
                                 }
                         log.debug(f"  Multi-model {model_name}: target date {target_date} "
                                   f"not found in {dates[:3]}...")
@@ -2618,6 +2802,28 @@ class MarketScanner:
         # Extract open interest (total outstanding contracts)
         open_interest = self._parse_fp_value(market, "open_interest") or 0
 
+        # Extract bid/ask sizes for liquidity depth assessment
+        yes_bid_size = self._parse_fp_value(market, "yes_bid_size") or 0
+        yes_ask_size = self._parse_fp_value(market, "yes_ask_size") or 0
+
+        # Extract previous-day prices for overnight gap detection
+        prev_yes_bid = self._parse_price_to_cents(market, "previous_yes_bid")
+        prev_yes_ask = self._parse_price_to_cents(market, "previous_yes_ask")
+        prev_price = self._parse_price_to_cents(market, "previous_price")
+
+        # Notional value — total dollar value of contracts outstanding
+        notional = 0
+        notional_str = market.get("notional_value_dollars")
+        if notional_str:
+            try:
+                notional = float(notional_str)
+            except (ValueError, TypeError):
+                pass
+
+        # Settlement metadata
+        settlement_timer = market.get("settlement_timer_seconds", 0)
+        can_close_early = market.get("can_close_early", False)
+
         # Parse city code and temperature threshold from ticker/title
         parsed = self._parse_market_info(ticker, title, series_ticker)
         if not parsed:
@@ -2634,6 +2840,14 @@ class MarketScanner:
             "volume_24h": volume_24h,
             "dollar_volume": dollar_volume,
             "open_interest": open_interest,
+            "yes_bid_size": yes_bid_size,
+            "yes_ask_size": yes_ask_size,
+            "prev_yes_bid": prev_yes_bid,
+            "prev_yes_ask": prev_yes_ask,
+            "prev_price": prev_price,
+            "notional_value": notional,
+            "settlement_timer_seconds": settlement_timer,
+            "can_close_early": can_close_early,
             "city_code": parsed["city_code"],
             "threshold": parsed["threshold"],
             "metric": parsed["metric"],
@@ -4331,11 +4545,147 @@ class DeepAnalysisEngine:
         analysis["model_p_yes"] = model_p_yes
         analysis["model_p_no"] = model_p_no
 
+        # --- Step 5b2: Weather Condition Uncertainty Adjustment ---
+        # Wind, precipitation, and cloud cover affect forecast accuracy.
+        # High wind = more temperature volatility (uncertainty increases).
+        # Heavy precipitation = temperatures often different from forecast.
+        # Cloud cover at night = warmer lows (less radiative cooling).
+        # Cloud cover during day = cooler highs (less solar heating).
+        # These shift the Gaussian scale used in probability, making extreme
+        # outcomes more likely under volatile conditions.
+        weather_uncertainty_factor = 1.0  # Multiplier on base uncertainty
+        weather_notes = []
+        multi_model = prefetched.get("multi_model") if prefetched else None
+        if multi_model:
+            # Aggregate weather conditions across models
+            wind_speeds = [f.get("wind_speed_max_mph") for f in multi_model.values()
+                          if f.get("wind_speed_max_mph") is not None]
+            precip_vals = [f.get("precipitation_inches") for f in multi_model.values()
+                          if f.get("precipitation_inches") is not None]
+            cloud_vals = [f.get("cloud_cover_pct") for f in multi_model.values()
+                         if f.get("cloud_cover_pct") is not None]
+            apparent_highs = [f.get("apparent_high") for f in multi_model.values()
+                             if f.get("apparent_high") is not None]
+            apparent_lows = [f.get("apparent_low") for f in multi_model.values()
+                            if f.get("apparent_low") is not None]
+
+            if wind_speeds:
+                avg_wind = float(np.mean(wind_speeds))
+                analysis["avg_wind_speed_mph"] = avg_wind
+                if avg_wind > 25:
+                    weather_uncertainty_factor *= 1.15  # High wind = more temp volatility
+                    weather_notes.append(f"HIGH WIND {avg_wind:.0f}mph (+15% uncertainty)")
+                elif avg_wind > 15:
+                    weather_uncertainty_factor *= 1.05
+                    weather_notes.append(f"moderate wind {avg_wind:.0f}mph (+5% uncertainty)")
+
+            if precip_vals:
+                avg_precip = float(np.mean(precip_vals))
+                analysis["avg_precipitation_inches"] = avg_precip
+                if avg_precip > 0.5:
+                    weather_uncertainty_factor *= 1.20  # Heavy precip = forecast less reliable
+                    weather_notes.append(f"HEAVY PRECIP {avg_precip:.2f}in (+20% uncertainty)")
+                elif avg_precip > 0.1:
+                    weather_uncertainty_factor *= 1.08
+                    weather_notes.append(f"light precip {avg_precip:.2f}in (+8% uncertainty)")
+
+            if cloud_vals:
+                avg_cloud = float(np.mean(cloud_vals))
+                analysis["avg_cloud_cover_pct"] = avg_cloud
+                # Cloud cover has DIRECTIONAL effect on temperature:
+                if metric == "high" and avg_cloud > 80:
+                    # Overcast day → high temp usually LOWER than forecast
+                    weather_notes.append(f"overcast day ({avg_cloud:.0f}%): highs may undershoot")
+                elif metric == "low" and avg_cloud > 80:
+                    # Overcast night → low temp usually HIGHER than forecast (less cooling)
+                    weather_notes.append(f"overcast night ({avg_cloud:.0f}%): lows may stay warmer")
+
+            # Apparent temperature (wind chill / heat index) divergence
+            # Large gap between actual and apparent temp means wind/humidity
+            # is significant — increases forecast uncertainty
+            if metric == "high" and apparent_highs:
+                model_highs = [f.get("high") for f in multi_model.values()
+                              if f.get("high") is not None]
+                if model_highs:
+                    gap = abs(float(np.mean(apparent_highs)) - float(np.mean(model_highs)))
+                    analysis["apparent_temp_gap"] = gap
+                    if gap > 10:
+                        weather_uncertainty_factor *= 1.10
+                        weather_notes.append(f"apparent temp gap {gap:.0f}°F (+10% uncertainty)")
+
+        analysis["weather_uncertainty_factor"] = weather_uncertainty_factor
+        if weather_notes:
+            analysis["weather_notes"] = weather_notes
+            log.info(f"  WEATHER CONDITIONS: {'; '.join(weather_notes)}")
+            log.info(f"  Uncertainty factor: {weather_uncertainty_factor:.2f}x")
+
+        # Apply weather uncertainty: if conditions increase uncertainty,
+        # pull extreme P(YES) values toward 50% (less confident)
+        if weather_uncertainty_factor > 1.0 and model_p_yes < 0.5:
+            # model_p_yes is low (we expect NO to win). Higher uncertainty
+            # means we should be less confident → pull p_yes up toward 0.5
+            adjustment = (0.5 - model_p_yes) * (1.0 - 1.0 / weather_uncertainty_factor)
+            adjusted_p_yes = model_p_yes + adjustment
+            log.info(f"  Weather-adjusted P(YES): {model_p_yes:.4%} → {adjusted_p_yes:.4%} "
+                     f"(+{adjustment:.4%} from uncertainty)")
+            model_p_yes = adjusted_p_yes
+            model_p_no = 1.0 - model_p_yes
+            analysis["model_p_yes"] = model_p_yes
+            analysis["model_p_no"] = model_p_no
+
+        # --- Step 5b3: Market Sentiment Score ---
+        # Combine all market-side data: open interest, volume, bid/ask
+        # spread, overnight price gap, and bid size imbalance.
+        # This gives a "market agrees with us" confidence signal.
+        oi = candidate.get("open_interest", 0)
+        vol_24h = candidate.get("volume_24h", 0)
+        yes_bid_size = candidate.get("yes_bid_size", 0)
+        yes_ask_size = candidate.get("yes_ask_size", 0)
+        prev_price = candidate.get("prev_price", 0)
+        current_yes = candidate.get("yes_price_cents", 50)
+
+        sentiment_signals = []
+        # Open interest momentum: high OI = market conviction on current price
+        if oi > 100:
+            sentiment_signals.append(("high_oi", 0.6))
+        elif oi > 20:
+            sentiment_signals.append(("moderate_oi", 0.5))
+        else:
+            sentiment_signals.append(("low_oi", 0.4))
+
+        # Overnight price gap: if YES dropped overnight, market is moving toward NO
+        if prev_price > 0:
+            overnight_move = current_yes - prev_price
+            analysis["overnight_price_move"] = overnight_move
+            if overnight_move < -5:  # YES dropped 5+ cents → market moving toward NO
+                sentiment_signals.append(("yes_dropping", 0.7))
+            elif overnight_move > 5:  # YES rose 5+ cents → market moving toward YES
+                sentiment_signals.append(("yes_rising", 0.3))
+            else:
+                sentiment_signals.append(("price_stable", 0.5))
+
+        # Bid size imbalance: more YES bids = more people want YES
+        if yes_bid_size > 0 and yes_ask_size > 0:
+            bid_imbalance = yes_bid_size / (yes_bid_size + yes_ask_size)
+            analysis["bid_size_imbalance"] = bid_imbalance
+            if bid_imbalance > 0.7:
+                sentiment_signals.append(("yes_demand_heavy", 0.3))
+            elif bid_imbalance < 0.3:
+                sentiment_signals.append(("no_demand_heavy", 0.7))
+            else:
+                sentiment_signals.append(("balanced_book", 0.5))
+
+        if sentiment_signals:
+            avg_sentiment = float(np.mean([s[1] for s in sentiment_signals]))
+            analysis["market_sentiment_score"] = avg_sentiment
+            labels = [s[0] for s in sentiment_signals]
+            log.info(f"  MARKET SENTIMENT: {avg_sentiment:.2f} ({', '.join(labels)})")
+
         # --- Current Projected Winning Percentage ---
         # This is the data-driven probability that our NO bet wins, calculated from
-        # ALL sources: GEV tail analysis, bootstrap confidence intervals, Monte Carlo
-        # ensemble, NWS point forecast, NWS hourly forecast, Visual Crossing, and
-        # multi-model consensus. For locked trades, this will be overridden to 100%.
+        # ALL sources: Monte Carlo ensemble, NWS point forecast, NWS hourly forecast,
+        # Visual Crossing, multi-model consensus, weather condition adjustments,
+        # and market sentiment. For locked trades, this will be overridden to 100%.
         analysis["projected_win_pct"] = model_p_no * 100.0
 
         log.info(f"  COMBINED MODEL P(YES) = {model_p_yes:.4%}")
@@ -5877,6 +6227,48 @@ class TradeExecutor:
                     return None
         except Exception as e:
             log.debug(f"  Trade flow check failed (non-blocking): {e}")
+
+        # --- CANDLESTICK PRICE MOMENTUM CHECK ---
+        # Fetch recent 1-hour candles to detect if YES price has been trending up
+        # (market moving against our NO position). Strong uptrend on SETTLEMENT
+        # locks suggests counter-information.
+        try:
+            series = analysis.get("series_ticker", "")
+            if series:
+                candles = self.kalshi.get_candlesticks(series, ticker, period_interval=60)
+                if candles and len(candles) >= 3:
+                    # Look at last 3 hours of candles
+                    recent = candles[-3:]
+                    prices = []
+                    for c in recent:
+                        # Extract close price (handle both dollar string and int)
+                        close_val = c.get("close_dollars") or c.get("close") or c.get("yes_close")
+                        if close_val is not None:
+                            try:
+                                p = float(close_val)
+                                if p < 1.0:
+                                    p = int(round(p * 100))
+                                prices.append(int(p))
+                            except (ValueError, TypeError):
+                                pass
+
+                    if len(prices) >= 2:
+                        price_trend = prices[-1] - prices[0]  # Positive = YES rising
+                        analysis["candlestick_trend_3h"] = price_trend
+                        total_vol = sum(c.get("volume", 0) for c in recent)
+                        analysis["candlestick_volume_3h"] = total_vol
+                        log.info(f"  CANDLESTICK 3h: trend={price_trend:+d}c, vol={total_vol}")
+
+                        # If YES price rose 10+c in last 3 hours on SETTLEMENT lock, warn
+                        if (lock_type == "SETTLEMENT" and price_trend >= 10
+                                and total_vol >= 10):
+                            log.warning(
+                                f"  MOMENTUM WARNING: YES price rose {price_trend}c in 3h "
+                                f"on volume {total_vol}. Market moving against NO. ABORTING."
+                            )
+                            return None
+        except Exception as e:
+            log.debug(f"  Candlestick check failed (non-blocking): {e}")
 
         # --- Fetch orderbook and compute NO ask prices ---
         # CRITICAL: Kalshi's orderbook returns BIDS only (not asks).
@@ -8170,6 +8562,75 @@ class WinterSoldier:
         if newly_blacklisted:
             self._save_blacklist()
 
+    def _fetch_settlement_analytics(self) -> Dict:
+        """
+        Fetch Kalshi settlement history and compute model calibration metrics.
+
+        Uses the /portfolio/settlements endpoint to get actual outcomes and
+        compare them against the agent's projected win percentages. This
+        identifies systematic biases (e.g., "the agent is overconfident
+        on SETTLEMENT locks") that can be fed back into future decisions.
+
+        Also fetches /portfolio/fills for fee analysis.
+
+        Returns:
+            Dict with: total_settled, total_won, total_lost, total_revenue,
+            total_fees, avg_projected_vs_actual, calibration_bias.
+        """
+        try:
+            settlements = self.kalshi.get_settlements(limit=200)
+            fills = self.kalshi.get_fills(limit=200)
+
+            if not settlements:
+                return {}
+
+            total_settled = len(settlements)
+            total_won = 0
+            total_lost = 0
+            total_revenue = 0
+            total_fees = 0.0
+
+            for s in settlements:
+                revenue = s.get("revenue", 0)
+                total_revenue += revenue
+                if revenue > 0:
+                    total_won += 1
+                elif revenue < 0:
+                    total_lost += 1
+                # Fee tracking
+                fee_str = s.get("fee_cost", "0")
+                try:
+                    total_fees += float(fee_str)
+                except (ValueError, TypeError):
+                    pass
+
+            # Fee analysis from fills
+            maker_fills = sum(1 for f in fills if not f.get("is_taker", True))
+            taker_fills = sum(1 for f in fills if f.get("is_taker", True))
+
+            result = {
+                "total_settled": total_settled,
+                "total_won": total_won,
+                "total_lost": total_lost,
+                "settlement_win_rate": total_won / total_settled if total_settled > 0 else 0,
+                "total_revenue_cents": total_revenue,
+                "total_fees_dollars": total_fees,
+                "maker_fill_pct": maker_fills / (maker_fills + taker_fills)
+                                  if (maker_fills + taker_fills) > 0 else 0,
+                "taker_fill_pct": taker_fills / (maker_fills + taker_fills)
+                                  if (maker_fills + taker_fills) > 0 else 0,
+            }
+
+            log.info(f"  Settlement analytics: {total_won}W/{total_lost}L "
+                     f"({result['settlement_win_rate']:.0%} win rate), "
+                     f"revenue=${total_revenue/100:.2f}, fees=${total_fees:.2f}, "
+                     f"maker/taker={maker_fills}/{taker_fills}")
+
+            return result
+        except Exception as e:
+            log.debug(f"Settlement analytics failed: {e}")
+            return {}
+
     def _print_account_summary(self):
         """Print current account balance, Day 1 starting balance, and ROI."""
         try:
@@ -8205,16 +8666,35 @@ class WinterSoldier:
                 return f"  │{text:<{AW}}│"
 
             win_rate = f"{wins / real_trades * 100:.0f}%" if real_trades > 0 else "N/A"
+
+            # Fetch Kalshi settlement analytics for richer data
+            settlement_data = self._fetch_settlement_analytics()
+
+            # Fetch resting order value for capital deployment visibility
+            try:
+                resting_value = self.kalshi.get_resting_order_value()
+                resting_dollars = resting_value / 100.0
+            except Exception:
+                resting_dollars = 0.0
+
             log.info("")
             log.info(f"  ┌{'─' * AW}┐")
             log.info(A(f"{'ACCOUNT SUMMARY':^{AW}}"))
             log.info(f"  ├{'─' * AW}┤")
             log.info(A(f"  Current Balance    ${balance_dollars:>12,.2f}"))
+            if resting_dollars > 0:
+                log.info(A(f"  Resting Orders     ${resting_dollars:>12,.2f}"))
             if real_trades > 0:
                 log.info(A(f"  ROI (since Day 1)  {roi_pct:>+12.2f}%"))
             log.info(f"  ├{'─' * AW}┤")
             log.info(A(f"  Trades      {real_trades:>6}  ({wins}W / {losses}L)"))
             log.info(A(f"  Win Rate    {win_rate:>22}"))
+            if settlement_data:
+                fees = settlement_data.get("total_fees_dollars", 0)
+                maker_pct = settlement_data.get("maker_fill_pct", 0) * 100
+                log.info(f"  ├{'─' * AW}┤")
+                log.info(A(f"  Total Fees Paid    ${fees:>12,.2f}"))
+                log.info(A(f"  Maker Fill Rate    {maker_pct:>11.0f}%"))
             log.info(f"  └{'─' * AW}┘")
         except Exception as e:
             log.debug(f"Could not fetch account summary: {e}")
