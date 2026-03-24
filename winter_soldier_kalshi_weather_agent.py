@@ -108,6 +108,21 @@ DB_PATH = DATA_DIR / "winter_soldier.db"
 DATA_DIR.mkdir(exist_ok=True)
 LOGS_DIR.mkdir(exist_ok=True)
 
+
+def _send_telegram_alert(message: str):
+    """Module-level Telegram helper. Fire-and-forget, non-blocking."""
+    if not TELEGRAM_BOT_TOKEN or not TELEGRAM_CHAT_ID:
+        return
+    try:
+        import requests as _tg_req
+        url = f"https://api.telegram.org/bot{TELEGRAM_BOT_TOKEN}/sendMessage"
+        _tg_req.post(url, json={
+            "chat_id": TELEGRAM_CHAT_ID, "text": message,
+            "parse_mode": "HTML", "disable_web_page_preview": True,
+        }, timeout=10)
+    except Exception:
+        pass
+
 # --- Trading Mode ---
 # "conservative"  = Original NO-only strategy on ultra-low P(YES) bins (100% account)
 # "balanced"      = Kelly-sized NO bets + YES-side forecast edge (recommended)
@@ -551,9 +566,21 @@ class WinterSoldierDB:
                 market_ticker TEXT,
                 trade_side TEXT,
                 trade_outcome TEXT,
+                cli_high REAL,
+                cli_low REAL,
                 created_at TEXT DEFAULT CURRENT_TIMESTAMP
             )
         """)
+
+        # Migrate existing signal_calibration tables: add cli columns if missing
+        try:
+            cursor.execute("ALTER TABLE signal_calibration ADD COLUMN cli_high REAL")
+        except Exception:
+            pass  # Column already exists
+        try:
+            cursor.execute("ALTER TABLE signal_calibration ADD COLUMN cli_low REAL")
+        except Exception:
+            pass  # Column already exists
 
         # Circuit breaker log — daily loss tracking
         cursor.execute("""
@@ -2203,9 +2230,25 @@ class WeatherDataEngine:
 
         if resp is not None and resp.status_code == 200:
             try:
-                # Batched multi-model returns an array of responses (one per model)
+                # Open-Meteo with multiple models returns an ARRAY of objects
+                # (one per model) when &models=a,b,c is used. If only one model
+                # matched (or API returns single object), wrap in list.
                 raw = resp.json()
-                response_list = raw if isinstance(raw, list) else [raw]
+                if isinstance(raw, list):
+                    response_list = raw
+                elif isinstance(raw, dict) and "daily" in raw:
+                    # Single object response — could be single model or error.
+                    # Try to detect model-specific daily keys like "daily_gfs_seamless"
+                    model_specific = [k for k in raw.keys() if k.startswith("daily_")]
+                    if model_specific:
+                        # Restructure: each model-specific daily block -> separate response
+                        response_list = []
+                        for mk in model_specific:
+                            response_list.append({"daily": raw[mk]})
+                    else:
+                        response_list = [raw]
+                else:
+                    response_list = [raw] if raw else []
 
                 for idx, data in enumerate(response_list):
                     daily = data.get("daily", {})
@@ -2263,9 +2306,10 @@ class WeatherDataEngine:
             except Exception as e:
                 log.debug(f"Multi-model batch parse failed: {e}")
 
-        # Fallback: if batch failed or returned fewer models, try individual requests
+        # Fallback: fetch any models missing from batch individually.
+        # Always try fallback for missing models — batch may have parsed partially.
         missing_models = [m for m in models if m not in results]
-        if missing_models and len(results) < 3:
+        if missing_models:
             def _fetch_model(model_name):
                 fallback_params = dict(params)
                 fallback_params["models"] = model_name
@@ -2507,6 +2551,12 @@ class WeatherDataEngine:
             date_set = sorted(set(h[:10] for h in hours_ref if len(h) >= 10))
             hour_date_map = [h[:10] for h in hours_ref]
 
+            # Precompute date -> hour indices mapping (avoids O(members * dates * hours) scan)
+            date_indices = {d: [] for d in date_set}
+            for i, d in enumerate(hour_date_map):
+                if d in date_indices:
+                    date_indices[d].append(i)
+
             max_members = []
             min_members = []
             cloud_daily_members = []
@@ -2523,8 +2573,7 @@ class WeatherDataEngine:
                 daily_winds = []
 
                 for date_str in date_set:
-                    indices = [i for i in range(len(hour_date_map))
-                              if hour_date_map[i] == date_str]
+                    indices = date_indices[date_str]
 
                     # Temperature
                     day_temps = [m_vals[i] for i in indices
@@ -4142,7 +4191,7 @@ class DeepAnalysisEngine:
             # aren't pre-screened out before the real lock evaluator runs.
             if not could_lock:
                 gap_sources = 0
-                _p_yes_fn = WeatherStats.p_yes_from_forecast
+                _p_yes_fn = StatisticalEngine.p_yes_from_forecast
                 if direction == "above":
                     if nws_temp is not None:
                         if (threshold - nws_temp) > 20:
@@ -4392,7 +4441,7 @@ class DeepAnalysisEngine:
             multi_result = prefetched.get("multi_model")
             vc = prefetched.get("vc")
 
-            _p_yes_fn = WeatherStats.p_yes_from_forecast
+            _p_yes_fn = StatisticalEngine.p_yes_from_forecast
             settlement_sources = 0
             if direction == "range":
                 # BUCKET: source confirms impossibility if P(YES) < 0.1%
@@ -4475,7 +4524,7 @@ class DeepAnalysisEngine:
             # No lock possible — fast reject
             # Compute quick winning probability estimate from available forecast data
             # so every candidate has a projected_win_pct for the intelligence brief
-            _p_yes_fn = WeatherStats.p_yes_from_forecast
+            _p_yes_fn = StatisticalEngine.p_yes_from_forecast
             quick_p_yes_sources = []
             if nws_temp is not None:
                 quick_p_yes_sources.append(_p_yes_fn(
@@ -4971,9 +5020,9 @@ class DeepAnalysisEngine:
         # This works symmetrically for both low and high P(YES).
         if weather_uncertainty_factor > 1.0 and abs(model_p_yes - 0.5) > 0.01:
             # Higher uncertainty means less confidence → pull toward 0.5
-            direction = 1.0 if model_p_yes < 0.5 else -1.0
+            pull_sign = 1.0 if model_p_yes < 0.5 else -1.0
             distance = abs(0.5 - model_p_yes)
-            adjustment = direction * distance * (1.0 - 1.0 / weather_uncertainty_factor)
+            adjustment = pull_sign * distance * (1.0 - 1.0 / weather_uncertainty_factor)
             adjusted_p_yes = model_p_yes + adjustment
             log.info(f"  Weather-adjusted P(YES): {model_p_yes:.4%} → {adjusted_p_yes:.4%} "
                      f"({adjustment:+.4%} from uncertainty)")
@@ -6756,7 +6805,7 @@ class TradeExecutor:
                 f"<b>Total Wagered:</b> ${total_cost / 100:,.2f}\n"
                 f"<b>Avg Price:</b> {avg_price:.0f}c per contract"
             )
-            self._send_telegram(tg_trade_msg)
+            _send_telegram_alert(tg_trade_msg)
         except Exception as e:
             log.debug(f"Telegram trade alert failed: {e}")
 
@@ -8310,7 +8359,7 @@ class WinterSoldier:
                         if _nws:
                             _nt = _nws.get("high") if _m == "high" else _nws.get("low")
                             if _nt is not None:
-                                _sources.append(WeatherStats.p_yes_from_forecast(
+                                _sources.append(StatisticalEngine.p_yes_from_forecast(
                                     _nt, _t, _d, 3.0,
                                     range_low=_rl, range_high=_rh))
                         _hr = cf.get("hourly") if cf else None
@@ -8318,7 +8367,7 @@ class WinterSoldier:
                             _hk = "daily_max" if _m == "high" else "daily_min"
                             _hv = _hr.get(_hk, {}).get(cand.get("target_date"))
                             if _hv is not None:
-                                _sources.append(WeatherStats.p_yes_from_forecast(
+                                _sources.append(StatisticalEngine.p_yes_from_forecast(
                                     _hv, _t, _d, 2.0,
                                     range_low=_rl, range_high=_rh))
                         _qp = sum(_sources) / len(_sources) if _sources else cand.get("market_p_yes", 0.5)
