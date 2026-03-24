@@ -413,22 +413,27 @@ def get_city_local_hour(city_code: str) -> int:
     return datetime.datetime.now(tz).hour
 
 
-def get_peak_heating_hour(city_code: str) -> int:
+def get_peak_heating_hour(city_code: str, sunset_iso: str = None) -> int:
     """
-    Get the peak heating hour for a city based on the current month.
-
-    Temperature peaks EARLIER in winter (2-3 PM) and LATER in summer (4-5 PM).
-    Using a fixed 5 PM year-round is dangerous for striker mode — in January,
-    the temp may already be dropping by 3 PM, but the old code gave 2 extra
-    hours of phantom heating, potentially blocking valid striker locks.
+    Get the peak heating hour for a city. Peak heating occurs ~2-3 hours
+    before sunset. If sunrise/sunset data is available from Open-Meteo,
+    use the actual sunset time; otherwise fall back to month-based heuristics.
 
     Returns the local hour after which temps are expected to be falling.
     """
-    month = datetime.date.today().month
+    if sunset_iso:
+        try:
+            # Open-Meteo returns ISO timestamps like "2026-03-24T18:45"
+            sunset_hour = int(sunset_iso[11:13])
+            sunset_min = int(sunset_iso[14:16]) if len(sunset_iso) > 14 else 0
+            # Peak temp typically occurs 2-3 hours before sunset (solar lag).
+            # Use 2.5h before sunset as the peak, rounded to nearest hour.
+            peak = round(sunset_hour + sunset_min / 60 - 2.5)
+            return max(13, min(18, peak))  # Clamp to 1 PM - 6 PM
+        except (ValueError, IndexError):
+            pass  # Fall through to heuristic
 
-    # Winter months (Nov-Feb): peak heating 2-3 PM (14-15)
-    # Shoulder months (Mar, Apr, Sep, Oct): peak 3-4 PM (15-16)
-    # Summer months (May-Aug): peak 4-5 PM (16-17)
+    month = datetime.date.today().month
     if month in (11, 12, 1, 2):
         return 15  # 3 PM — conservative for winter
     elif month in (3, 4, 9, 10):
@@ -437,17 +442,25 @@ def get_peak_heating_hour(city_code: str) -> int:
         return 17  # 5 PM — summer
 
 
-def get_min_cooling_hour(city_code: str) -> int:
+def get_min_cooling_hour(city_code: str, sunrise_iso: str = None) -> int:
     """
     Get the hour by which minimum temperature is reached (end of cooling period).
 
-    Temperatures drop overnight and reach their minimum around 5-6 AM local time,
-    just before sunrise. After this hour, temps start rising — no further cooling.
+    Minimum temp occurs near sunrise. If sunrise data is available from Open-Meteo,
+    use the actual sunrise time; otherwise default to 5 AM (conservative).
     """
+    if sunrise_iso:
+        try:
+            sr_hour = int(sunrise_iso[11:13])
+            # Min temp is typically at or just before sunrise
+            return max(4, min(8, sr_hour))  # Clamp 4-8 AM
+        except (ValueError, IndexError):
+            pass
     return 5  # 5 AM — conservative: cooling stops by dawn
 
 
-def hours_until_min_cooling(current_hour: int, min_cooling_hour: int) -> int:
+def hours_until_min_cooling(current_hour: int, min_cooling_hour: int,
+                            sunset_hour: int = 18) -> int:
     """
     Calculate hours of cooling remaining, correctly handling midnight crossover.
 
@@ -461,9 +474,7 @@ def hours_until_min_cooling(current_hour: int, min_cooling_hour: int) -> int:
     Cooling window is defined as: after sunset (~18:00) through min_cooling_hour.
     Between min_cooling_hour and sunset, cooling is NOT active (daytime warming).
     """
-    # Sunset hour: after this, cooling resumes. Conservative = 18 (6 PM).
-    sunset_hour = 18
-
+    # sunset_hour is now passed as a parameter (default 18 = 6 PM)
     if current_hour >= sunset_hour:
         # Evening/night: cooling is active, wraps through midnight
         return (24 - current_hour) + min_cooling_hour
@@ -478,6 +489,30 @@ def hours_until_min_cooling(current_hour: int, min_cooling_hour: int) -> int:
 # ============================================================================
 # DATABASE (SQLite) — Trade Log, Model Parameters, Daily Learning
 # ============================================================================
+
+def _sun_aware_peak_hour(city_code: str, analysis: dict = None) -> int:
+    """Extract sunset from analysis dict and compute peak heating hour."""
+    sunset_iso = analysis.get("sunset_iso") if analysis else None
+    return get_peak_heating_hour(city_code, sunset_iso)
+
+
+def _sun_aware_min_cooling_hour(city_code: str, analysis: dict = None) -> int:
+    """Extract sunrise from analysis dict and compute min cooling hour."""
+    sunrise_iso = analysis.get("sunrise_iso") if analysis else None
+    return get_min_cooling_hour(city_code, sunrise_iso)
+
+
+def _sun_aware_cooling_hours(current_hour: int, min_cooling_hour: int,
+                              analysis: dict = None) -> int:
+    """Compute hours until min cooling, using actual sunset if available."""
+    s_hour = 18
+    if analysis and analysis.get("sunset_iso"):
+        try:
+            s_hour = int(analysis["sunset_iso"][11:13])
+        except (ValueError, IndexError):
+            pass
+    return hours_until_min_cooling(current_hour, min_cooling_hour, sunset_hour=s_hour)
+
 
 class WinterSoldierDB:
     """SQLite database for persisting trades, model parameters, and learning history."""
@@ -1203,7 +1238,8 @@ class KalshiAPIClient:
 
     def create_order(self, ticker: str, side: str, action: str, order_type: str,
                      count: int, price_cents: int = None,
-                     client_order_id: str = None) -> Dict:
+                     client_order_id: str = None,
+                     expiration_ts: int = None) -> Dict:
         """
         Place an order on Kalshi.
 
@@ -1215,6 +1251,9 @@ class KalshiAPIClient:
             count: Number of contracts
             price_cents: Limit price in cents (1-99). For NO side, this is the NO price.
             client_order_id: Optional UUID for idempotency
+            expiration_ts: Optional Unix timestamp (seconds) for auto-cancel.
+                           If set, the order will be automatically cancelled after
+                           this time — a safety net if the bot crashes.
 
         Returns:
             Order response dict with order details.
@@ -1239,6 +1278,9 @@ class KalshiAPIClient:
 
         if client_order_id:
             body["client_order_id"] = client_order_id
+
+        if expiration_ts is not None:
+            body["expiration_ts"] = expiration_ts
 
         log.info(f"Placing order: {json.dumps(body, indent=2)}")
         return self._request("POST", "/portfolio/orders", json_body=body)
@@ -2705,7 +2747,8 @@ class StatisticalEngine:
 
     @staticmethod
     def dynamic_sigma(base_scale: float, city_code: str, metric: str,
-                      target_date_str: str, model_spread: float = None) -> float:
+                      target_date_str: str, model_spread: float = None,
+                      analysis: dict = None) -> float:
         """
         Compute adaptive Gaussian uncertainty scale based on:
         1. Time of day (afternoon = more certain for highs, morning = more certain for lows)
@@ -2737,7 +2780,7 @@ class StatisticalEngine:
         # --- Time-of-day adjustment (only for today) ---
         if target_date_str == today:
             if metric == "high":
-                peak = get_peak_heating_hour(city_code)
+                peak = _sun_aware_peak_hour(city_code, analysis)
                 hours_to_peak = max(0, peak - current_hour)
                 if hours_to_peak == 0:
                     # Past peak: high is ~locked in, very tight
@@ -2749,7 +2792,7 @@ class StatisticalEngine:
                     sigma *= 0.80
                 # Morning (>4h to peak): keep base sigma
             elif metric == "low":
-                min_hour = get_min_cooling_hour(city_code)
+                min_hour = _sun_aware_min_cooling_hour(city_code, analysis)
                 if current_hour > min_hour + 2:
                     # Past dawn: overnight low is locked in
                     sigma *= 0.40
@@ -4685,7 +4728,7 @@ class DeepAnalysisEngine:
                     log.info(f"  NWS forecast: {nws_temp}°F → bias-corrected: {corrected_nws:.1f}°F")
                 # Dynamic sigma adapts to time of day and lead time
                 nws_sigma = self.stats.dynamic_sigma(
-                    3.0, city_code, metric, target_date_str)
+                    3.0, city_code, metric, target_date_str, analysis=analysis)
                 nws_p_yes = self.stats.p_yes_from_forecast(
                     corrected_nws, threshold, direction, scale=nws_sigma,
                     range_low=range_low, range_high=range_high)
@@ -4704,7 +4747,7 @@ class DeepAnalysisEngine:
             if nws_hourly_max is not None:
                 # Hourly forecast is tighter — base 2.0°F, adapted by time/lead
                 hourly_sigma = self.stats.dynamic_sigma(
-                    2.0, city_code, metric, target_date_str)
+                    2.0, city_code, metric, target_date_str, analysis=analysis)
                 nws_hourly_p_yes = self.stats.p_yes_from_forecast(
                     nws_hourly_max, threshold, direction, scale=hourly_sigma,
                     range_low=range_low, range_high=range_high)
@@ -4728,7 +4771,7 @@ class DeepAnalysisEngine:
                     # the overnight cooling period is over.
                     if metric == "low" and day_obs.get("obs_count", 0) < 12:
                         current_hour = get_city_local_hour(city_code)
-                        min_hour = get_min_cooling_hour(city_code)
+                        min_hour = _sun_aware_min_cooling_hour(city_code, analysis)
                         past_coolest = current_hour > min_hour + 2  # 2h past dawn
                         if past_coolest and day_obs.get("obs_count", 0) >= 4:
                             log.info(
@@ -4825,7 +4868,7 @@ class DeepAnalysisEngine:
             vc_temp = vc_day.get("high") if metric == "high" else vc_day.get("low")
             if vc_temp is not None:
                 vc_sigma = self.stats.dynamic_sigma(
-                    3.0, city_code, metric, target_date_str)
+                    3.0, city_code, metric, target_date_str, analysis=analysis)
                 vc_p_yes = self.stats.p_yes_from_forecast(
                     vc_temp, threshold, direction, scale=vc_sigma,
                     range_low=range_low, range_high=range_high)
@@ -4889,7 +4932,7 @@ class DeepAnalysisEngine:
                 # Dynamic sigma adapts to time, lead, AND model spread
                 mm_sigma = self.stats.dynamic_sigma(
                     3.0, city_code, metric, target_date_str,
-                    model_spread=model_spread)
+                    model_spread=model_spread, analysis=analysis)
                 multi_model_p_yes = self.stats.p_yes_from_forecast(
                     model_mean, threshold, direction, scale=mm_sigma,
                     range_low=range_low, range_high=range_high)
@@ -4898,6 +4941,17 @@ class DeepAnalysisEngine:
 
                 if model_spread > 8.0:
                     log.warning(f"  High model disagreement (spread={model_spread:.1f}°F)")
+
+        # Extract sunrise/sunset from the first multi-model result that has it.
+        # These are used downstream for more precise peak-heating and cooling-hour estimates.
+        if multi_model:
+            for _mm_name, _mm_fc in multi_model.items():
+                if _mm_fc.get("sunrise") and "sunrise_iso" not in analysis:
+                    analysis["sunrise_iso"] = _mm_fc["sunrise"]
+                if _mm_fc.get("sunset") and "sunset_iso" not in analysis:
+                    analysis["sunset_iso"] = _mm_fc["sunset"]
+                if "sunrise_iso" in analysis and "sunset_iso" in analysis:
+                    break
 
         # --- Step 5b: Combined Model P(YES) ---
         # All sources now flow into the weighted combination
@@ -5263,7 +5317,7 @@ class DeepAnalysisEngine:
             gap_to_strike = threshold - observed_max
 
             current_hour = get_city_local_hour(city_code)
-            peak_hour = get_peak_heating_hour(city_code)
+            peak_hour = _sun_aware_peak_hour(city_code, analysis)
 
             if gap_to_strike > STRIKER_SAFETY_BUFFER_F:
                 hours_of_heating_left = max(0, peak_hour - current_hour)
@@ -5293,10 +5347,10 @@ class DeepAnalysisEngine:
             gap_above_strike = observed_min - threshold
 
             current_hour = get_city_local_hour(city_code)
-            min_cooling_hour = get_min_cooling_hour(city_code)
+            min_cooling_hour = _sun_aware_min_cooling_hour(city_code, analysis)
 
             if gap_above_strike > STRIKER_SAFETY_BUFFER_F:
-                hours_cooling_left = hours_until_min_cooling(current_hour, min_cooling_hour)
+                hours_cooling_left = _sun_aware_cooling_hours(current_hour, min_cooling_hour, analysis)
                 min_possible = (observed_min -
                                 STRIKER_MAX_COOLING_RATE_F_PER_HR * hours_cooling_left -
                                 STRIKER_SAFETY_BUFFER_F)
@@ -5326,8 +5380,8 @@ class DeepAnalysisEngine:
                     # Temp is ABOVE bucket — can it cool into the bucket?
                     gap_above = observed_max - range_high
                     if gap_above > STRIKER_SAFETY_BUFFER_F:
-                        min_cooling_hour = get_min_cooling_hour(city_code)
-                        hours_cooling_left = hours_until_min_cooling(current_hour, min_cooling_hour)
+                        min_cooling_hour = _sun_aware_min_cooling_hour(city_code, analysis)
+                        hours_cooling_left = _sun_aware_cooling_hours(current_hour, min_cooling_hour, analysis)
                         min_possible = (observed_max -
                                         STRIKER_MAX_COOLING_RATE_F_PER_HR * hours_cooling_left -
                                         STRIKER_SAFETY_BUFFER_F)
@@ -5346,7 +5400,7 @@ class DeepAnalysisEngine:
                     # Temp is BELOW bucket — can it warm into the bucket?
                     gap_below = range_low - observed_max
                     if gap_below > STRIKER_SAFETY_BUFFER_F:
-                        peak_hour = get_peak_heating_hour(city_code)
+                        peak_hour = _sun_aware_peak_hour(city_code, analysis)
                         hours_heating_left = max(0, peak_hour - current_hour)
                         max_possible = (observed_max +
                                         STRIKER_MAX_HEATING_RATE_F_PER_HR * hours_heating_left +
@@ -5386,8 +5440,8 @@ class DeepAnalysisEngine:
 
                 if physics_base is not None:
                     if physics_base > range_high:
-                        min_cooling_hour = get_min_cooling_hour(city_code)
-                        hours_cooling_left = hours_until_min_cooling(current_hour, min_cooling_hour)
+                        min_cooling_hour = _sun_aware_min_cooling_hour(city_code, analysis)
+                        hours_cooling_left = _sun_aware_cooling_hours(current_hour, min_cooling_hour, analysis)
                         min_possible = (physics_base -
                                         STRIKER_MAX_COOLING_RATE_F_PER_HR * hours_cooling_left -
                                         STRIKER_SAFETY_BUFFER_F)
@@ -5400,7 +5454,7 @@ class DeepAnalysisEngine:
                             )
                             log.info(f"  PHYSICS LOCK (BUCKET): {lock_reason}")
                     elif physics_base < range_low:
-                        peak_hour = get_peak_heating_hour(city_code)
+                        peak_hour = _sun_aware_peak_hour(city_code, analysis)
                         hours_left = max(0, peak_hour - current_hour)
                         max_possible = (physics_base +
                                         STRIKER_MAX_HEATING_RATE_F_PER_HR * hours_left +
@@ -5418,7 +5472,7 @@ class DeepAnalysisEngine:
         if lock_type is None and target_date_str == today_str and direction == "above":
             nws_hourly_max = analysis.get("nws_hourly_max")
             current_hour = get_city_local_hour(city_code)
-            peak_hour = get_peak_heating_hour(city_code)
+            peak_hour = _sun_aware_peak_hour(city_code, analysis)
 
             physics_base = nws_hourly_max
             physics_label = "NWS hourly max"
@@ -5452,7 +5506,7 @@ class DeepAnalysisEngine:
         if lock_type is None and target_date_str == today_str and direction == "below":
             nws_hourly_min = analysis.get("nws_hourly_max")  # For low markets this is the hourly min
             current_hour = get_city_local_hour(city_code)
-            min_cooling_hour = get_min_cooling_hour(city_code)
+            min_cooling_hour = _sun_aware_min_cooling_hour(city_code, analysis)
 
             # Use the HIGHER of observed min and hourly forecast as the
             # starting point — higher value is more conservative (harder to lock)
@@ -5467,7 +5521,7 @@ class DeepAnalysisEngine:
                 physics_label = "observed min"
 
             if physics_base is not None:
-                hours_cooling_left = hours_until_min_cooling(current_hour, min_cooling_hour)
+                hours_cooling_left = _sun_aware_cooling_hours(current_hour, min_cooling_hour, analysis)
                 min_possible = (physics_base -
                                 STRIKER_MAX_COOLING_RATE_F_PER_HR * hours_cooling_left -
                                 STRIKER_SAFETY_BUFFER_F)
@@ -6084,7 +6138,7 @@ class DeepAnalysisEngine:
         if is_today and observed is not None:
             current_hour = get_city_local_hour(city_code)
             if direction == "above":
-                peak_hour = get_peak_heating_hour(city_code)
+                peak_hour = _sun_aware_peak_hour(city_code, analysis)
                 hours_left = max(0, peak_hour - current_hour)
                 physics_max = (observed +
                                STRIKER_MAX_HEATING_RATE_F_PER_HR * hours_left +
@@ -6097,8 +6151,8 @@ class DeepAnalysisEngine:
                 if physics_max >= threshold:
                     vetoes.append(f"PHYSICS: max possible {physics_max:.0f}°F >= {threshold}°F")
             else:  # below
-                min_hour = get_min_cooling_hour(city_code)
-                hours_cooling = hours_until_min_cooling(current_hour, min_hour)
+                min_hour = _sun_aware_min_cooling_hour(city_code, analysis)
+                hours_cooling = _sun_aware_cooling_hours(current_hour, min_hour, analysis)
                 physics_min = (observed -
                                STRIKER_MAX_COOLING_RATE_F_PER_HR * hours_cooling -
                                STRIKER_SAFETY_BUFFER_F)
@@ -6555,7 +6609,7 @@ class TradeExecutor:
                     obs_count = day_obs.get("obs_count", 0)
                     if metric == "low" and obs_count < 12:
                         current_hour = get_city_local_hour(city_code)
-                        min_hour = get_min_cooling_hour(city_code)
+                        min_hour = _sun_aware_min_cooling_hour(city_code, analysis)
                         past_coolest = current_hour > min_hour + 2
                         if not (past_coolest and obs_count >= 4):
                             fresh_temp = None
@@ -6564,7 +6618,7 @@ class TradeExecutor:
                         # Re-run the physics check with fresh data
                         current_hour = get_city_local_hour(city_code)
                         if direction == "above":
-                            peak_hour = get_peak_heating_hour(city_code)
+                            peak_hour = _sun_aware_peak_hour(city_code, analysis)
                             hours_left = max(0, peak_hour - current_hour)
                             max_possible = (fresh_temp +
                                             STRIKER_MAX_HEATING_RATE_F_PER_HR * hours_left +
@@ -6576,8 +6630,8 @@ class TradeExecutor:
                                 )
                                 return None
                         else:  # below
-                            min_cooling_hour = get_min_cooling_hour(city_code)
-                            hrs_cool = hours_until_min_cooling(current_hour, min_cooling_hour)
+                            min_cooling_hour = _sun_aware_min_cooling_hour(city_code, analysis)
+                            hrs_cool = _sun_aware_cooling_hours(current_hour, min_cooling_hour, analysis)
                             min_possible = (fresh_temp -
                                             STRIKER_MAX_COOLING_RATE_F_PER_HR * hrs_cool -
                                             STRIKER_SAFETY_BUFFER_F)
@@ -6914,6 +6968,9 @@ class TradeExecutor:
 
         # --- Place the order ---
         client_order_id = str(uuid.uuid4())
+        # Safety net: auto-cancel after 1 hour if the bot crashes and can't
+        # manage the order. Inspired by KalshiMarketMaker's expiration pattern.
+        expiration_ts = int(time.time()) + 3600  # 1 hour from now
 
         try:
             order_response = self.kalshi.create_order(
@@ -6924,6 +6981,7 @@ class TradeExecutor:
                 count=contracts,
                 price_cents=price_cents,
                 client_order_id=client_order_id,
+                expiration_ts=expiration_ts,
             )
 
             order_id = order_response.get("order", {}).get("order_id",
