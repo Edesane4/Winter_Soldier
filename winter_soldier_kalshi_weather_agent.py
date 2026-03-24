@@ -4592,13 +4592,17 @@ class DeepAnalysisEngine:
             if cloud_vals:
                 avg_cloud = float(np.mean(cloud_vals))
                 analysis["avg_cloud_cover_pct"] = avg_cloud
-                # Cloud cover has DIRECTIONAL effect on temperature:
-                if metric == "high" and avg_cloud > 80:
-                    # Overcast day → high temp usually LOWER than forecast
-                    weather_notes.append(f"overcast day ({avg_cloud:.0f}%): highs may undershoot")
-                elif metric == "low" and avg_cloud > 80:
-                    # Overcast night → low temp usually HIGHER than forecast (less cooling)
-                    weather_notes.append(f"overcast night ({avg_cloud:.0f}%): lows may stay warmer")
+                # Cloud cover has DIRECTIONAL effect on temperature and adds
+                # uncertainty because models disagree more under overcast skies:
+                if avg_cloud > 80:
+                    weather_uncertainty_factor *= 1.08  # Heavy overcast = more model disagreement
+                    if metric == "high":
+                        weather_notes.append(f"overcast day ({avg_cloud:.0f}%): highs may undershoot (+8% uncertainty)")
+                    else:
+                        weather_notes.append(f"overcast night ({avg_cloud:.0f}%): lows may stay warmer (+8% uncertainty)")
+                elif avg_cloud > 60:
+                    weather_uncertainty_factor *= 1.03
+                    weather_notes.append(f"mostly cloudy ({avg_cloud:.0f}%) (+3% uncertainty)")
 
             # Apparent temperature (wind chill / heat index) divergence
             # Large gap between actual and apparent temp means wind/humidity
@@ -4613,6 +4617,32 @@ class DeepAnalysisEngine:
                         weather_uncertainty_factor *= 1.10
                         weather_notes.append(f"apparent temp gap {gap:.0f}°F (+10% uncertainty)")
 
+        # Incorporate observed dewpoint and humidity from NWS station data.
+        # High dewpoint (tropical moisture) or very low humidity (dry air)
+        # increases temperature volatility and forecast uncertainty.
+        obs_data = prefetched.get("observations") if prefetched else None
+        if obs_data and target_date_str:
+            day_obs = obs_data.get(target_date_str) if isinstance(obs_data, dict) else None
+            if day_obs and isinstance(day_obs, dict):
+                obs_dewpoint = day_obs.get("avg_dewpoint_f")
+                obs_humidity = day_obs.get("avg_humidity_pct")
+                if obs_dewpoint is not None:
+                    analysis["obs_avg_dewpoint_f"] = obs_dewpoint
+                    if obs_dewpoint > 70:
+                        # Tropical moisture: convective instability raises uncertainty
+                        weather_uncertainty_factor *= 1.07
+                        weather_notes.append(f"high dewpoint {obs_dewpoint:.0f}°F (+7% uncertainty)")
+                    elif obs_dewpoint < 15:
+                        # Very dry air: rapid heating/cooling, wide diurnal swing
+                        weather_uncertainty_factor *= 1.05
+                        weather_notes.append(f"very dry air dewpoint {obs_dewpoint:.0f}°F (+5% uncertainty)")
+                if obs_humidity is not None:
+                    analysis["obs_avg_humidity_pct"] = obs_humidity
+                    if obs_humidity < 20:
+                        # Desert-dry: temps can swing wildly, models underestimate range
+                        weather_uncertainty_factor *= 1.06
+                        weather_notes.append(f"very low humidity {obs_humidity:.0f}% (+6% uncertainty)")
+
         analysis["weather_uncertainty_factor"] = weather_uncertainty_factor
         if weather_notes:
             analysis["weather_notes"] = weather_notes
@@ -4620,14 +4650,16 @@ class DeepAnalysisEngine:
             log.info(f"  Uncertainty factor: {weather_uncertainty_factor:.2f}x")
 
         # Apply weather uncertainty: if conditions increase uncertainty,
-        # pull extreme P(YES) values toward 50% (less confident)
-        if weather_uncertainty_factor > 1.0 and model_p_yes < 0.5:
-            # model_p_yes is low (we expect NO to win). Higher uncertainty
-            # means we should be less confident → pull p_yes up toward 0.5
-            adjustment = (0.5 - model_p_yes) * (1.0 - 1.0 / weather_uncertainty_factor)
+        # pull extreme P(YES) values toward 50% (less confident).
+        # This works symmetrically for both low and high P(YES).
+        if weather_uncertainty_factor > 1.0 and abs(model_p_yes - 0.5) > 0.01:
+            # Higher uncertainty means less confidence → pull toward 0.5
+            direction = 1.0 if model_p_yes < 0.5 else -1.0
+            distance = abs(0.5 - model_p_yes)
+            adjustment = direction * distance * (1.0 - 1.0 / weather_uncertainty_factor)
             adjusted_p_yes = model_p_yes + adjustment
             log.info(f"  Weather-adjusted P(YES): {model_p_yes:.4%} → {adjusted_p_yes:.4%} "
-                     f"(+{adjustment:.4%} from uncertainty)")
+                     f"({adjustment:+.4%} from uncertainty)")
             model_p_yes = adjusted_p_yes
             model_p_no = 1.0 - model_p_yes
             analysis["model_p_yes"] = model_p_yes
