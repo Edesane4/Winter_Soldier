@@ -2150,81 +2150,156 @@ class WeatherDataEngine:
         # don't align with PT/MT peak hours, so the returned "daily max" is wrong.
         city_tz = cfg.get("timezone", "America/New_York")
 
-        def _fetch_model(model_name):
-            import time as _time
-            url = "https://api.open-meteo.com/v1/forecast"
-            params = {
-                "latitude": cfg["lat"],
-                "longitude": cfg["lon"],
-                "daily": ",".join([
-                    "temperature_2m_max", "temperature_2m_min",
-                    "wind_speed_10m_max", "wind_gusts_10m_max",
-                    "precipitation_sum", "precipitation_probability_max",
-                    "cloud_cover_mean",
-                    "apparent_temperature_max", "apparent_temperature_min",
-                ]),
-                "temperature_unit": "fahrenheit",
-                "wind_speed_unit": "mph",
-                "precipitation_unit": "inch",
-                "timezone": city_tz,
-                "forecast_days": LOOKAHEAD_DAYS,
-                "models": model_name,
-            }
+        # BATCH all 7 models in a SINGLE API call instead of 7 separate requests.
+        # Open-Meteo supports comma-separated models — one response per model.
+        # This reduces API calls by 7x and avoids rate limiting.
+        import time as _time
+        url = "https://api.open-meteo.com/v1/forecast"
+        params = {
+            "latitude": cfg["lat"],
+            "longitude": cfg["lon"],
+            "daily": ",".join([
+                "temperature_2m_max", "temperature_2m_min",
+                "wind_speed_10m_max", "wind_gusts_10m_max",
+                "precipitation_sum", "precipitation_probability_max",
+                "precipitation_hours",
+                "cloud_cover_mean",
+                "apparent_temperature_max", "apparent_temperature_min",
+                "shortwave_radiation_sum",
+                "uv_index_max",
+                "wind_direction_10m_dominant",
+                "sunrise", "sunset",
+            ]),
+            "temperature_unit": "fahrenheit",
+            "wind_speed_unit": "mph",
+            "precipitation_unit": "inch",
+            "timezone": city_tz,
+            "forecast_days": LOOKAHEAD_DAYS,
+            "past_days": 2,
+            "models": ",".join(models),
+            "cell_selection": "land",
+        }
 
-            for attempt in range(3):
-                try:
-                    resp = self._thread_session.get(url, params=params, timeout=30)
-                    if resp.status_code == 200:
-                        data = resp.json()
-                        daily = data.get("daily", {})
-                        dates = daily.get("time", [])
-                        highs = daily.get("temperature_2m_max", [])
-                        lows = daily.get("temperature_2m_min", [])
-
-                        wind_max = daily.get("wind_speed_10m_max", [])
-                        wind_gusts = daily.get("wind_gusts_10m_max", [])
-                        precip_sum = daily.get("precipitation_sum", [])
-                        precip_prob = daily.get("precipitation_probability_max", [])
-                        cloud_cover = daily.get("cloud_cover_mean", [])
-                        apparent_max = daily.get("apparent_temperature_max", [])
-                        apparent_min = daily.get("apparent_temperature_min", [])
-
-                        for i, d in enumerate(dates):
-                            if d == target_date and i < len(highs):
-                                return model_name, {
-                                    "high": highs[i],
-                                    "low": lows[i] if i < len(lows) else None,
-                                    "model": model_name,
-                                    # Weather conditions that affect temperature accuracy
-                                    "wind_speed_max_mph": wind_max[i] if i < len(wind_max) else None,
-                                    "wind_gusts_max_mph": wind_gusts[i] if i < len(wind_gusts) else None,
-                                    "precipitation_inches": precip_sum[i] if i < len(precip_sum) else None,
-                                    "precip_probability_pct": precip_prob[i] if i < len(precip_prob) else None,
-                                    "cloud_cover_pct": cloud_cover[i] if i < len(cloud_cover) else None,
-                                    "apparent_high": apparent_max[i] if i < len(apparent_max) else None,
-                                    "apparent_low": apparent_min[i] if i < len(apparent_min) else None,
-                                }
-                        log.debug(f"  Multi-model {model_name}: target date {target_date} "
-                                  f"not found in {dates[:3]}...")
-                        break
-                    elif resp.status_code == 429:
-                        if attempt < 2:
-                            _time.sleep(2 ** (attempt + 1))
-                            continue
-                        log.debug(f"  Multi-model {model_name}: rate-limited, retries exhausted")
-                        break
-                    else:
-                        log.debug(f"  Multi-model {model_name}: HTTP {resp.status_code}")
-                        break
-                except Exception as e:
-                    log.debug(f"Multi-model forecast failed for {model_name}: {e}")
+        for attempt in range(3):
+            try:
+                resp = self._thread_session.get(url, params=params, timeout=45)
+                if resp.status_code == 200:
                     break
-            return model_name, None
+                elif resp.status_code == 429:
+                    if attempt < 2:
+                        _time.sleep(2 ** (attempt + 1))
+                        continue
+                    log.debug(f"  Multi-model batch: rate-limited, retries exhausted")
+                    resp = None
+                    break
+                else:
+                    log.debug(f"  Multi-model batch: HTTP {resp.status_code}")
+                    resp = None
+                    break
+            except Exception as e:
+                log.debug(f"Multi-model batch failed: {e}")
+                resp = None
+                break
 
-        with concurrent.futures.ThreadPoolExecutor(max_workers=3) as pool:
-            for model_name, result in pool.map(_fetch_model, models):
-                if result is not None:
-                    results[model_name] = result
+        if resp is not None and resp.status_code == 200:
+            try:
+                # Batched multi-model returns an array of responses (one per model)
+                raw = resp.json()
+                response_list = raw if isinstance(raw, list) else [raw]
+
+                for idx, data in enumerate(response_list):
+                    daily = data.get("daily", {})
+                    dates = daily.get("time", [])
+                    highs = daily.get("temperature_2m_max", [])
+                    lows = daily.get("temperature_2m_min", [])
+
+                    wind_max = daily.get("wind_speed_10m_max", [])
+                    wind_gusts = daily.get("wind_gusts_10m_max", [])
+                    precip_sum = daily.get("precipitation_sum", [])
+                    precip_prob = daily.get("precipitation_probability_max", [])
+                    precip_hours = daily.get("precipitation_hours", [])
+                    cloud_cover = daily.get("cloud_cover_mean", [])
+                    apparent_max = daily.get("apparent_temperature_max", [])
+                    apparent_min = daily.get("apparent_temperature_min", [])
+                    solar_sum = daily.get("shortwave_radiation_sum", [])
+                    uv_max = daily.get("uv_index_max", [])
+                    wind_dir = daily.get("wind_direction_10m_dominant", [])
+                    sunrise = daily.get("sunrise", [])
+                    sunset = daily.get("sunset", [])
+
+                    model_name = models[idx] if idx < len(models) else f"model_{idx}"
+
+                    # Extract past_days data for bias tracking (yesterday's forecast)
+                    yesterday = (datetime.date.today() - datetime.timedelta(days=1)).isoformat()
+                    past_forecast = None
+                    for i, d in enumerate(dates):
+                        if d == yesterday and i < len(highs):
+                            past_forecast = {
+                                "high": highs[i], "low": lows[i] if i < len(lows) else None,
+                            }
+
+                    for i, d in enumerate(dates):
+                        if d == target_date and i < len(highs):
+                            results[model_name] = {
+                                "high": highs[i],
+                                "low": lows[i] if i < len(lows) else None,
+                                "model": model_name,
+                                "wind_speed_max_mph": wind_max[i] if i < len(wind_max) else None,
+                                "wind_gusts_max_mph": wind_gusts[i] if i < len(wind_gusts) else None,
+                                "precipitation_inches": precip_sum[i] if i < len(precip_sum) else None,
+                                "precip_probability_pct": precip_prob[i] if i < len(precip_prob) else None,
+                                "precip_hours": precip_hours[i] if i < len(precip_hours) else None,
+                                "cloud_cover_pct": cloud_cover[i] if i < len(cloud_cover) else None,
+                                "apparent_high": apparent_max[i] if i < len(apparent_max) else None,
+                                "apparent_low": apparent_min[i] if i < len(apparent_min) else None,
+                                "solar_radiation_mj": solar_sum[i] if i < len(solar_sum) else None,
+                                "uv_index_max": uv_max[i] if i < len(uv_max) else None,
+                                "wind_direction_dominant": wind_dir[i] if i < len(wind_dir) else None,
+                                "sunrise": sunrise[i] if i < len(sunrise) else None,
+                                "sunset": sunset[i] if i < len(sunset) else None,
+                                "past_forecast": past_forecast,
+                            }
+                            break
+            except Exception as e:
+                log.debug(f"Multi-model batch parse failed: {e}")
+
+        # Fallback: if batch failed or returned fewer models, try individual requests
+        missing_models = [m for m in models if m not in results]
+        if missing_models and len(results) < 3:
+            def _fetch_model(model_name):
+                fallback_params = dict(params)
+                fallback_params["models"] = model_name
+                del fallback_params["past_days"]  # Simplify fallback
+                for attempt in range(2):
+                    try:
+                        r = self._thread_session.get(url, params=fallback_params, timeout=30)
+                        if r.status_code == 200:
+                            data = r.json()
+                            daily = data.get("daily", {})
+                            dates = daily.get("time", [])
+                            highs = daily.get("temperature_2m_max", [])
+                            lows = daily.get("temperature_2m_min", [])
+                            for i, d in enumerate(dates):
+                                if d == target_date and i < len(highs):
+                                    return model_name, {
+                                        "high": highs[i],
+                                        "low": lows[i] if i < len(lows) else None,
+                                        "model": model_name,
+                                    }
+                            break
+                        elif r.status_code == 429 and attempt == 0:
+                            _time.sleep(3)
+                            continue
+                        else:
+                            break
+                    except Exception:
+                        break
+                return model_name, None
+
+            with concurrent.futures.ThreadPoolExecutor(max_workers=2) as pool:
+                for model_name, result in pool.map(_fetch_model, missing_models):
+                    if result is not None:
+                        results[model_name] = result
 
         if results:
             log.info(f"  Multi-model: {len(results)}/7 models OK for {city_code} on {target_date}")
@@ -2273,27 +2348,24 @@ class WeatherDataEngine:
 
     def get_ensemble_forecast(self, city_code: str) -> Optional[Dict]:
         """
-        Fetch GFS ensemble forecast (31 members) from Open-Meteo.
+        Fetch multi-model ensemble forecast from Open-Meteo.
 
-        This provides probabilistic temperature forecasts — essential for
-        computing Monte Carlo P(YES) estimates.
+        Queries BOTH GFS (31 members) and ECMWF IFS (51 members) for a combined
+        82-member super-ensemble. Also fetches cloud_cover, precipitation, and
+        wind_speed_10m per member for conditional probability analysis.
 
-        Uses HOURLY per-member temperature data and computes daily max/min
-        per member. The ensemble API only returns per-member keys for hourly
-        variables (temperature_2m_member00..member30), not daily aggregates.
-
-        Results are cached for 2 hours (GFS ensemble updates every 6h).
-        Includes retry with exponential backoff for HTTP 429 (rate limit).
+        Uses HOURLY per-member data and computes daily max/min per member.
+        Results are cached for 2 hours (GFS updates every 6h, ECMWF every 12h).
 
         Returns:
-            Dict with 'dates', 'temp_max_members' (list of 31 lists, each
-            containing daily max temps), and 'temp_min_members' (same for min).
+            Dict with 'dates', 'temp_max_members', 'temp_min_members',
+            'cloud_members', 'precip_members', 'wind_members', and model metadata.
         """
         cfg = CITY_CONFIG.get(city_code)
         if not cfg:
             return None
 
-        # Check cross-cycle cache first — ensemble data changes slowly (GFS runs every 6h)
+        # Check cross-cycle cache first — ensemble data changes slowly
         import time as _time
         cached = self._ensemble_cache.get(city_code)
         if cached and (_time.time() - cached["fetched_at"]) < self._ensemble_cache_ttl:
@@ -2302,117 +2374,204 @@ class WeatherDataEngine:
 
         tz_name = cfg.get("timezone", "America/New_York")
 
-        url = "https://ensemble-api.open-meteo.com/v1/ensemble"
-        params = {
-            "latitude": cfg["lat"],
-            "longitude": cfg["lon"],
-            "hourly": "temperature_2m",
-            "temperature_unit": "fahrenheit",
-            "timezone": tz_name,
-            "forecast_days": LOOKAHEAD_DAYS,
-            "models": "gfs_seamless",
-        }
+        # Fetch both GFS (31 members) and ECMWF (51 members) for combined ensemble.
+        # Sequential to respect rate limits, but we get 82 total members.
+        ensemble_models = [
+            ("gfs_seamless", 31),
+            ("ecmwf_ifs025", 51),
+        ]
 
-        # Retry with exponential backoff for rate limiting.
-        # The ensemble endpoint has a stricter rate limit than the standard
-        # forecast API — use fewer retries with shorter waits to fail fast
-        # and let the caller handle the None return gracefully.
-        max_retries = 3
-        for attempt in range(max_retries):
-            try:
-                resp = self._thread_session.get(url, params=params, timeout=30)
-                if resp.status_code == 200:
-                    break
-                elif resp.status_code == 429:
-                    wait = 2 ** (attempt + 1)  # 2s, 4s, 8s
-                    if attempt < max_retries - 1:
-                        log.info(f"  Ensemble API rate-limited for {city_code}, retrying in {wait}s...")
-                        _time.sleep(wait)
-                        continue
+        url = "https://ensemble-api.open-meteo.com/v1/ensemble"
+        all_member_arrays = {}
+        all_cloud_arrays = {}
+        all_precip_arrays = {}
+        all_wind_arrays = {}
+        hours_ref = None
+        model_member_counts = {}
+
+        for model_name, expected_members in ensemble_models:
+            params = {
+                "latitude": cfg["lat"],
+                "longitude": cfg["lon"],
+                "hourly": ",".join([
+                    "temperature_2m",
+                    "cloud_cover",
+                    "precipitation",
+                    "wind_speed_10m",
+                ]),
+                "temperature_unit": "fahrenheit",
+                "wind_speed_unit": "mph",
+                "precipitation_unit": "inch",
+                "timezone": tz_name,
+                "forecast_days": LOOKAHEAD_DAYS,
+                "models": model_name,
+                "cell_selection": "land",
+            }
+
+            max_retries = 3
+            resp = None
+            for attempt in range(max_retries):
+                try:
+                    resp = self._thread_session.get(url, params=params, timeout=30)
+                    if resp.status_code == 200:
+                        break
+                    elif resp.status_code == 429:
+                        wait = 2 ** (attempt + 1)
+                        if attempt < max_retries - 1:
+                            log.info(f"  Ensemble API rate-limited for {city_code}/{model_name}, retrying in {wait}s...")
+                            _time.sleep(wait)
+                            continue
+                        else:
+                            log.warning(f"  Ensemble API rate-limited for {city_code}/{model_name}, retries exhausted")
+                            resp = None
+                            break
                     else:
-                        log.warning(f"  Ensemble API rate-limited for {city_code}, all retries exhausted")
-                        return None
-                else:
-                    log.warning(f"  Ensemble API HTTP {resp.status_code} for {city_code}")
-                    return None
+                        log.warning(f"  Ensemble API HTTP {resp.status_code} for {city_code}/{model_name}")
+                        resp = None
+                        break
+                except Exception as e:
+                    log.warning(f"  Ensemble fetch failed for {city_code}/{model_name}: {e}")
+                    resp = None
+                    break
+
+            if resp is None or resp.status_code != 200:
+                log.info(f"  Ensemble: {model_name} unavailable for {city_code}, continuing with others")
+                continue
+
+            try:
+                data = resp.json()
+                hourly = data.get("hourly", {})
+                hours = hourly.get("time", [])
+
+                if not hours:
+                    continue
+
+                if hours_ref is None:
+                    hours_ref = hours
+
+                # Offset member numbering so GFS members 0-30, ECMWF members 31-81
+                offset = sum(model_member_counts.values())
+                member_count = 0
+
+                for key, vals in hourly.items():
+                    if key.startswith("temperature_2m_member"):
+                        try:
+                            member_num = int(key.replace("temperature_2m_member", ""))
+                            all_member_arrays[offset + member_num] = vals
+                            member_count = max(member_count, member_num + 1)
+                        except ValueError:
+                            continue
+                    elif key.startswith("cloud_cover_member"):
+                        try:
+                            member_num = int(key.replace("cloud_cover_member", ""))
+                            all_cloud_arrays[offset + member_num] = vals
+                        except ValueError:
+                            continue
+                    elif key.startswith("precipitation_member"):
+                        try:
+                            member_num = int(key.replace("precipitation_member", ""))
+                            all_precip_arrays[offset + member_num] = vals
+                        except ValueError:
+                            continue
+                    elif key.startswith("wind_speed_10m_member"):
+                        try:
+                            member_num = int(key.replace("wind_speed_10m_member", ""))
+                            all_wind_arrays[offset + member_num] = vals
+                        except ValueError:
+                            continue
+
+                if member_count == 0:
+                    # Fallback: try non-member key (single deterministic)
+                    agg = hourly.get("temperature_2m")
+                    if agg and isinstance(agg, list):
+                        all_member_arrays[offset] = agg
+                        member_count = 1
+
+                model_member_counts[model_name] = member_count
+                log.info(f"  Ensemble: {model_name} → {member_count} members for {city_code}")
+
             except Exception as e:
-                log.warning(f"  Ensemble fetch failed for {city_code}: {e}")
-                return None
-        else:
+                log.warning(f"  Ensemble parse failed for {city_code}/{model_name}: {e}")
+                continue
+
+            # Small delay between models to respect rate limits
+            if model_name != ensemble_models[-1][0]:
+                _time.sleep(2)
+
+        if not all_member_arrays or hours_ref is None:
+            log.warning(f"  Ensemble: no member data from any model for {city_code}")
             return None
 
         try:
-            data = resp.json()
-            hourly = data.get("hourly", {})
-            hours = hourly.get("time", [])
-
-            if not hours:
-                log.warning(f"  Ensemble API returned no hourly data for {city_code}")
-                return None
-
-            # Collect per-member hourly arrays:
-            #   temperature_2m_member00, temperature_2m_member01, ...
-            member_arrays = {}
-            for key, vals in hourly.items():
-                if key.startswith("temperature_2m_member"):
-                    try:
-                        member_num = int(key.replace("temperature_2m_member", ""))
-                        member_arrays[member_num] = vals
-                    except ValueError:
-                        continue
-
-            if not member_arrays:
-                # Fallback: try non-member key (single deterministic forecast)
-                agg = hourly.get("temperature_2m")
-                if agg and isinstance(agg, list):
-                    member_arrays[0] = agg
-                    log.info(f"  Ensemble: no per-member keys, using single forecast for {city_code}")
-                else:
-                    log.warning(f"  Ensemble: no member data found for {city_code}")
-                    return None
-
             # Group hourly data by date and compute daily max/min per member
-            # hours format: "2026-03-23T00:00", "2026-03-23T01:00", ...
-            date_set = sorted(set(h[:10] for h in hours if len(h) >= 10))
+            date_set = sorted(set(h[:10] for h in hours_ref if len(h) >= 10))
+            hour_date_map = [h[:10] for h in hours_ref]
 
-            # Build hour-to-date index mapping
-            hour_date_map = [h[:10] for h in hours]
-
-            max_members = []  # max_members[member_idx][day_idx]
+            max_members = []
             min_members = []
-            sorted_member_nums = sorted(member_arrays.keys())
+            cloud_daily_members = []
+            precip_daily_members = []
+            wind_daily_members = []
+            sorted_member_nums = sorted(all_member_arrays.keys())
 
             for m_num in sorted_member_nums:
-                m_vals = member_arrays[m_num]
+                m_vals = all_member_arrays[m_num]
                 daily_maxes = []
                 daily_mins = []
+                daily_clouds = []
+                daily_precips = []
+                daily_winds = []
+
                 for date_str in date_set:
-                    day_temps = [
-                        m_vals[i] for i in range(len(m_vals))
-                        if i < len(hour_date_map) and hour_date_map[i] == date_str
-                        and m_vals[i] is not None
-                    ]
-                    if day_temps:
-                        daily_maxes.append(max(day_temps))
-                        daily_mins.append(min(day_temps))
-                    else:
-                        daily_maxes.append(None)
-                        daily_mins.append(None)
+                    indices = [i for i in range(len(hour_date_map))
+                              if hour_date_map[i] == date_str]
+
+                    # Temperature
+                    day_temps = [m_vals[i] for i in indices
+                                if i < len(m_vals) and m_vals[i] is not None]
+                    daily_maxes.append(max(day_temps) if day_temps else None)
+                    daily_mins.append(min(day_temps) if day_temps else None)
+
+                    # Cloud cover (daily mean)
+                    c_arr = all_cloud_arrays.get(m_num, [])
+                    day_clouds = [c_arr[i] for i in indices
+                                 if i < len(c_arr) and c_arr[i] is not None]
+                    daily_clouds.append(float(np.mean(day_clouds)) if day_clouds else None)
+
+                    # Precipitation (daily sum)
+                    p_arr = all_precip_arrays.get(m_num, [])
+                    day_precip = [p_arr[i] for i in indices
+                                 if i < len(p_arr) and p_arr[i] is not None]
+                    daily_precips.append(float(sum(day_precip)) if day_precip else None)
+
+                    # Wind speed (daily max)
+                    w_arr = all_wind_arrays.get(m_num, [])
+                    day_winds = [w_arr[i] for i in indices
+                                if i < len(w_arr) and w_arr[i] is not None]
+                    daily_winds.append(max(day_winds) if day_winds else None)
+
                 max_members.append(daily_maxes)
                 min_members.append(daily_mins)
+                cloud_daily_members.append(daily_clouds)
+                precip_daily_members.append(daily_precips)
+                wind_daily_members.append(daily_winds)
 
             n_members = len(sorted_member_nums)
-            if n_members > 1:
-                log.info(f"  Ensemble: {n_members} members parsed for {city_code}, {len(date_set)} days")
-            else:
-                log.info(f"  Ensemble: only 1 member for {city_code} (fallback mode)")
+            total_str = "+".join(f"{v}" for v in model_member_counts.values())
+            models_str = "+".join(model_member_counts.keys())
+            log.info(f"  Ensemble: {n_members} total members ({total_str} from {models_str}) "
+                     f"for {city_code}, {len(date_set)} days")
 
             result = {
                 "dates": date_set,
                 "temp_max_members": max_members,
                 "temp_min_members": min_members,
+                "cloud_members": cloud_daily_members,
+                "precip_members": precip_daily_members,
+                "wind_members": wind_daily_members,
+                "model_member_counts": model_member_counts,
+                "total_members": n_members,
             }
-            # Cache successful result for reuse across cycles
             self._ensemble_cache[city_code] = {
                 "data": result,
                 "fetched_at": _time.time(),
@@ -2495,6 +2654,96 @@ class StatisticalEngine:
     def __init__(self, db: WinterSoldierDB):
         self.db = db
 
+    @staticmethod
+    def dynamic_sigma(base_scale: float, city_code: str, metric: str,
+                      target_date_str: str, model_spread: float = None) -> float:
+        """
+        Compute adaptive Gaussian uncertainty scale based on:
+        1. Time of day (afternoon = more certain for highs, morning = more certain for lows)
+        2. Lead time (today tighter than tomorrow, tomorrow tighter than day+2)
+        3. Model spread (if 7 models disagree by 8°F, sigma should be larger)
+
+        Returns adjusted scale in °F.
+        """
+        sigma = base_scale
+        today = datetime.date.today().isoformat()
+        current_hour = get_city_local_hour(city_code)
+
+        # --- Lead time adjustment ---
+        # Today: tighten sigma. Tomorrow: widen. Day+2: widen more.
+        if target_date_str == today:
+            # Same-day: reduce uncertainty (we have obs + better model initialization)
+            sigma *= 0.80
+        elif target_date_str:
+            try:
+                target = datetime.date.fromisoformat(target_date_str)
+                lead_days = (target - datetime.date.today()).days
+                if lead_days == 1:
+                    sigma *= 1.10  # Tomorrow: slightly wider
+                elif lead_days >= 2:
+                    sigma *= 1.25  # Day+2+: notably wider
+            except (ValueError, TypeError):
+                pass
+
+        # --- Time-of-day adjustment (only for today) ---
+        if target_date_str == today:
+            if metric == "high":
+                peak = get_peak_heating_hour(city_code)
+                hours_to_peak = max(0, peak - current_hour)
+                if hours_to_peak == 0:
+                    # Past peak: high is ~locked in, very tight
+                    sigma *= 0.50
+                elif hours_to_peak <= 2:
+                    # Near peak: converging
+                    sigma *= 0.65
+                elif hours_to_peak <= 4:
+                    sigma *= 0.80
+                # Morning (>4h to peak): keep base sigma
+            elif metric == "low":
+                min_hour = get_min_cooling_hour(city_code)
+                if current_hour > min_hour + 2:
+                    # Past dawn: overnight low is locked in
+                    sigma *= 0.40
+                elif current_hour > min_hour:
+                    sigma *= 0.60
+                # Evening/overnight: keep base or wider
+
+        # --- Model spread adjustment ---
+        # If multi-model spread is large, the atmosphere is uncertain —
+        # override the scale floor based on actual disagreement.
+        if model_spread is not None and model_spread > 0:
+            # Use spread/2 as a minimum sigma (spread ~= 2 sigma range)
+            spread_sigma = model_spread / 2.0
+            if spread_sigma > sigma:
+                sigma = spread_sigma * 0.85  # Slightly dampen to avoid overreaction
+
+        # Floor: never go below 0.5°F (measurement precision limit)
+        sigma = max(sigma, 0.5)
+
+        return round(sigma, 2)
+
+    def get_nws_bias(self, city_code: str, metric: str = "high",
+                     last_n: int = 30) -> Optional[float]:
+        """
+        Get the average SIGNED NWS forecast bias for a city/metric.
+        Positive = NWS overpredicts (forecast > actual).
+        Negative = NWS underpredicts (forecast < actual).
+        Returns None if insufficient data.
+        """
+        cursor = self.db.conn.cursor()
+        cursor.execute(
+            """SELECT AVG(signed_bias) FROM (
+                   SELECT (nws_forecast_temp - observed_temp) AS signed_bias
+                   FROM signal_calibration
+                   WHERE city_code=? AND metric=? AND nws_forecast_temp IS NOT NULL
+                   AND observed_temp IS NOT NULL
+                   ORDER BY date DESC LIMIT ?
+               )""",
+            (city_code, metric, last_n)
+        )
+        row = cursor.fetchone()
+        return float(row[0]) if row and row[0] is not None else None
+
     def monte_carlo_probability(
         self,
         ensemble_temps: list,
@@ -2503,13 +2752,20 @@ class StatisticalEngine:
         clip: bool = True,
         range_low: float = None,
         range_high: float = None,
+        inflate_spread: bool = True,
     ) -> float:
         """
-        Compute P(YES) from GFS ensemble member temperatures via Monte Carlo.
+        Compute P(YES) from ensemble member temperatures via Monte Carlo.
 
         Counts what fraction of ensemble members predict the temperature will
         cross the threshold in the given direction. For "range" direction,
         counts members within [range_low, range_high].
+
+        Applies ensemble spread inflation (+30%) to correct for known
+        underdispersion in GFS and ECMWF ensembles — raw ensemble members
+        cluster too tightly around the control run, underestimating tail
+        probability. This correction is well-documented in forecast
+        verification literature.
 
         Args:
             ensemble_temps: List of forecast temperatures from ensemble members.
@@ -2518,6 +2774,8 @@ class StatisticalEngine:
             clip: If True, clip result to [0.01, 0.99] for non-striker modes.
             range_low: Lower bound for "range" direction (bucket markets).
             range_high: Upper bound for "range" direction (bucket markets).
+            inflate_spread: If True, inflate ensemble spread by 30% around mean
+                to correct for underdispersion (default True).
 
         Returns:
             P(YES) as a float in [0, 1].
@@ -2529,6 +2787,15 @@ class StatisticalEngine:
         valid = temps[np.isfinite(temps)]
         if len(valid) == 0:
             return 0.5
+
+        # Ensemble spread inflation: inflate deviations from ensemble mean by 1.3×.
+        # GFS ensembles are known to be 20-30% underdispersive — members cluster
+        # too tightly, causing the raw Monte Carlo to undercount tail events.
+        # ECMWF is slightly better but still underdispersive for US temp forecasts.
+        if inflate_spread and len(valid) >= 5:
+            ens_mean = np.mean(valid)
+            INFLATION_FACTOR = 1.30  # Inflate spread by 30%
+            valid = ens_mean + (valid - ens_mean) * INFLATION_FACTOR
 
         if direction == "range" and range_low is not None and range_high is not None:
             hits = np.sum((valid >= range_low) & (valid <= range_high))
@@ -4352,14 +4619,28 @@ class DeepAnalysisEngine:
         nws_p_yes = None
         nws_temp = None
 
+        # Apply bias correction: if NWS historically overpredicts highs by 2°F,
+        # subtract that bias from the forecast before computing probability.
+        nws_bias = self.stats.get_nws_bias(city_code, metric)
+        if nws_bias is not None and abs(nws_bias) > 0.3:
+            analysis["nws_bias_correction"] = round(nws_bias, 1)
+            log.info(f"  NWS bias correction: {nws_bias:+.1f}°F (positive = NWS runs hot)")
+
         if nws:
             nws_temp = nws.get("high") if metric == "high" else nws.get("low")
             if nws_temp is not None:
-                # Estimate P(YES) from point forecast assuming ±3°F uncertainty
+                # Apply bias correction to NWS forecast
+                corrected_nws = nws_temp
+                if nws_bias is not None and abs(nws_bias) > 0.3:
+                    corrected_nws = nws_temp - nws_bias
+                    log.info(f"  NWS forecast: {nws_temp}°F → bias-corrected: {corrected_nws:.1f}°F")
+                # Dynamic sigma adapts to time of day and lead time
+                nws_sigma = self.stats.dynamic_sigma(
+                    3.0, city_code, metric, target_date_str)
                 nws_p_yes = self.stats.p_yes_from_forecast(
-                    nws_temp, threshold, direction, scale=3.0,
+                    corrected_nws, threshold, direction, scale=nws_sigma,
                     range_low=range_low, range_high=range_high)
-                log.info(f"  NWS forecast: {nws_temp}°F → estimated P(YES) = {nws_p_yes:.4%}")
+                log.info(f"  NWS forecast: {corrected_nws:.1f}°F (σ={nws_sigma:.1f}°F) → P(YES) = {nws_p_yes:.4%}")
 
         analysis["nws_p_yes"] = nws_p_yes
 
@@ -4372,11 +4653,13 @@ class DeepAnalysisEngine:
         if hourly and hourly_key in hourly and target_date_str:
             nws_hourly_max = hourly[hourly_key].get(target_date_str)
             if nws_hourly_max is not None:
-                # Hourly forecast is tighter — use ±2°F uncertainty
+                # Hourly forecast is tighter — base 2.0°F, adapted by time/lead
+                hourly_sigma = self.stats.dynamic_sigma(
+                    2.0, city_code, metric, target_date_str)
                 nws_hourly_p_yes = self.stats.p_yes_from_forecast(
-                    nws_hourly_max, threshold, direction, scale=2.0,
+                    nws_hourly_max, threshold, direction, scale=hourly_sigma,
                     range_low=range_low, range_high=range_high)
-                log.info(f"  NWS hourly max: {nws_hourly_max}°F → P(YES) = {nws_hourly_p_yes:.4%}")
+                log.info(f"  NWS hourly max: {nws_hourly_max}°F (σ={hourly_sigma:.1f}°F) → P(YES) = {nws_hourly_p_yes:.4%}")
 
         analysis["nws_hourly_max"] = nws_hourly_max
         analysis["nws_hourly_p_yes"] = nws_hourly_p_yes
@@ -4492,10 +4775,12 @@ class DeepAnalysisEngine:
             vc_day = vc.get(target_date_str, vc) if target_date_str else vc
             vc_temp = vc_day.get("high") if metric == "high" else vc_day.get("low")
             if vc_temp is not None:
+                vc_sigma = self.stats.dynamic_sigma(
+                    3.0, city_code, metric, target_date_str)
                 vc_p_yes = self.stats.p_yes_from_forecast(
-                    vc_temp, threshold, direction, scale=3.0,
+                    vc_temp, threshold, direction, scale=vc_sigma,
                     range_low=range_low, range_high=range_high)
-                log.info(f"  Visual Crossing: {vc_temp}°F → estimated P(YES) = {vc_p_yes:.4%}")
+                log.info(f"  Visual Crossing: {vc_temp}°F (σ={vc_sigma:.1f}°F) → P(YES) = {vc_p_yes:.4%}")
 
         analysis["vc_p_yes"] = vc_p_yes
 
@@ -4513,22 +4798,54 @@ class DeepAnalysisEngine:
             multi_model = self.weather.get_multi_model_forecast(city_code, target_date_str)
         multi_model_p_yes = None
         if multi_model:
-            model_temps = [f.get(metric) for f in multi_model.values() if f.get(metric) is not None]
+            # Skill-weighted multi-model: ECMWF and GFS get higher weight
+            # because they have better skill scores for US temp forecasts.
+            # JMA, GEM, UKMO get lower weight (worse for US locations).
+            MODEL_SKILL_WEIGHTS = {
+                "ecmwf_ifs025": 2.0,   # Best global model, 0.25° resolution
+                "gfs_seamless": 1.5,   # Best for same-day US forecasts
+                "best_match": 1.3,     # Open-Meteo's optimized blend
+                "icon_seamless": 1.2,  # Good for convective events
+                "gem_seamless": 0.8,   # Canadian — lower US skill
+                "jma_seamless": 0.7,   # Japanese — lowest US skill
+                "ukmo_seamless": 0.9,  # UK — decent but not US-optimized
+            }
+
+            model_temps = []
+            model_weights = []
+            for name, forecast in multi_model.items():
+                temp = forecast.get(metric)
+                if temp is not None:
+                    model_temps.append(temp)
+                    model_weights.append(MODEL_SKILL_WEIGHTS.get(name, 1.0))
+
             if model_temps:
                 model_spread = max(model_temps) - min(model_temps)
-                model_mean = np.mean(model_temps)
+                # Skill-weighted mean instead of equal mean
+                model_mean = float(np.average(model_temps, weights=model_weights))
+                equal_mean = float(np.mean(model_temps))
                 analysis["multi_model_count"] = len(model_temps)
-                analysis["multi_model_mean"] = float(model_mean)
+                analysis["multi_model_mean"] = model_mean
+                analysis["multi_model_equal_mean"] = equal_mean
                 analysis["multi_model_spread"] = float(model_spread)
-                log.info(f"  Multi-model ({len(model_temps)} models): mean={model_mean:.1f}°F, "
-                         f"spread={model_spread:.1f}°F")
+                if abs(model_mean - equal_mean) > 0.3:
+                    log.info(f"  Multi-model ({len(model_temps)} models): "
+                             f"skill-weighted mean={model_mean:.1f}°F "
+                             f"(equal={equal_mean:.1f}°F, Δ={model_mean - equal_mean:+.1f}°F), "
+                             f"spread={model_spread:.1f}°F")
+                else:
+                    log.info(f"  Multi-model ({len(model_temps)} models): mean={model_mean:.1f}°F, "
+                             f"spread={model_spread:.1f}°F")
 
-                # Compute P(YES) from multi-model mean (same method as NWS)
+                # Dynamic sigma adapts to time, lead, AND model spread
+                mm_sigma = self.stats.dynamic_sigma(
+                    3.0, city_code, metric, target_date_str,
+                    model_spread=model_spread)
                 multi_model_p_yes = self.stats.p_yes_from_forecast(
-                    float(model_mean), threshold, direction, scale=3.0,
+                    model_mean, threshold, direction, scale=mm_sigma,
                     range_low=range_low, range_high=range_high)
                 analysis["multi_model_p_yes"] = multi_model_p_yes
-                log.info(f"  Multi-model P(YES) = {multi_model_p_yes:.4%}")
+                log.info(f"  Multi-model P(YES) = {multi_model_p_yes:.4%} (σ={mm_sigma:.1f}°F)")
 
                 if model_spread > 8.0:
                     log.warning(f"  High model disagreement (spread={model_spread:.1f}°F)")
@@ -8338,8 +8655,8 @@ class WinterSoldier:
                         "nws_forecast_temp": nws_temp,
                         "nws_hourly_max": nws_hourly_max,
                         "observed_temp": observed,
-                        "nws_error": abs(nws_temp - observed) if nws_temp and observed else None,
-                        "nws_hourly_error": abs(nws_hourly_max - observed) if nws_hourly_max and observed else None,
+                        "nws_error": (nws_temp - observed) if nws_temp and observed else None,
+                        "nws_hourly_error": (nws_hourly_max - observed) if nws_hourly_max and observed else None,
                     }
                     # Add CLI data if available (for yesterday's settlement)
                     if cli_high is not None:
