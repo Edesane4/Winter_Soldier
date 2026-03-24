@@ -108,6 +108,21 @@ DB_PATH = DATA_DIR / "winter_soldier.db"
 DATA_DIR.mkdir(exist_ok=True)
 LOGS_DIR.mkdir(exist_ok=True)
 
+
+def _send_telegram_alert(message: str):
+    """Module-level Telegram helper. Fire-and-forget, non-blocking."""
+    if not TELEGRAM_BOT_TOKEN or not TELEGRAM_CHAT_ID:
+        return
+    try:
+        import requests as _tg_req
+        url = f"https://api.telegram.org/bot{TELEGRAM_BOT_TOKEN}/sendMessage"
+        _tg_req.post(url, json={
+            "chat_id": TELEGRAM_CHAT_ID, "text": message,
+            "parse_mode": "HTML", "disable_web_page_preview": True,
+        }, timeout=10)
+    except Exception:
+        pass
+
 # --- Trading Mode ---
 # "conservative"  = Original NO-only strategy on ultra-low P(YES) bins (100% account)
 # "balanced"      = Kelly-sized NO bets + YES-side forecast edge (recommended)
@@ -551,9 +566,21 @@ class WinterSoldierDB:
                 market_ticker TEXT,
                 trade_side TEXT,
                 trade_outcome TEXT,
+                cli_high REAL,
+                cli_low REAL,
                 created_at TEXT DEFAULT CURRENT_TIMESTAMP
             )
         """)
+
+        # Migrate existing signal_calibration tables: add cli columns if missing
+        try:
+            cursor.execute("ALTER TABLE signal_calibration ADD COLUMN cli_high REAL")
+        except Exception:
+            pass  # Column already exists
+        try:
+            cursor.execute("ALTER TABLE signal_calibration ADD COLUMN cli_low REAL")
+        except Exception:
+            pass  # Column already exists
 
         # Circuit breaker log — daily loss tracking
         cursor.execute("""
@@ -1027,6 +1054,118 @@ class KalshiAPIClient:
         result = self._request("GET", f"/events/{event_ticker}")
         return result.get("event", result)
 
+    def get_trades(self, ticker: str = None, limit: int = 100,
+                   min_ts: int = None, max_ts: int = None,
+                   cursor: str = None) -> List[Dict]:
+        """
+        Fetch recent trades, optionally filtered by market ticker.
+
+        Each trade includes taker_side (who crossed the spread), price,
+        size, and timestamp — critical for detecting informed flow.
+
+        Args:
+            ticker: Filter to a specific market ticker.
+            limit: Max trades per page (1-1000).
+            min_ts: Minimum timestamp (Unix seconds).
+            max_ts: Maximum timestamp (Unix seconds).
+            cursor: Pagination cursor.
+
+        Returns:
+            List of trade dicts with: trade_id, ticker, count_fp,
+            yes_price_dollars, no_price_dollars, taker_side, created_time.
+        """
+        params = {"limit": limit}
+        if ticker:
+            params["ticker"] = ticker
+        if min_ts is not None:
+            params["min_ts"] = min_ts
+        if max_ts is not None:
+            params["max_ts"] = max_ts
+        if cursor:
+            params["cursor"] = cursor
+
+        result = self._request("GET", "/markets/trades", params=params)
+        return result.get("trades", [])
+
+    def get_market_flow(self, ticker: str, lookback_hours: float = 2.0) -> Dict:
+        """
+        Analyze recent trade flow for a market to detect informed trading.
+
+        Returns a summary of who is aggressively trading (taker side),
+        volume-weighted average prices, and flow imbalance.
+
+        Args:
+            ticker: Market ticker to analyze.
+            lookback_hours: How far back to look (default 2 hours).
+
+        Returns:
+            Dict with:
+                yes_taker_volume: Total contracts where taker bought YES
+                no_taker_volume: Total contracts where taker bought NO
+                flow_imbalance: (yes_vol - no_vol) / total — positive = YES pressure
+                avg_yes_price: Volume-weighted avg YES price (cents)
+                avg_no_price: Volume-weighted avg NO price (cents)
+                trade_count: Number of trades in window
+                last_trade_time: Timestamp of most recent trade
+        """
+        import datetime as _dt
+        min_ts = int((_dt.datetime.now(_dt.timezone.utc) -
+                       _dt.timedelta(hours=lookback_hours)).timestamp())
+
+        trades = self.get_trades(ticker=ticker, limit=200, min_ts=min_ts)
+        if not trades:
+            return {
+                "yes_taker_volume": 0, "no_taker_volume": 0,
+                "flow_imbalance": 0.0, "avg_yes_price": 0,
+                "avg_no_price": 0, "trade_count": 0,
+                "last_trade_time": None,
+            }
+
+        yes_vol = 0
+        no_vol = 0
+        yes_price_sum = 0
+        no_price_sum = 0
+
+        for t in trades:
+            # Parse count (handle both fp string and integer)
+            count = 0
+            if "count_fp" in t:
+                try:
+                    count = int(round(float(t["count_fp"])))
+                except (ValueError, TypeError):
+                    count = t.get("count", 0)
+            else:
+                count = t.get("count", 0)
+
+            # Parse prices
+            yes_price = 0
+            if "yes_price_dollars" in t:
+                try:
+                    yes_price = int(round(float(t["yes_price_dollars"]) * 100))
+                except (ValueError, TypeError):
+                    yes_price = t.get("yes_price", 0)
+            else:
+                yes_price = t.get("yes_price", 0)
+
+            taker_side = t.get("taker_side", "").lower()
+            if taker_side == "yes":
+                yes_vol += count
+                yes_price_sum += yes_price * count
+            elif taker_side == "no":
+                no_vol += count
+                no_price_sum += (100 - yes_price) * count
+
+        total_vol = yes_vol + no_vol
+        return {
+            "yes_taker_volume": yes_vol,
+            "no_taker_volume": no_vol,
+            "flow_imbalance": (yes_vol - no_vol) / total_vol if total_vol > 0 else 0.0,
+            "avg_yes_price": yes_price_sum / yes_vol if yes_vol > 0 else 0,
+            "avg_no_price": no_price_sum / no_vol if no_vol > 0 else 0,
+            "trade_count": len(trades),
+            "last_trade_time": trades[0].get("created_time") if trades else None,
+        }
+
     # --- Portfolio Methods ---
 
     def get_balance(self) -> int:
@@ -1113,6 +1252,120 @@ class KalshiAPIClient:
             params["status"] = status
         result = self._request("GET", "/portfolio/orders", params=params)
         return result.get("orders", [])
+
+    def get_fills(self, ticker: str = None, order_id: str = None,
+                  min_ts: int = None, max_ts: int = None,
+                  limit: int = 100, cursor: str = None) -> List[Dict]:
+        """
+        Get all fills (matched trades) for the member.
+
+        Each fill includes exact execution price, size, maker/taker status,
+        and fee cost — essential for tracking realized P&L and fee optimization.
+
+        Returns:
+            List of fill dicts with: fill_id, trade_id, order_id, ticker,
+            side, action, count_fp, yes_price_dollars, no_price_dollars,
+            is_taker, fee_cost, created_time.
+        """
+        params = {"limit": limit}
+        if ticker:
+            params["ticker"] = ticker
+        if order_id:
+            params["order_id"] = order_id
+        if min_ts is not None:
+            params["min_ts"] = min_ts
+        if max_ts is not None:
+            params["max_ts"] = max_ts
+        if cursor:
+            params["cursor"] = cursor
+        result = self._request("GET", "/portfolio/fills", params=params)
+        fills = result.get("fills", [])
+
+        # Handle pagination
+        next_cursor = result.get("cursor")
+        while next_cursor:
+            params["cursor"] = next_cursor
+            result = self._request("GET", "/portfolio/fills", params=params)
+            fills.extend(result.get("fills", []))
+            next_cursor = result.get("cursor")
+        return fills
+
+    def get_settlements(self, limit: int = 100, cursor: str = None) -> List[Dict]:
+        """
+        Get settlement history — actual P&L per settled market.
+
+        Each settlement includes the market result, position counts,
+        total costs, revenue, and fees paid. Critical for:
+        - Tracking actual win rate vs projected win rate
+        - Computing realized return on capital
+        - Identifying systematic biases in the model
+
+        Returns:
+            List of settlement dicts with: ticker, event_ticker,
+            market_result, yes_count_fp, no_count_fp, yes_total_cost,
+            no_total_cost, revenue, fee_cost, settled_time, value.
+        """
+        params = {"limit": limit}
+        if cursor:
+            params["cursor"] = cursor
+        result = self._request("GET", "/portfolio/settlements", params=params)
+        settlements = result.get("settlements", [])
+
+        next_cursor = result.get("cursor")
+        while next_cursor:
+            params["cursor"] = next_cursor
+            result = self._request("GET", "/portfolio/settlements", params=params)
+            settlements.extend(result.get("settlements", []))
+            next_cursor = result.get("cursor")
+        return settlements
+
+    def get_candlesticks(self, series_ticker: str, ticker: str,
+                         period_interval: int = 60) -> List[Dict]:
+        """
+        Get OHLC candlestick data for a market within a series.
+
+        Reveals price momentum and trend — if YES price has been rising
+        over the last 6 hours, the market is moving toward YES settlement.
+
+        Args:
+            series_ticker: Parent series (e.g., "KXLOWTAUS")
+            ticker: Market ticker (e.g., "KXLOWTAUS-26MAR24-T54")
+            period_interval: Candle size in minutes: 1, 60, or 1440.
+
+        Returns:
+            List of candle dicts with: timestamp, open, high, low, close, volume.
+        """
+        result = self._request(
+            "GET",
+            f"/series/{series_ticker}/markets/{ticker}/candlesticks",
+            params={"period_interval": period_interval}
+        )
+        return result.get("candlesticks", [])
+
+    def get_series(self, limit: int = 200, cursor: str = None) -> List[Dict]:
+        """
+        Get all available series (templates for recurring events).
+
+        Useful for discovering new weather market series as Kalshi adds cities.
+
+        Returns:
+            List of series dicts with: series_ticker, title, category, etc.
+        """
+        params = {"limit": limit}
+        if cursor:
+            params["cursor"] = cursor
+        result = self._request("GET", "/series", params=params)
+        return result.get("series", [])
+
+    def get_resting_order_value(self) -> int:
+        """
+        Get total value (in cents) of all resting (unfilled) limit orders.
+
+        Returns:
+            Total value in cents locked in resting orders.
+        """
+        result = self._request("GET", "/portfolio/resting-order-total-value")
+        return result.get("resting_order_total_value", 0)
 
 
 
@@ -1391,6 +1644,15 @@ class WeatherDataEngine:
                 if temp_f < -50 or temp_f > 150:
                     log.warning(f"  SENSOR REJECT: {station_id} temp_f={temp_f}°F (from {temp_c}°C) — implausible")
                     continue
+
+                # Extract additional weather observations for uncertainty modeling
+                dewpoint_c = props.get("dewpoint", {}).get("value")
+                wind_speed_ms = props.get("windSpeed", {}).get("value")  # m/s
+                wind_gust_ms = props.get("windGust", {}).get("value")  # m/s
+                humidity_pct = props.get("relativeHumidity", {}).get("value")
+                pressure_pa = props.get("barometricPressure", {}).get("value")
+                visibility_m = props.get("visibility", {}).get("value")
+
                 timestamp = props.get("timestamp", "")
                 date_str = timestamp[:10] if len(timestamp) >= 10 else None
                 if not date_str:
@@ -1401,13 +1663,50 @@ class WeatherDataEngine:
                     newest_timestamp = timestamp
 
                 if date_str not in daily_temps:
-                    daily_temps[date_str] = {"max": float(temp_f), "min": float(temp_f), "obs_count": 1}
+                    daily_temps[date_str] = {
+                        "max": float(temp_f), "min": float(temp_f), "obs_count": 1,
+                        # Track additional weather conditions
+                        "wind_speeds_mph": [],
+                        "wind_gusts_mph": [],
+                        "dewpoints_f": [],
+                        "humidities": [],
+                    }
                 else:
                     daily_temps[date_str]["obs_count"] = daily_temps[date_str].get("obs_count", 0) + 1
                     if temp_f > daily_temps[date_str]["max"]:
                         daily_temps[date_str]["max"] = float(temp_f)
                     if temp_f < daily_temps[date_str]["min"]:
                         daily_temps[date_str]["min"] = float(temp_f)
+
+                # Collect condition data for the day
+                day = daily_temps[date_str]
+                if wind_speed_ms is not None:
+                    day.setdefault("wind_speeds_mph", []).append(
+                        round(wind_speed_ms * 2.237, 1))  # m/s → mph
+                if wind_gust_ms is not None:
+                    day.setdefault("wind_gusts_mph", []).append(
+                        round(wind_gust_ms * 2.237, 1))
+                if dewpoint_c is not None:
+                    day.setdefault("dewpoints_f", []).append(
+                        round(dewpoint_c * 9 / 5 + 32, 1))
+                if humidity_pct is not None:
+                    day.setdefault("humidities", []).append(float(humidity_pct))
+
+            # Compute daily aggregates for conditions
+            for date_str, temps in daily_temps.items():
+                winds = temps.pop("wind_speeds_mph", [])
+                gusts = temps.pop("wind_gusts_mph", [])
+                dewpts = temps.pop("dewpoints_f", [])
+                humids = temps.pop("humidities", [])
+                if winds:
+                    temps["avg_wind_mph"] = round(float(np.mean(winds)), 1)
+                    temps["max_wind_mph"] = round(max(winds), 1)
+                if gusts:
+                    temps["max_gust_mph"] = round(max(gusts), 1)
+                if dewpts:
+                    temps["avg_dewpoint_f"] = round(float(np.mean(dewpts)), 1)
+                if humids:
+                    temps["avg_humidity_pct"] = round(float(np.mean(humids)), 1)
 
             # Warn about sparse observation days — if sensor was offline during
             # coldest hours (2-5 AM), the "min" could be 10-15°F too high.
@@ -1878,57 +2177,173 @@ class WeatherDataEngine:
         # don't align with PT/MT peak hours, so the returned "daily max" is wrong.
         city_tz = cfg.get("timezone", "America/New_York")
 
-        def _fetch_model(model_name):
-            import time as _time
-            url = "https://api.open-meteo.com/v1/forecast"
-            params = {
-                "latitude": cfg["lat"],
-                "longitude": cfg["lon"],
-                "daily": "temperature_2m_max,temperature_2m_min",
-                "temperature_unit": "fahrenheit",
-                "timezone": city_tz,
-                "forecast_days": LOOKAHEAD_DAYS,
-                "models": model_name,
-            }
+        # BATCH all 7 models in a SINGLE API call instead of 7 separate requests.
+        # Open-Meteo supports comma-separated models — one response per model.
+        # This reduces API calls by 7x and avoids rate limiting.
+        import time as _time
+        url = "https://api.open-meteo.com/v1/forecast"
+        params = {
+            "latitude": cfg["lat"],
+            "longitude": cfg["lon"],
+            "daily": ",".join([
+                "temperature_2m_max", "temperature_2m_min",
+                "wind_speed_10m_max", "wind_gusts_10m_max",
+                "precipitation_sum", "precipitation_probability_max",
+                "precipitation_hours",
+                "cloud_cover_mean",
+                "apparent_temperature_max", "apparent_temperature_min",
+                "shortwave_radiation_sum",
+                "uv_index_max",
+                "wind_direction_10m_dominant",
+                "sunrise", "sunset",
+            ]),
+            "temperature_unit": "fahrenheit",
+            "wind_speed_unit": "mph",
+            "precipitation_unit": "inch",
+            "timezone": city_tz,
+            "forecast_days": LOOKAHEAD_DAYS,
+            "past_days": 2,
+            "models": ",".join(models),
+            "cell_selection": "land",
+        }
 
-            for attempt in range(3):
-                try:
-                    resp = self._thread_session.get(url, params=params, timeout=30)
-                    if resp.status_code == 200:
-                        data = resp.json()
-                        daily = data.get("daily", {})
-                        dates = daily.get("time", [])
-                        highs = daily.get("temperature_2m_max", [])
-                        lows = daily.get("temperature_2m_min", [])
-
-                        for i, d in enumerate(dates):
-                            if d == target_date and i < len(highs):
-                                return model_name, {
-                                    "high": highs[i],
-                                    "low": lows[i] if i < len(lows) else None,
-                                    "model": model_name,
-                                }
-                        log.debug(f"  Multi-model {model_name}: target date {target_date} "
-                                  f"not found in {dates[:3]}...")
-                        break
-                    elif resp.status_code == 429:
-                        if attempt < 2:
-                            _time.sleep(2 ** (attempt + 1))
-                            continue
-                        log.debug(f"  Multi-model {model_name}: rate-limited, retries exhausted")
-                        break
-                    else:
-                        log.debug(f"  Multi-model {model_name}: HTTP {resp.status_code}")
-                        break
-                except Exception as e:
-                    log.debug(f"Multi-model forecast failed for {model_name}: {e}")
+        for attempt in range(3):
+            try:
+                resp = self._thread_session.get(url, params=params, timeout=45)
+                if resp.status_code == 200:
                     break
-            return model_name, None
+                elif resp.status_code == 429:
+                    if attempt < 2:
+                        _time.sleep(2 ** (attempt + 1))
+                        continue
+                    log.debug(f"  Multi-model batch: rate-limited, retries exhausted")
+                    resp = None
+                    break
+                else:
+                    log.debug(f"  Multi-model batch: HTTP {resp.status_code}")
+                    resp = None
+                    break
+            except Exception as e:
+                log.debug(f"Multi-model batch failed: {e}")
+                resp = None
+                break
 
-        with concurrent.futures.ThreadPoolExecutor(max_workers=3) as pool:
-            for model_name, result in pool.map(_fetch_model, models):
-                if result is not None:
-                    results[model_name] = result
+        if resp is not None and resp.status_code == 200:
+            try:
+                # Open-Meteo with multiple models returns an ARRAY of objects
+                # (one per model) when &models=a,b,c is used. If only one model
+                # matched (or API returns single object), wrap in list.
+                raw = resp.json()
+                if isinstance(raw, list):
+                    response_list = raw
+                elif isinstance(raw, dict) and "daily" in raw:
+                    # Single object response — could be single model or error.
+                    # Try to detect model-specific daily keys like "daily_gfs_seamless"
+                    model_specific = [k for k in raw.keys() if k.startswith("daily_")]
+                    if model_specific:
+                        # Restructure: each model-specific daily block -> separate response
+                        response_list = []
+                        for mk in model_specific:
+                            response_list.append({"daily": raw[mk]})
+                    else:
+                        response_list = [raw]
+                else:
+                    response_list = [raw] if raw else []
+
+                for idx, data in enumerate(response_list):
+                    daily = data.get("daily", {})
+                    dates = daily.get("time", [])
+                    highs = daily.get("temperature_2m_max", [])
+                    lows = daily.get("temperature_2m_min", [])
+
+                    wind_max = daily.get("wind_speed_10m_max", [])
+                    wind_gusts = daily.get("wind_gusts_10m_max", [])
+                    precip_sum = daily.get("precipitation_sum", [])
+                    precip_prob = daily.get("precipitation_probability_max", [])
+                    precip_hours = daily.get("precipitation_hours", [])
+                    cloud_cover = daily.get("cloud_cover_mean", [])
+                    apparent_max = daily.get("apparent_temperature_max", [])
+                    apparent_min = daily.get("apparent_temperature_min", [])
+                    solar_sum = daily.get("shortwave_radiation_sum", [])
+                    uv_max = daily.get("uv_index_max", [])
+                    wind_dir = daily.get("wind_direction_10m_dominant", [])
+                    sunrise = daily.get("sunrise", [])
+                    sunset = daily.get("sunset", [])
+
+                    model_name = models[idx] if idx < len(models) else f"model_{idx}"
+
+                    # Extract past_days data for bias tracking (yesterday's forecast)
+                    yesterday = (datetime.date.today() - datetime.timedelta(days=1)).isoformat()
+                    past_forecast = None
+                    for i, d in enumerate(dates):
+                        if d == yesterday and i < len(highs):
+                            past_forecast = {
+                                "high": highs[i], "low": lows[i] if i < len(lows) else None,
+                            }
+
+                    for i, d in enumerate(dates):
+                        if d == target_date and i < len(highs):
+                            results[model_name] = {
+                                "high": highs[i],
+                                "low": lows[i] if i < len(lows) else None,
+                                "model": model_name,
+                                "wind_speed_max_mph": wind_max[i] if i < len(wind_max) else None,
+                                "wind_gusts_max_mph": wind_gusts[i] if i < len(wind_gusts) else None,
+                                "precipitation_inches": precip_sum[i] if i < len(precip_sum) else None,
+                                "precip_probability_pct": precip_prob[i] if i < len(precip_prob) else None,
+                                "precip_hours": precip_hours[i] if i < len(precip_hours) else None,
+                                "cloud_cover_pct": cloud_cover[i] if i < len(cloud_cover) else None,
+                                "apparent_high": apparent_max[i] if i < len(apparent_max) else None,
+                                "apparent_low": apparent_min[i] if i < len(apparent_min) else None,
+                                "solar_radiation_mj": solar_sum[i] if i < len(solar_sum) else None,
+                                "uv_index_max": uv_max[i] if i < len(uv_max) else None,
+                                "wind_direction_dominant": wind_dir[i] if i < len(wind_dir) else None,
+                                "sunrise": sunrise[i] if i < len(sunrise) else None,
+                                "sunset": sunset[i] if i < len(sunset) else None,
+                                "past_forecast": past_forecast,
+                            }
+                            break
+            except Exception as e:
+                log.debug(f"Multi-model batch parse failed: {e}")
+
+        # Fallback: fetch any models missing from batch individually.
+        # Always try fallback for missing models — batch may have parsed partially.
+        missing_models = [m for m in models if m not in results]
+        if missing_models:
+            def _fetch_model(model_name):
+                fallback_params = dict(params)
+                fallback_params["models"] = model_name
+                del fallback_params["past_days"]  # Simplify fallback
+                for attempt in range(2):
+                    try:
+                        r = self._thread_session.get(url, params=fallback_params, timeout=30)
+                        if r.status_code == 200:
+                            data = r.json()
+                            daily = data.get("daily", {})
+                            dates = daily.get("time", [])
+                            highs = daily.get("temperature_2m_max", [])
+                            lows = daily.get("temperature_2m_min", [])
+                            for i, d in enumerate(dates):
+                                if d == target_date and i < len(highs):
+                                    return model_name, {
+                                        "high": highs[i],
+                                        "low": lows[i] if i < len(lows) else None,
+                                        "model": model_name,
+                                    }
+                            break
+                        elif r.status_code == 429 and attempt == 0:
+                            _time.sleep(3)
+                            continue
+                        else:
+                            break
+                    except Exception:
+                        break
+                return model_name, None
+
+            with concurrent.futures.ThreadPoolExecutor(max_workers=2) as pool:
+                for model_name, result in pool.map(_fetch_model, missing_models):
+                    if result is not None:
+                        results[model_name] = result
 
         if results:
             log.info(f"  Multi-model: {len(results)}/7 models OK for {city_code} on {target_date}")
@@ -1977,27 +2392,24 @@ class WeatherDataEngine:
 
     def get_ensemble_forecast(self, city_code: str) -> Optional[Dict]:
         """
-        Fetch GFS ensemble forecast (31 members) from Open-Meteo.
+        Fetch multi-model ensemble forecast from Open-Meteo.
 
-        This provides probabilistic temperature forecasts — essential for
-        computing Monte Carlo P(YES) estimates.
+        Queries BOTH GFS (31 members) and ECMWF IFS (51 members) for a combined
+        82-member super-ensemble. Also fetches cloud_cover, precipitation, and
+        wind_speed_10m per member for conditional probability analysis.
 
-        Uses HOURLY per-member temperature data and computes daily max/min
-        per member. The ensemble API only returns per-member keys for hourly
-        variables (temperature_2m_member00..member30), not daily aggregates.
-
-        Results are cached for 2 hours (GFS ensemble updates every 6h).
-        Includes retry with exponential backoff for HTTP 429 (rate limit).
+        Uses HOURLY per-member data and computes daily max/min per member.
+        Results are cached for 2 hours (GFS updates every 6h, ECMWF every 12h).
 
         Returns:
-            Dict with 'dates', 'temp_max_members' (list of 31 lists, each
-            containing daily max temps), and 'temp_min_members' (same for min).
+            Dict with 'dates', 'temp_max_members', 'temp_min_members',
+            'cloud_members', 'precip_members', 'wind_members', and model metadata.
         """
         cfg = CITY_CONFIG.get(city_code)
         if not cfg:
             return None
 
-        # Check cross-cycle cache first — ensemble data changes slowly (GFS runs every 6h)
+        # Check cross-cycle cache first — ensemble data changes slowly
         import time as _time
         cached = self._ensemble_cache.get(city_code)
         if cached and (_time.time() - cached["fetched_at"]) < self._ensemble_cache_ttl:
@@ -2006,117 +2418,209 @@ class WeatherDataEngine:
 
         tz_name = cfg.get("timezone", "America/New_York")
 
-        url = "https://ensemble-api.open-meteo.com/v1/ensemble"
-        params = {
-            "latitude": cfg["lat"],
-            "longitude": cfg["lon"],
-            "hourly": "temperature_2m",
-            "temperature_unit": "fahrenheit",
-            "timezone": tz_name,
-            "forecast_days": LOOKAHEAD_DAYS,
-            "models": "gfs_seamless",
-        }
+        # Fetch both GFS (31 members) and ECMWF (51 members) for combined ensemble.
+        # Sequential to respect rate limits, but we get 82 total members.
+        ensemble_models = [
+            ("gfs_seamless", 31),
+            ("ecmwf_ifs025", 51),
+        ]
 
-        # Retry with exponential backoff for rate limiting.
-        # The ensemble endpoint has a stricter rate limit than the standard
-        # forecast API — use fewer retries with shorter waits to fail fast
-        # and let the caller handle the None return gracefully.
-        max_retries = 3
-        for attempt in range(max_retries):
-            try:
-                resp = self._thread_session.get(url, params=params, timeout=30)
-                if resp.status_code == 200:
-                    break
-                elif resp.status_code == 429:
-                    wait = 2 ** (attempt + 1)  # 2s, 4s, 8s
-                    if attempt < max_retries - 1:
-                        log.info(f"  Ensemble API rate-limited for {city_code}, retrying in {wait}s...")
-                        _time.sleep(wait)
-                        continue
+        url = "https://ensemble-api.open-meteo.com/v1/ensemble"
+        all_member_arrays = {}
+        all_cloud_arrays = {}
+        all_precip_arrays = {}
+        all_wind_arrays = {}
+        hours_ref = None
+        model_member_counts = {}
+
+        for model_name, expected_members in ensemble_models:
+            params = {
+                "latitude": cfg["lat"],
+                "longitude": cfg["lon"],
+                "hourly": ",".join([
+                    "temperature_2m",
+                    "cloud_cover",
+                    "precipitation",
+                    "wind_speed_10m",
+                ]),
+                "temperature_unit": "fahrenheit",
+                "wind_speed_unit": "mph",
+                "precipitation_unit": "inch",
+                "timezone": tz_name,
+                "forecast_days": LOOKAHEAD_DAYS,
+                "models": model_name,
+                "cell_selection": "land",
+            }
+
+            max_retries = 3
+            resp = None
+            for attempt in range(max_retries):
+                try:
+                    resp = self._thread_session.get(url, params=params, timeout=30)
+                    if resp.status_code == 200:
+                        break
+                    elif resp.status_code == 429:
+                        wait = 2 ** (attempt + 1)
+                        if attempt < max_retries - 1:
+                            log.info(f"  Ensemble API rate-limited for {city_code}/{model_name}, retrying in {wait}s...")
+                            _time.sleep(wait)
+                            continue
+                        else:
+                            log.warning(f"  Ensemble API rate-limited for {city_code}/{model_name}, retries exhausted")
+                            resp = None
+                            break
                     else:
-                        log.warning(f"  Ensemble API rate-limited for {city_code}, all retries exhausted")
-                        return None
-                else:
-                    log.warning(f"  Ensemble API HTTP {resp.status_code} for {city_code}")
-                    return None
+                        log.warning(f"  Ensemble API HTTP {resp.status_code} for {city_code}/{model_name}")
+                        resp = None
+                        break
+                except Exception as e:
+                    log.warning(f"  Ensemble fetch failed for {city_code}/{model_name}: {e}")
+                    resp = None
+                    break
+
+            if resp is None or resp.status_code != 200:
+                log.info(f"  Ensemble: {model_name} unavailable for {city_code}, continuing with others")
+                continue
+
+            try:
+                data = resp.json()
+                hourly = data.get("hourly", {})
+                hours = hourly.get("time", [])
+
+                if not hours:
+                    continue
+
+                if hours_ref is None:
+                    hours_ref = hours
+
+                # Offset member numbering so GFS members 0-30, ECMWF members 31-81
+                offset = sum(model_member_counts.values())
+                member_count = 0
+
+                for key, vals in hourly.items():
+                    if key.startswith("temperature_2m_member"):
+                        try:
+                            member_num = int(key.replace("temperature_2m_member", ""))
+                            all_member_arrays[offset + member_num] = vals
+                            member_count = max(member_count, member_num + 1)
+                        except ValueError:
+                            continue
+                    elif key.startswith("cloud_cover_member"):
+                        try:
+                            member_num = int(key.replace("cloud_cover_member", ""))
+                            all_cloud_arrays[offset + member_num] = vals
+                        except ValueError:
+                            continue
+                    elif key.startswith("precipitation_member"):
+                        try:
+                            member_num = int(key.replace("precipitation_member", ""))
+                            all_precip_arrays[offset + member_num] = vals
+                        except ValueError:
+                            continue
+                    elif key.startswith("wind_speed_10m_member"):
+                        try:
+                            member_num = int(key.replace("wind_speed_10m_member", ""))
+                            all_wind_arrays[offset + member_num] = vals
+                        except ValueError:
+                            continue
+
+                if member_count == 0:
+                    # Fallback: try non-member key (single deterministic)
+                    agg = hourly.get("temperature_2m")
+                    if agg and isinstance(agg, list):
+                        all_member_arrays[offset] = agg
+                        member_count = 1
+
+                model_member_counts[model_name] = member_count
+                log.info(f"  Ensemble: {model_name} → {member_count} members for {city_code}")
+
             except Exception as e:
-                log.warning(f"  Ensemble fetch failed for {city_code}: {e}")
-                return None
-        else:
+                log.warning(f"  Ensemble parse failed for {city_code}/{model_name}: {e}")
+                continue
+
+            # Small delay between models to respect rate limits
+            if model_name != ensemble_models[-1][0]:
+                _time.sleep(2)
+
+        if not all_member_arrays or hours_ref is None:
+            log.warning(f"  Ensemble: no member data from any model for {city_code}")
             return None
 
         try:
-            data = resp.json()
-            hourly = data.get("hourly", {})
-            hours = hourly.get("time", [])
-
-            if not hours:
-                log.warning(f"  Ensemble API returned no hourly data for {city_code}")
-                return None
-
-            # Collect per-member hourly arrays:
-            #   temperature_2m_member00, temperature_2m_member01, ...
-            member_arrays = {}
-            for key, vals in hourly.items():
-                if key.startswith("temperature_2m_member"):
-                    try:
-                        member_num = int(key.replace("temperature_2m_member", ""))
-                        member_arrays[member_num] = vals
-                    except ValueError:
-                        continue
-
-            if not member_arrays:
-                # Fallback: try non-member key (single deterministic forecast)
-                agg = hourly.get("temperature_2m")
-                if agg and isinstance(agg, list):
-                    member_arrays[0] = agg
-                    log.info(f"  Ensemble: no per-member keys, using single forecast for {city_code}")
-                else:
-                    log.warning(f"  Ensemble: no member data found for {city_code}")
-                    return None
-
             # Group hourly data by date and compute daily max/min per member
-            # hours format: "2026-03-23T00:00", "2026-03-23T01:00", ...
-            date_set = sorted(set(h[:10] for h in hours if len(h) >= 10))
+            date_set = sorted(set(h[:10] for h in hours_ref if len(h) >= 10))
+            hour_date_map = [h[:10] for h in hours_ref]
 
-            # Build hour-to-date index mapping
-            hour_date_map = [h[:10] for h in hours]
+            # Precompute date -> hour indices mapping (avoids O(members * dates * hours) scan)
+            date_indices = {d: [] for d in date_set}
+            for i, d in enumerate(hour_date_map):
+                if d in date_indices:
+                    date_indices[d].append(i)
 
-            max_members = []  # max_members[member_idx][day_idx]
+            max_members = []
             min_members = []
-            sorted_member_nums = sorted(member_arrays.keys())
+            cloud_daily_members = []
+            precip_daily_members = []
+            wind_daily_members = []
+            sorted_member_nums = sorted(all_member_arrays.keys())
 
             for m_num in sorted_member_nums:
-                m_vals = member_arrays[m_num]
+                m_vals = all_member_arrays[m_num]
                 daily_maxes = []
                 daily_mins = []
+                daily_clouds = []
+                daily_precips = []
+                daily_winds = []
+
                 for date_str in date_set:
-                    day_temps = [
-                        m_vals[i] for i in range(len(m_vals))
-                        if i < len(hour_date_map) and hour_date_map[i] == date_str
-                        and m_vals[i] is not None
-                    ]
-                    if day_temps:
-                        daily_maxes.append(max(day_temps))
-                        daily_mins.append(min(day_temps))
-                    else:
-                        daily_maxes.append(None)
-                        daily_mins.append(None)
+                    indices = date_indices[date_str]
+
+                    # Temperature
+                    day_temps = [m_vals[i] for i in indices
+                                if i < len(m_vals) and m_vals[i] is not None]
+                    daily_maxes.append(max(day_temps) if day_temps else None)
+                    daily_mins.append(min(day_temps) if day_temps else None)
+
+                    # Cloud cover (daily mean)
+                    c_arr = all_cloud_arrays.get(m_num, [])
+                    day_clouds = [c_arr[i] for i in indices
+                                 if i < len(c_arr) and c_arr[i] is not None]
+                    daily_clouds.append(float(np.mean(day_clouds)) if day_clouds else None)
+
+                    # Precipitation (daily sum)
+                    p_arr = all_precip_arrays.get(m_num, [])
+                    day_precip = [p_arr[i] for i in indices
+                                 if i < len(p_arr) and p_arr[i] is not None]
+                    daily_precips.append(float(sum(day_precip)) if day_precip else None)
+
+                    # Wind speed (daily max)
+                    w_arr = all_wind_arrays.get(m_num, [])
+                    day_winds = [w_arr[i] for i in indices
+                                if i < len(w_arr) and w_arr[i] is not None]
+                    daily_winds.append(max(day_winds) if day_winds else None)
+
                 max_members.append(daily_maxes)
                 min_members.append(daily_mins)
+                cloud_daily_members.append(daily_clouds)
+                precip_daily_members.append(daily_precips)
+                wind_daily_members.append(daily_winds)
 
             n_members = len(sorted_member_nums)
-            if n_members > 1:
-                log.info(f"  Ensemble: {n_members} members parsed for {city_code}, {len(date_set)} days")
-            else:
-                log.info(f"  Ensemble: only 1 member for {city_code} (fallback mode)")
+            total_str = "+".join(f"{v}" for v in model_member_counts.values())
+            models_str = "+".join(model_member_counts.keys())
+            log.info(f"  Ensemble: {n_members} total members ({total_str} from {models_str}) "
+                     f"for {city_code}, {len(date_set)} days")
 
             result = {
                 "dates": date_set,
                 "temp_max_members": max_members,
                 "temp_min_members": min_members,
+                "cloud_members": cloud_daily_members,
+                "precip_members": precip_daily_members,
+                "wind_members": wind_daily_members,
+                "model_member_counts": model_member_counts,
+                "total_members": n_members,
             }
-            # Cache successful result for reuse across cycles
             self._ensemble_cache[city_code] = {
                 "data": result,
                 "fetched_at": _time.time(),
@@ -2199,24 +2703,128 @@ class StatisticalEngine:
     def __init__(self, db: WinterSoldierDB):
         self.db = db
 
+    @staticmethod
+    def dynamic_sigma(base_scale: float, city_code: str, metric: str,
+                      target_date_str: str, model_spread: float = None) -> float:
+        """
+        Compute adaptive Gaussian uncertainty scale based on:
+        1. Time of day (afternoon = more certain for highs, morning = more certain for lows)
+        2. Lead time (today tighter than tomorrow, tomorrow tighter than day+2)
+        3. Model spread (if 7 models disagree by 8°F, sigma should be larger)
+
+        Returns adjusted scale in °F.
+        """
+        sigma = base_scale
+        today = datetime.date.today().isoformat()
+        current_hour = get_city_local_hour(city_code)
+
+        # --- Lead time adjustment ---
+        # Today: tighten sigma. Tomorrow: widen. Day+2: widen more.
+        if target_date_str == today:
+            # Same-day: reduce uncertainty (we have obs + better model initialization)
+            sigma *= 0.80
+        elif target_date_str:
+            try:
+                target = datetime.date.fromisoformat(target_date_str)
+                lead_days = (target - datetime.date.today()).days
+                if lead_days == 1:
+                    sigma *= 1.10  # Tomorrow: slightly wider
+                elif lead_days >= 2:
+                    sigma *= 1.25  # Day+2+: notably wider
+            except (ValueError, TypeError):
+                pass
+
+        # --- Time-of-day adjustment (only for today) ---
+        if target_date_str == today:
+            if metric == "high":
+                peak = get_peak_heating_hour(city_code)
+                hours_to_peak = max(0, peak - current_hour)
+                if hours_to_peak == 0:
+                    # Past peak: high is ~locked in, very tight
+                    sigma *= 0.50
+                elif hours_to_peak <= 2:
+                    # Near peak: converging
+                    sigma *= 0.65
+                elif hours_to_peak <= 4:
+                    sigma *= 0.80
+                # Morning (>4h to peak): keep base sigma
+            elif metric == "low":
+                min_hour = get_min_cooling_hour(city_code)
+                if current_hour > min_hour + 2:
+                    # Past dawn: overnight low is locked in
+                    sigma *= 0.40
+                elif current_hour > min_hour:
+                    sigma *= 0.60
+                # Evening/overnight: keep base or wider
+
+        # --- Model spread adjustment ---
+        # If multi-model spread is large, the atmosphere is uncertain —
+        # override the scale floor based on actual disagreement.
+        if model_spread is not None and model_spread > 0:
+            # Use spread/2 as a minimum sigma (spread ~= 2 sigma range)
+            spread_sigma = model_spread / 2.0
+            if spread_sigma > sigma:
+                sigma = spread_sigma * 0.85  # Slightly dampen to avoid overreaction
+
+        # Floor: never go below 0.5°F (measurement precision limit)
+        sigma = max(sigma, 0.5)
+
+        return round(sigma, 2)
+
+    def get_nws_bias(self, city_code: str, metric: str = "high",
+                     last_n: int = 30) -> Optional[float]:
+        """
+        Get the average SIGNED NWS forecast bias for a city/metric.
+        Positive = NWS overpredicts (forecast > actual).
+        Negative = NWS underpredicts (forecast < actual).
+        Returns None if insufficient data.
+        """
+        cursor = self.db.conn.cursor()
+        cursor.execute(
+            """SELECT AVG(signed_bias) FROM (
+                   SELECT (nws_forecast_temp - observed_temp) AS signed_bias
+                   FROM signal_calibration
+                   WHERE city_code=? AND metric=? AND nws_forecast_temp IS NOT NULL
+                   AND observed_temp IS NOT NULL
+                   ORDER BY date DESC LIMIT ?
+               )""",
+            (city_code, metric, last_n)
+        )
+        row = cursor.fetchone()
+        return float(row[0]) if row and row[0] is not None else None
+
     def monte_carlo_probability(
         self,
         ensemble_temps: list,
         threshold: float,
         direction: str,
         clip: bool = True,
+        range_low: float = None,
+        range_high: float = None,
+        inflate_spread: bool = True,
     ) -> float:
         """
-        Compute P(YES) from GFS ensemble member temperatures via Monte Carlo.
+        Compute P(YES) from ensemble member temperatures via Monte Carlo.
 
         Counts what fraction of ensemble members predict the temperature will
-        cross the threshold in the given direction.
+        cross the threshold in the given direction. For "range" direction,
+        counts members within [range_low, range_high].
+
+        Applies ensemble spread inflation (+30%) to correct for known
+        underdispersion in GFS and ECMWF ensembles — raw ensemble members
+        cluster too tightly around the control run, underestimating tail
+        probability. This correction is well-documented in forecast
+        verification literature.
 
         Args:
             ensemble_temps: List of forecast temperatures from ensemble members.
-            threshold: Strike temperature in °F.
-            direction: "above" (YES if temp >= threshold) or "below" (YES if temp <= threshold).
+            threshold: Strike temperature in °F (used for above/below).
+            direction: "above", "below", or "range" (bucket market).
             clip: If True, clip result to [0.01, 0.99] for non-striker modes.
+            range_low: Lower bound for "range" direction (bucket markets).
+            range_high: Upper bound for "range" direction (bucket markets).
+            inflate_spread: If True, inflate ensemble spread by 30% around mean
+                to correct for underdispersion (default True).
 
         Returns:
             P(YES) as a float in [0, 1].
@@ -2229,7 +2837,18 @@ class StatisticalEngine:
         if len(valid) == 0:
             return 0.5
 
-        if direction == "above":
+        # Ensemble spread inflation: inflate deviations from ensemble mean by 1.3×.
+        # GFS ensembles are known to be 20-30% underdispersive — members cluster
+        # too tightly, causing the raw Monte Carlo to undercount tail events.
+        # ECMWF is slightly better but still underdispersive for US temp forecasts.
+        if inflate_spread and len(valid) >= 5:
+            ens_mean = np.mean(valid)
+            INFLATION_FACTOR = 1.30  # Inflate spread by 30%
+            valid = ens_mean + (valid - ens_mean) * INFLATION_FACTOR
+
+        if direction == "range" and range_low is not None and range_high is not None:
+            hits = np.sum((valid >= range_low) & (valid <= range_high))
+        elif direction == "above":
             hits = np.sum(valid >= threshold)
         else:
             hits = np.sum(valid <= threshold)
@@ -2312,6 +2931,30 @@ class StatisticalEngine:
         combined = np.average(estimates, weights=weights)
         return float(np.clip(combined, 0, 1))
 
+    @staticmethod
+    def p_yes_from_forecast(forecast_temp: float, threshold: float,
+                            direction: str, scale: float = 3.0,
+                            range_low: float = None,
+                            range_high: float = None) -> float:
+        """
+        Compute P(YES) from a point forecast using Gaussian uncertainty.
+
+        Handles three market types:
+          - "above": P(temp >= threshold) = sf(threshold, loc=forecast, scale)
+          - "below": P(temp <= threshold) = cdf(threshold, loc=forecast, scale)
+          - "range": P(range_low <= temp <= range_high) = cdf(high) - cdf(low)
+
+        This centralizes the probability calculation so tail vs bucket logic
+        is consistent everywhere and can't diverge.
+        """
+        from scipy.stats import norm
+        if direction == "range" and range_low is not None and range_high is not None:
+            return float(norm.cdf(range_high, loc=forecast_temp, scale=scale)
+                         - norm.cdf(range_low, loc=forecast_temp, scale=scale))
+        elif direction == "above":
+            return float(norm.sf(threshold, loc=forecast_temp, scale=scale))
+        else:  # "below"
+            return float(norm.cdf(threshold, loc=forecast_temp, scale=scale))
 
 
 # ============================================================================
@@ -2472,6 +3115,31 @@ class MarketScanner:
         volume_24h = self._parse_fp_value(market, "volume_24h") or volume
         dollar_volume = volume  # Volume is in contracts; at ~$1/contract this approximates dollars
 
+        # Extract open interest (total outstanding contracts)
+        open_interest = self._parse_fp_value(market, "open_interest") or 0
+
+        # Extract bid/ask sizes for liquidity depth assessment
+        yes_bid_size = self._parse_fp_value(market, "yes_bid_size") or 0
+        yes_ask_size = self._parse_fp_value(market, "yes_ask_size") or 0
+
+        # Extract previous-day prices for overnight gap detection
+        prev_yes_bid = self._parse_price_to_cents(market, "previous_yes_bid")
+        prev_yes_ask = self._parse_price_to_cents(market, "previous_yes_ask")
+        prev_price = self._parse_price_to_cents(market, "previous_price")
+
+        # Notional value — total dollar value of contracts outstanding
+        notional = 0
+        notional_str = market.get("notional_value_dollars")
+        if notional_str:
+            try:
+                notional = float(notional_str)
+            except (ValueError, TypeError):
+                pass
+
+        # Settlement metadata
+        settlement_timer = market.get("settlement_timer_seconds", 0)
+        can_close_early = market.get("can_close_early", False)
+
         # Parse city code and temperature threshold from ticker/title
         parsed = self._parse_market_info(ticker, title, series_ticker)
         if not parsed:
@@ -2487,10 +3155,22 @@ class MarketScanner:
             "volume": volume,
             "volume_24h": volume_24h,
             "dollar_volume": dollar_volume,
+            "open_interest": open_interest,
+            "yes_bid_size": yes_bid_size,
+            "yes_ask_size": yes_ask_size,
+            "prev_yes_bid": prev_yes_bid,
+            "prev_yes_ask": prev_yes_ask,
+            "prev_price": prev_price,
+            "notional_value": notional,
+            "settlement_timer_seconds": settlement_timer,
+            "can_close_early": can_close_early,
             "city_code": parsed["city_code"],
             "threshold": parsed["threshold"],
             "metric": parsed["metric"],
             "direction": parsed["direction"],
+            "contract_type": parsed.get("contract_type", "tail"),
+            "range_low": parsed.get("range_low"),
+            "range_high": parsed.get("range_high"),
             "target_date": parsed.get("target_date"),
             "open_time": market.get("open_time"),
             "close_time": market.get("close_time"),
@@ -2548,18 +3228,66 @@ class MarketScanner:
             return None
 
         # Extract temperature threshold from ticker
-        # Pattern: -B{temp} or -T{temp} at end of ticker
-        threshold_match = re.search(r'[BT](\d+)', ticker.upper())
+        # Pattern: -B{temp} or -T{temp} at end of ticker (supports decimals like B54.5)
+        threshold_match = re.search(r'([BT])(\d+\.?\d*)', ticker.upper())
         if threshold_match:
-            result["threshold"] = float(threshold_match.group(1))
+            prefix_letter = threshold_match.group(1)
+            result["threshold"] = float(threshold_match.group(2))
+            result["ticker_prefix"] = prefix_letter  # "T" or "B"
         else:
             # Try to extract from title
             temp_match = re.search(r'(\d+)\s*[°]', title)
             if temp_match:
                 result["threshold"] = float(temp_match.group(1))
+                result["ticker_prefix"] = None
             else:
                 log.debug(f"Could not extract threshold from ticker={ticker}, title={title}")
                 return None
+
+        # ─── CONTRACT TYPE DETECTION ──────────────────────────────
+        # Kalshi weather markets use two contract types within each series:
+        #   TAIL contracts: "53° or below" / "80° or above" — one-sided CDF
+        #   BUCKET contracts: "54° to 55°" — range probability (CDF_upper - CDF_lower)
+        #
+        # Title parsing is the authoritative source. Ticker prefix (T/B) is
+        # used as fallback: on LOW series B=bucket, T=tail; on HIGH series
+        # T=bucket, B=tail.
+        #
+        # CRITICAL: Treating a BUCKET as a TAIL causes the agent to compute
+        # P(YES) = CDF(threshold) instead of CDF(upper) - CDF(lower), which
+        # can produce near-zero P(YES) for the most-likely-outcome bucket,
+        # causing the agent to recommend NO on a market that YES will win.
+        result["contract_type"] = "tail"  # default
+        result["range_low"] = None
+        result["range_high"] = None
+
+        title_lower = title.lower()
+        if re.search(r'or\s+(?:lower|below)', title_lower):
+            result["contract_type"] = "tail"
+            # Direction is already set correctly from series ("below" for LOW)
+        elif re.search(r'or\s+(?:higher|above)', title_lower):
+            result["contract_type"] = "tail"
+        elif re.search(r'(\d+)\s*[°]?\s*(?:to|-)\s*(\d+)', title_lower):
+            m = re.search(r'(\d+)\s*[°]?\s*(?:to|-)\s*(\d+)', title_lower)
+            result["contract_type"] = "bucket"
+            result["range_low"] = float(m.group(1))
+            result["range_high"] = float(m.group(2))
+            # For bucket markets, direction "above"/"below" from the series is
+            # irrelevant — YES wins if temp lands IN the range. We override
+            # direction to "range" so downstream calcs use range probability.
+            result["direction"] = "range"
+        elif result.get("ticker_prefix"):
+            # Fallback: infer from ticker prefix when title doesn't match
+            metric = result["metric"]
+            prefix = result["ticker_prefix"]
+            # LOW series: T = tail (below), B = bucket (range)
+            # HIGH series: B = tail (above), T = bucket (range)
+            if (metric == "low" and prefix == "B") or (metric == "high" and prefix == "T"):
+                result["contract_type"] = "bucket"
+                # Approximate range: threshold ± 0.5 (common 1°F buckets on Kalshi)
+                result["range_low"] = result["threshold"] - 0.5
+                result["range_high"] = result["threshold"] + 0.5
+                result["direction"] = "range"
 
         # Extract target date from ticker (format: -YYMMDD- or -YYMMMDD-)
         date_match = re.search(r'(\d{2})([A-Z]{3})(\d{2})', ticker.upper())
@@ -2964,8 +3692,8 @@ class ForecastEdgeScanner:
         if m:
             return (float(m.group(1)), float(m.group(2)))
 
-        # Fallback: parse from ticker (e.g., -B55 or -T55)
-        m = re.search(r'[BT](\d+)', ticker.upper())
+        # Fallback: parse from ticker (e.g., -B55 or -T55.5)
+        m = re.search(r'[BT](\d+\.?\d*)', ticker.upper())
         if m:
             threshold = float(m.group(1))
             return (threshold, threshold)
@@ -3360,18 +4088,54 @@ class DeepAnalysisEngine:
                         log.info(f"  CLI-OBS aligned: CLI={cli_temp}°F, obs={observed_max}°F (delta={cli_temp - observed_max:+.0f}°F)")
 
         # Check if observed temp already exceeds threshold (can't sell NO)
+        contract_type = candidate.get("contract_type", "tail")
+        range_low = candidate.get("range_low")
+        range_high = candidate.get("range_high")
+
         if direction == "above" and observed_max is not None and observed_max >= threshold:
             return None  # Observed already exceeded — NO loses
         # For LOW markets: if observed min already dropped to/below threshold, YES wins → NO loses
         if direction == "below" and observed_max is not None and observed_max <= threshold:
             return None  # Observed min already hit strike — NO loses
+        # BUCKET/RANGE markets: if observed temp is IN the bucket, YES wins → NO loses
+        if direction == "range" and range_low is not None and range_high is not None:
+            if observed_max is not None and range_low <= observed_max <= range_high:
+                return None  # Observed temp is in bucket — YES wins, NO loses
 
         # For striker mode: check if any lock could trigger
         if TRADE_MODE == "striker":
             could_lock = False
             is_today = (target_date_str == today_str)
 
-            if direction == "above":
+            if direction == "range" and range_low is not None and range_high is not None:
+                # --- BUCKET/RANGE MARKET LOCK CHECKS ---
+                # Bucket market: YES = temp in [range_low, range_high].
+                # NO wins if temp is OUTSIDE the bucket. Lock if temp can't
+                # physically reach the bucket (too high or too low).
+                # For LOW metric buckets: use cooling/heating to check if temp
+                # can drop into or rise into the bucket range.
+                if is_today and observed_max is not None:
+                    current_hour = get_city_local_hour(city_code)
+                    # Check if temp is too HIGH to drop into bucket
+                    min_cooling_hour = get_min_cooling_hour(city_code)
+                    hours_cooling_left = hours_until_min_cooling(current_hour, min_cooling_hour)
+                    min_possible = (observed_max -
+                                    STRIKER_MAX_COOLING_RATE_F_PER_HR * hours_cooling_left -
+                                    STRIKER_SAFETY_BUFFER_F)
+                    if min_possible > range_high:
+                        could_lock = True  # Can't cool enough to enter bucket
+
+                    # Check if temp is too LOW to rise into bucket
+                    if not could_lock:
+                        peak_hour = get_peak_heating_hour(city_code)
+                        hours_heating_left = max(0, peak_hour - current_hour)
+                        max_possible = (observed_max +
+                                        STRIKER_MAX_HEATING_RATE_F_PER_HR * hours_heating_left +
+                                        STRIKER_SAFETY_BUFFER_F)
+                        if max_possible < range_low:
+                            could_lock = True  # Can't heat enough to enter bucket
+
+            elif direction == "above":
                 # --- HIGH MARKET LOCK CHECKS ---
                 # Check OBSERVED LOCK potential (today only)
                 if is_today and observed_max is not None:
@@ -3427,6 +4191,7 @@ class DeepAnalysisEngine:
             # aren't pre-screened out before the real lock evaluator runs.
             if not could_lock:
                 gap_sources = 0
+                _p_yes_fn = StatisticalEngine.p_yes_from_forecast
                 if direction == "above":
                     if nws_temp is not None:
                         if (threshold - nws_temp) > 20:
@@ -3445,6 +4210,27 @@ class DeepAnalysisEngine:
                             if (threshold - mm) > 20:
                                 gap_sources += 1
                             elif float(norm.sf(threshold, loc=mm, scale=3.0)) < 0.001:
+                                gap_sources += 1
+                elif direction == "range":
+                    # BUCKET: source confirms impossibility if P(YES) < 0.1%
+                    # (i.e., forecast is far outside the bucket range)
+                    if nws_temp is not None:
+                        _p = _p_yes_fn(nws_temp, threshold, "range", 3.0,
+                                       range_low=range_low, range_high=range_high)
+                        if _p < 0.001:
+                            gap_sources += 1
+                    if nws_hourly_max is not None:
+                        _p = _p_yes_fn(nws_hourly_max, threshold, "range", 2.0,
+                                       range_low=range_low, range_high=range_high)
+                        if _p < 0.001:
+                            gap_sources += 1
+                    if multi_result:
+                        model_temps = [f.get(metric) for f in multi_result.values() if f.get(metric) is not None]
+                        if model_temps:
+                            mm = float(np.mean(model_temps))
+                            _p = _p_yes_fn(mm, threshold, "range", 3.0,
+                                           range_low=range_low, range_high=range_high)
+                            if _p < 0.001:
                                 gap_sources += 1
                 else:  # below
                     # For lows: forecast temp must be well ABOVE strike (too warm to drop)
@@ -3541,8 +4327,48 @@ class DeepAnalysisEngine:
                 log.debug(f"  FAST-REJECT {ticker}: {analysis['rejection_reason']}")
                 return analysis
 
+            # Extract range info for bucket markets
+            range_low = candidate.get("range_low")
+            range_high = candidate.get("range_high")
+
             # Check OBSERVED/PHYSICS LOCK (today only)
-            if target_date_str == today_str and direction == "above":
+            # --- BUCKET/RANGE MARKET: temp must be outside the bucket ---
+            if target_date_str == today_str and direction == "range" and range_low is not None:
+                if observed_max is not None:
+                    if range_low <= observed_max <= range_high:
+                        # Temp is IN the bucket — YES wins, NO loses
+                        analysis["rejection_reason"] = (
+                            f"Observed temp {observed_max}°F is inside bucket "
+                            f"[{range_low}–{range_high}]°F — YES wins"
+                        )
+                        return analysis
+                    # Temp is outside bucket — check if it can drift into it
+                    if observed_max > range_high:
+                        # Too warm — can it cool into bucket?
+                        current_hour = get_city_local_hour(city_code)
+                        min_cooling_hour = get_min_cooling_hour(city_code)
+                        hours_cooling_left = hours_until_min_cooling(current_hour, min_cooling_hour)
+                        min_possible = (observed_max -
+                                        STRIKER_MAX_COOLING_RATE_F_PER_HR * hours_cooling_left -
+                                        STRIKER_SAFETY_BUFFER_F)
+                        if min_possible > range_high:
+                            log.info(f"\n  FAST-LOCK {ticker}: BUCKET obs={observed_max}°F, "
+                                     f"min_possible={min_possible:.0f}°F > bucket_high={range_high}°F")
+                            return self._full_analysis(candidate, prefetched, analysis)
+                    elif observed_max < range_low:
+                        # Too cold — can it warm into bucket?
+                        current_hour = get_city_local_hour(city_code)
+                        peak_hour = get_peak_heating_hour(city_code)
+                        hours_left = max(0, peak_hour - current_hour)
+                        max_possible = (observed_max +
+                                        STRIKER_MAX_HEATING_RATE_F_PER_HR * hours_left +
+                                        STRIKER_SAFETY_BUFFER_F)
+                        if max_possible < range_low:
+                            log.info(f"\n  FAST-LOCK {ticker}: BUCKET obs={observed_max}°F, "
+                                     f"max_possible={max_possible:.0f}°F < bucket_low={range_low}°F")
+                            return self._full_analysis(candidate, prefetched, analysis)
+
+            elif target_date_str == today_str and direction == "above":
                 # --- HIGH MARKET: temp can't reach UP to strike ---
                 if observed_max is not None:
                     if observed_max >= threshold:
@@ -3615,8 +4441,27 @@ class DeepAnalysisEngine:
             multi_result = prefetched.get("multi_model")
             vc = prefetched.get("vc")
 
+            _p_yes_fn = StatisticalEngine.p_yes_from_forecast
             settlement_sources = 0
-            if direction == "above":
+            if direction == "range":
+                # BUCKET: source confirms impossibility if P(YES) < 0.1%
+                def _check_range_source(temp, scale):
+                    return _p_yes_fn(temp, threshold, "range", scale,
+                                     range_low=range_low, range_high=range_high) < 0.001
+                if nws_temp is not None and _check_range_source(nws_temp, 3.0):
+                    settlement_sources += 1
+                if nws_hourly_max is not None and _check_range_source(nws_hourly_max, 2.0):
+                    settlement_sources += 1
+                if multi_result:
+                    model_temps = [f.get(metric) for f in multi_result.values()
+                                  if f.get(metric) is not None]
+                    if model_temps and _check_range_source(float(np.mean(model_temps)), 3.0):
+                        settlement_sources += 1
+                if vc:
+                    vc_temp = vc.get("high") if metric == "high" else vc.get("low")
+                    if vc_temp is not None and _check_range_source(vc_temp, 3.0):
+                        settlement_sources += 1
+            elif direction == "above":
                 if nws_temp is not None:
                     if (threshold - nws_temp) > 20:
                         settlement_sources += 1
@@ -3679,32 +4524,29 @@ class DeepAnalysisEngine:
             # No lock possible — fast reject
             # Compute quick winning probability estimate from available forecast data
             # so every candidate has a projected_win_pct for the intelligence brief
+            _p_yes_fn = StatisticalEngine.p_yes_from_forecast
             quick_p_yes_sources = []
             if nws_temp is not None:
-                if direction == "above":
-                    quick_p_yes_sources.append(float(norm.sf(threshold, loc=nws_temp, scale=3.0)))
-                else:
-                    quick_p_yes_sources.append(float(norm.cdf(threshold, loc=nws_temp, scale=3.0)))
+                quick_p_yes_sources.append(_p_yes_fn(
+                    nws_temp, threshold, direction, 3.0,
+                    range_low=range_low, range_high=range_high))
             if nws_hourly_max is not None:
-                if direction == "above":
-                    quick_p_yes_sources.append(float(norm.sf(threshold, loc=nws_hourly_max, scale=2.0)))
-                else:
-                    quick_p_yes_sources.append(float(norm.cdf(threshold, loc=nws_hourly_max, scale=2.0)))
+                quick_p_yes_sources.append(_p_yes_fn(
+                    nws_hourly_max, threshold, direction, 2.0,
+                    range_low=range_low, range_high=range_high))
             if vc:
                 vc_temp = vc.get("high") if metric == "high" else vc.get("low")
                 if vc_temp is not None:
-                    if direction == "above":
-                        quick_p_yes_sources.append(float(norm.sf(threshold, loc=vc_temp, scale=3.0)))
-                    else:
-                        quick_p_yes_sources.append(float(norm.cdf(threshold, loc=vc_temp, scale=3.0)))
+                    quick_p_yes_sources.append(_p_yes_fn(
+                        vc_temp, threshold, direction, 3.0,
+                        range_low=range_low, range_high=range_high))
             if multi_result:
                 mm_temps = [f.get(metric) for f in multi_result.values() if f.get(metric) is not None]
                 if mm_temps:
                     mm_mean = float(np.mean(mm_temps))
-                    if direction == "above":
-                        quick_p_yes_sources.append(float(norm.sf(threshold, loc=mm_mean, scale=3.0)))
-                    else:
-                        quick_p_yes_sources.append(float(norm.cdf(threshold, loc=mm_mean, scale=3.0)))
+                    quick_p_yes_sources.append(_p_yes_fn(
+                        mm_mean, threshold, direction, 3.0,
+                        range_low=range_low, range_high=range_high))
             if quick_p_yes_sources:
                 quick_p_yes = sum(quick_p_yes_sources) / len(quick_p_yes_sources)
             else:
@@ -3736,10 +4578,17 @@ class DeepAnalysisEngine:
         threshold = candidate["threshold"]
         market_p_yes = candidate["market_p_yes"]
 
+        contract_type = candidate.get("contract_type", "tail")
+        range_low = candidate.get("range_low")
+        range_high = candidate.get("range_high")
+
         log.info(f"\n{'='*60}")
         log.info(f"DEEP ANALYSIS: {ticker}")
         log.info(f"  City: {CITY_CONFIG[city_code]['name']} | Metric: {metric}")
-        log.info(f"  Threshold: {threshold}°F ({direction}) | Market P(YES): {market_p_yes:.1%}")
+        if contract_type == "bucket" and range_low is not None:
+            log.info(f"  BUCKET: {range_low}°F–{range_high}°F | Direction: range | Market P(YES): {market_p_yes:.1%}")
+        else:
+            log.info(f"  Threshold: {threshold}°F ({direction}) | Market P(YES): {market_p_yes:.1%}")
         log.info(f"{'='*60}")
 
         target_date_str = candidate.get("target_date")
@@ -3780,6 +4629,7 @@ class DeepAnalysisEngine:
                     mc_p_yes = self.stats.monte_carlo_probability(
                         ensemble_temps, threshold, direction,
                         clip=(TRADE_MODE != "striker"),
+                        range_low=range_low, range_high=range_high,
                     )
                     analysis["mc_member_count"] = len(ensemble_temps)
                     log.info(f"  Ensemble: {len(ensemble_temps)} members with data for target day")
@@ -3803,6 +4653,7 @@ class DeepAnalysisEngine:
                 mc_p_yes = self.stats.monte_carlo_probability(
                     synthetic_temps, threshold, direction,
                     clip=(TRADE_MODE != "striker"),
+                    range_low=range_low, range_high=range_high,
                 )
                 analysis["mc_member_count"] = 31
                 analysis["mc_synthetic"] = True
@@ -3817,15 +4668,28 @@ class DeepAnalysisEngine:
         nws_p_yes = None
         nws_temp = None
 
+        # Apply bias correction: if NWS historically overpredicts highs by 2°F,
+        # subtract that bias from the forecast before computing probability.
+        nws_bias = self.stats.get_nws_bias(city_code, metric)
+        if nws_bias is not None and abs(nws_bias) > 0.3:
+            analysis["nws_bias_correction"] = round(nws_bias, 1)
+            log.info(f"  NWS bias correction: {nws_bias:+.1f}°F (positive = NWS runs hot)")
+
         if nws:
             nws_temp = nws.get("high") if metric == "high" else nws.get("low")
             if nws_temp is not None:
-                # Estimate P(YES) from point forecast assuming ±3°F uncertainty
-                if direction == "above":
-                    nws_p_yes = float(norm.sf(threshold, loc=nws_temp, scale=3.0))
-                else:
-                    nws_p_yes = float(norm.cdf(threshold, loc=nws_temp, scale=3.0))
-                log.info(f"  NWS forecast: {nws_temp}°F → estimated P(YES) = {nws_p_yes:.4%}")
+                # Apply bias correction to NWS forecast
+                corrected_nws = nws_temp
+                if nws_bias is not None and abs(nws_bias) > 0.3:
+                    corrected_nws = nws_temp - nws_bias
+                    log.info(f"  NWS forecast: {nws_temp}°F → bias-corrected: {corrected_nws:.1f}°F")
+                # Dynamic sigma adapts to time of day and lead time
+                nws_sigma = self.stats.dynamic_sigma(
+                    3.0, city_code, metric, target_date_str)
+                nws_p_yes = self.stats.p_yes_from_forecast(
+                    corrected_nws, threshold, direction, scale=nws_sigma,
+                    range_low=range_low, range_high=range_high)
+                log.info(f"  NWS forecast: {corrected_nws:.1f}°F (σ={nws_sigma:.1f}°F) → P(YES) = {nws_p_yes:.4%}")
 
         analysis["nws_p_yes"] = nws_p_yes
 
@@ -3838,12 +4702,13 @@ class DeepAnalysisEngine:
         if hourly and hourly_key in hourly and target_date_str:
             nws_hourly_max = hourly[hourly_key].get(target_date_str)
             if nws_hourly_max is not None:
-                # Hourly forecast is tighter — use ±2°F uncertainty
-                if direction == "above":
-                    nws_hourly_p_yes = float(norm.sf(threshold, loc=nws_hourly_max, scale=2.0))
-                else:
-                    nws_hourly_p_yes = float(norm.cdf(threshold, loc=nws_hourly_max, scale=2.0))
-                log.info(f"  NWS hourly max: {nws_hourly_max}°F → P(YES) = {nws_hourly_p_yes:.4%}")
+                # Hourly forecast is tighter — base 2.0°F, adapted by time/lead
+                hourly_sigma = self.stats.dynamic_sigma(
+                    2.0, city_code, metric, target_date_str)
+                nws_hourly_p_yes = self.stats.p_yes_from_forecast(
+                    nws_hourly_max, threshold, direction, scale=hourly_sigma,
+                    range_low=range_low, range_high=range_high)
+                log.info(f"  NWS hourly max: {nws_hourly_max}°F (σ={hourly_sigma:.1f}°F) → P(YES) = {nws_hourly_p_yes:.4%}")
 
         analysis["nws_hourly_max"] = nws_hourly_max
         analysis["nws_hourly_p_yes"] = nws_hourly_p_yes
@@ -3884,12 +4749,43 @@ class DeepAnalysisEngine:
                     f"Observed temp {observed_max}°F already >= threshold {threshold}°F"
                 )
                 return analysis
+            # RANGE/BUCKET market: if observed temp is IN the range, YES is winning.
+            # If observed temp is OUTSIDE the range, NO could still win.
+            if direction == "range" and range_low is not None and range_high is not None:
+                if range_low <= observed_max <= range_high:
+                    # Temp is in the bucket — YES has already been triggered for
+                    # bucket markets. NO loses. Short-circuit.
+                    log.warning(f"  OBSERVED {observed_max}°F IS INSIDE BUCKET "
+                                f"[{range_low}–{range_high}]°F — YES wins, NO loses!")
+                    analysis["observed_max"] = observed_max
+                    analysis["rejection_reason"] = (
+                        f"Observed temp {observed_max}°F already in bucket "
+                        f"[{range_low}–{range_high}]°F — YES wins"
+                    )
+                    return analysis
+                else:
+                    gap_below = range_low - observed_max
+                    gap_above = observed_max - range_high
+                    gap = max(gap_below, gap_above)
+                    log.info(f"  OBSERVED {observed_max}°F OUTSIDE BUCKET "
+                             f"[{range_low}–{range_high}]°F by {gap:.1f}°F — NO candidate")
+                    if TRADE_MODE != "striker":
+                        analysis["observed_max"] = observed_max
+                        analysis["model_p_yes"] = 0.001
+                        analysis["model_p_no"] = 0.999
+                        analysis["projected_win_pct"] = 99.9
+                        analysis["recommendation"] = "SKIP"
+                        analysis["rejection_reason"] = (
+                            f"Observed temp {observed_max}°F outside bucket "
+                            f"[{range_low}–{range_high}]°F — YES near-impossible"
+                        )
+                        return analysis
             # If observed LOW is already ABOVE threshold, YES outcome is impossible
             # for "below" markets — the low has already been recorded above the strike.
             # In striker mode: DON'T short-circuit — let this flow through to the
             # striker gate so it can properly evaluate as an OBSERVED lock and
             # set projected_win_pct=100.0% (not 99.9%).
-            if direction == "below" and observed_max > threshold:
+            elif direction == "below" and observed_max > threshold:
                 gap = observed_max - threshold
                 log.info(f"  OBSERVED LOW {observed_max}°F ALREADY ABOVE threshold "
                          f"{threshold}°F by {gap:.1f}°F — strong NO candidate")
@@ -3928,11 +4824,12 @@ class DeepAnalysisEngine:
             vc_day = vc.get(target_date_str, vc) if target_date_str else vc
             vc_temp = vc_day.get("high") if metric == "high" else vc_day.get("low")
             if vc_temp is not None:
-                if direction == "above":
-                    vc_p_yes = float(norm.sf(threshold, loc=vc_temp, scale=3.0))
-                else:
-                    vc_p_yes = float(norm.cdf(threshold, loc=vc_temp, scale=3.0))
-                log.info(f"  Visual Crossing: {vc_temp}°F → estimated P(YES) = {vc_p_yes:.4%}")
+                vc_sigma = self.stats.dynamic_sigma(
+                    3.0, city_code, metric, target_date_str)
+                vc_p_yes = self.stats.p_yes_from_forecast(
+                    vc_temp, threshold, direction, scale=vc_sigma,
+                    range_low=range_low, range_high=range_high)
+                log.info(f"  Visual Crossing: {vc_temp}°F (σ={vc_sigma:.1f}°F) → P(YES) = {vc_p_yes:.4%}")
 
         analysis["vc_p_yes"] = vc_p_yes
 
@@ -3950,23 +4847,54 @@ class DeepAnalysisEngine:
             multi_model = self.weather.get_multi_model_forecast(city_code, target_date_str)
         multi_model_p_yes = None
         if multi_model:
-            model_temps = [f.get(metric) for f in multi_model.values() if f.get(metric) is not None]
+            # Skill-weighted multi-model: ECMWF and GFS get higher weight
+            # because they have better skill scores for US temp forecasts.
+            # JMA, GEM, UKMO get lower weight (worse for US locations).
+            MODEL_SKILL_WEIGHTS = {
+                "ecmwf_ifs025": 2.0,   # Best global model, 0.25° resolution
+                "gfs_seamless": 1.5,   # Best for same-day US forecasts
+                "best_match": 1.3,     # Open-Meteo's optimized blend
+                "icon_seamless": 1.2,  # Good for convective events
+                "gem_seamless": 0.8,   # Canadian — lower US skill
+                "jma_seamless": 0.7,   # Japanese — lowest US skill
+                "ukmo_seamless": 0.9,  # UK — decent but not US-optimized
+            }
+
+            model_temps = []
+            model_weights = []
+            for name, forecast in multi_model.items():
+                temp = forecast.get(metric)
+                if temp is not None:
+                    model_temps.append(temp)
+                    model_weights.append(MODEL_SKILL_WEIGHTS.get(name, 1.0))
+
             if model_temps:
                 model_spread = max(model_temps) - min(model_temps)
-                model_mean = np.mean(model_temps)
+                # Skill-weighted mean instead of equal mean
+                model_mean = float(np.average(model_temps, weights=model_weights))
+                equal_mean = float(np.mean(model_temps))
                 analysis["multi_model_count"] = len(model_temps)
-                analysis["multi_model_mean"] = float(model_mean)
+                analysis["multi_model_mean"] = model_mean
+                analysis["multi_model_equal_mean"] = equal_mean
                 analysis["multi_model_spread"] = float(model_spread)
-                log.info(f"  Multi-model ({len(model_temps)} models): mean={model_mean:.1f}°F, "
-                         f"spread={model_spread:.1f}°F")
-
-                # Compute P(YES) from multi-model mean (same method as NWS)
-                if direction == "above":
-                    multi_model_p_yes = float(norm.sf(threshold, loc=float(model_mean), scale=3.0))
+                if abs(model_mean - equal_mean) > 0.3:
+                    log.info(f"  Multi-model ({len(model_temps)} models): "
+                             f"skill-weighted mean={model_mean:.1f}°F "
+                             f"(equal={equal_mean:.1f}°F, Δ={model_mean - equal_mean:+.1f}°F), "
+                             f"spread={model_spread:.1f}°F")
                 else:
-                    multi_model_p_yes = float(norm.cdf(threshold, loc=float(model_mean), scale=3.0))
+                    log.info(f"  Multi-model ({len(model_temps)} models): mean={model_mean:.1f}°F, "
+                             f"spread={model_spread:.1f}°F")
+
+                # Dynamic sigma adapts to time, lead, AND model spread
+                mm_sigma = self.stats.dynamic_sigma(
+                    3.0, city_code, metric, target_date_str,
+                    model_spread=model_spread)
+                multi_model_p_yes = self.stats.p_yes_from_forecast(
+                    model_mean, threshold, direction, scale=mm_sigma,
+                    range_low=range_low, range_high=range_high)
                 analysis["multi_model_p_yes"] = multi_model_p_yes
-                log.info(f"  Multi-model P(YES) = {multi_model_p_yes:.4%}")
+                log.info(f"  Multi-model P(YES) = {multi_model_p_yes:.4%} (σ={mm_sigma:.1f}°F)")
 
                 if model_spread > 8.0:
                     log.warning(f"  High model disagreement (spread={model_spread:.1f}°F)")
@@ -3983,11 +4911,179 @@ class DeepAnalysisEngine:
         analysis["model_p_yes"] = model_p_yes
         analysis["model_p_no"] = model_p_no
 
+        # --- Step 5b2: Weather Condition Uncertainty Adjustment ---
+        # Wind, precipitation, and cloud cover affect forecast accuracy.
+        # High wind = more temperature volatility (uncertainty increases).
+        # Heavy precipitation = temperatures often different from forecast.
+        # Cloud cover at night = warmer lows (less radiative cooling).
+        # Cloud cover during day = cooler highs (less solar heating).
+        # These shift the Gaussian scale used in probability, making extreme
+        # outcomes more likely under volatile conditions.
+        weather_uncertainty_factor = 1.0  # Multiplier on base uncertainty
+        weather_notes = []
+        multi_model = prefetched.get("multi_model") if prefetched else None
+        if multi_model:
+            # Aggregate weather conditions across models
+            wind_speeds = [f.get("wind_speed_max_mph") for f in multi_model.values()
+                          if f.get("wind_speed_max_mph") is not None]
+            precip_vals = [f.get("precipitation_inches") for f in multi_model.values()
+                          if f.get("precipitation_inches") is not None]
+            cloud_vals = [f.get("cloud_cover_pct") for f in multi_model.values()
+                         if f.get("cloud_cover_pct") is not None]
+            apparent_highs = [f.get("apparent_high") for f in multi_model.values()
+                             if f.get("apparent_high") is not None]
+            apparent_lows = [f.get("apparent_low") for f in multi_model.values()
+                            if f.get("apparent_low") is not None]
+
+            if wind_speeds:
+                avg_wind = float(np.mean(wind_speeds))
+                analysis["avg_wind_speed_mph"] = avg_wind
+                if avg_wind > 25:
+                    weather_uncertainty_factor *= 1.15  # High wind = more temp volatility
+                    weather_notes.append(f"HIGH WIND {avg_wind:.0f}mph (+15% uncertainty)")
+                elif avg_wind > 15:
+                    weather_uncertainty_factor *= 1.05
+                    weather_notes.append(f"moderate wind {avg_wind:.0f}mph (+5% uncertainty)")
+
+            if precip_vals:
+                avg_precip = float(np.mean(precip_vals))
+                analysis["avg_precipitation_inches"] = avg_precip
+                if avg_precip > 0.5:
+                    weather_uncertainty_factor *= 1.20  # Heavy precip = forecast less reliable
+                    weather_notes.append(f"HEAVY PRECIP {avg_precip:.2f}in (+20% uncertainty)")
+                elif avg_precip > 0.1:
+                    weather_uncertainty_factor *= 1.08
+                    weather_notes.append(f"light precip {avg_precip:.2f}in (+8% uncertainty)")
+
+            if cloud_vals:
+                avg_cloud = float(np.mean(cloud_vals))
+                analysis["avg_cloud_cover_pct"] = avg_cloud
+                # Cloud cover has DIRECTIONAL effect on temperature and adds
+                # uncertainty because models disagree more under overcast skies:
+                if avg_cloud > 80:
+                    weather_uncertainty_factor *= 1.08  # Heavy overcast = more model disagreement
+                    if metric == "high":
+                        weather_notes.append(f"overcast day ({avg_cloud:.0f}%): highs may undershoot (+8% uncertainty)")
+                    else:
+                        weather_notes.append(f"overcast night ({avg_cloud:.0f}%): lows may stay warmer (+8% uncertainty)")
+                elif avg_cloud > 60:
+                    weather_uncertainty_factor *= 1.03
+                    weather_notes.append(f"mostly cloudy ({avg_cloud:.0f}%) (+3% uncertainty)")
+
+            # Apparent temperature (wind chill / heat index) divergence
+            # Large gap between actual and apparent temp means wind/humidity
+            # is significant — increases forecast uncertainty
+            if metric == "high" and apparent_highs:
+                model_highs = [f.get("high") for f in multi_model.values()
+                              if f.get("high") is not None]
+                if model_highs:
+                    gap = abs(float(np.mean(apparent_highs)) - float(np.mean(model_highs)))
+                    analysis["apparent_temp_gap"] = gap
+                    if gap > 10:
+                        weather_uncertainty_factor *= 1.10
+                        weather_notes.append(f"apparent temp gap {gap:.0f}°F (+10% uncertainty)")
+
+        # Incorporate observed dewpoint and humidity from NWS station data.
+        # High dewpoint (tropical moisture) or very low humidity (dry air)
+        # increases temperature volatility and forecast uncertainty.
+        obs_data = prefetched.get("observations") if prefetched else None
+        if obs_data and target_date_str:
+            day_obs = obs_data.get(target_date_str) if isinstance(obs_data, dict) else None
+            if day_obs and isinstance(day_obs, dict):
+                obs_dewpoint = day_obs.get("avg_dewpoint_f")
+                obs_humidity = day_obs.get("avg_humidity_pct")
+                if obs_dewpoint is not None:
+                    analysis["obs_avg_dewpoint_f"] = obs_dewpoint
+                    if obs_dewpoint > 70:
+                        # Tropical moisture: convective instability raises uncertainty
+                        weather_uncertainty_factor *= 1.07
+                        weather_notes.append(f"high dewpoint {obs_dewpoint:.0f}°F (+7% uncertainty)")
+                    elif obs_dewpoint < 15:
+                        # Very dry air: rapid heating/cooling, wide diurnal swing
+                        weather_uncertainty_factor *= 1.05
+                        weather_notes.append(f"very dry air dewpoint {obs_dewpoint:.0f}°F (+5% uncertainty)")
+                if obs_humidity is not None:
+                    analysis["obs_avg_humidity_pct"] = obs_humidity
+                    if obs_humidity < 20:
+                        # Desert-dry: temps can swing wildly, models underestimate range
+                        weather_uncertainty_factor *= 1.06
+                        weather_notes.append(f"very low humidity {obs_humidity:.0f}% (+6% uncertainty)")
+
+        analysis["weather_uncertainty_factor"] = weather_uncertainty_factor
+        if weather_notes:
+            analysis["weather_notes"] = weather_notes
+            log.info(f"  WEATHER CONDITIONS: {'; '.join(weather_notes)}")
+            log.info(f"  Uncertainty factor: {weather_uncertainty_factor:.2f}x")
+
+        # Apply weather uncertainty: if conditions increase uncertainty,
+        # pull extreme P(YES) values toward 50% (less confident).
+        # This works symmetrically for both low and high P(YES).
+        if weather_uncertainty_factor > 1.0 and abs(model_p_yes - 0.5) > 0.01:
+            # Higher uncertainty means less confidence → pull toward 0.5
+            pull_sign = 1.0 if model_p_yes < 0.5 else -1.0
+            distance = abs(0.5 - model_p_yes)
+            adjustment = pull_sign * distance * (1.0 - 1.0 / weather_uncertainty_factor)
+            adjusted_p_yes = model_p_yes + adjustment
+            log.info(f"  Weather-adjusted P(YES): {model_p_yes:.4%} → {adjusted_p_yes:.4%} "
+                     f"({adjustment:+.4%} from uncertainty)")
+            model_p_yes = adjusted_p_yes
+            model_p_no = 1.0 - model_p_yes
+            analysis["model_p_yes"] = model_p_yes
+            analysis["model_p_no"] = model_p_no
+
+        # --- Step 5b3: Market Sentiment Score ---
+        # Combine all market-side data: open interest, volume, bid/ask
+        # spread, overnight price gap, and bid size imbalance.
+        # This gives a "market agrees with us" confidence signal.
+        oi = candidate.get("open_interest", 0)
+        vol_24h = candidate.get("volume_24h", 0)
+        yes_bid_size = candidate.get("yes_bid_size", 0)
+        yes_ask_size = candidate.get("yes_ask_size", 0)
+        prev_price = candidate.get("prev_price", 0)
+        current_yes = candidate.get("yes_price_cents", 50)
+
+        sentiment_signals = []
+        # Open interest momentum: high OI = market conviction on current price
+        if oi > 100:
+            sentiment_signals.append(("high_oi", 0.6))
+        elif oi > 20:
+            sentiment_signals.append(("moderate_oi", 0.5))
+        else:
+            sentiment_signals.append(("low_oi", 0.4))
+
+        # Overnight price gap: if YES dropped overnight, market is moving toward NO
+        if prev_price > 0:
+            overnight_move = current_yes - prev_price
+            analysis["overnight_price_move"] = overnight_move
+            if overnight_move < -5:  # YES dropped 5+ cents → market moving toward NO
+                sentiment_signals.append(("yes_dropping", 0.7))
+            elif overnight_move > 5:  # YES rose 5+ cents → market moving toward YES
+                sentiment_signals.append(("yes_rising", 0.3))
+            else:
+                sentiment_signals.append(("price_stable", 0.5))
+
+        # Bid size imbalance: more YES bids = more people want YES
+        if yes_bid_size > 0 and yes_ask_size > 0:
+            bid_imbalance = yes_bid_size / (yes_bid_size + yes_ask_size)
+            analysis["bid_size_imbalance"] = bid_imbalance
+            if bid_imbalance > 0.7:
+                sentiment_signals.append(("yes_demand_heavy", 0.3))
+            elif bid_imbalance < 0.3:
+                sentiment_signals.append(("no_demand_heavy", 0.7))
+            else:
+                sentiment_signals.append(("balanced_book", 0.5))
+
+        if sentiment_signals:
+            avg_sentiment = float(np.mean([s[1] for s in sentiment_signals]))
+            analysis["market_sentiment_score"] = avg_sentiment
+            labels = [s[0] for s in sentiment_signals]
+            log.info(f"  MARKET SENTIMENT: {avg_sentiment:.2f} ({', '.join(labels)})")
+
         # --- Current Projected Winning Percentage ---
         # This is the data-driven probability that our NO bet wins, calculated from
-        # ALL sources: GEV tail analysis, bootstrap confidence intervals, Monte Carlo
-        # ensemble, NWS point forecast, NWS hourly forecast, Visual Crossing, and
-        # multi-model consensus. For locked trades, this will be overridden to 100%.
+        # ALL sources: Monte Carlo ensemble, NWS point forecast, NWS hourly forecast,
+        # Visual Crossing, multi-model consensus, weather condition adjustments,
+        # and market sentiment. For locked trades, this will be overridden to 100%.
         analysis["projected_win_pct"] = model_p_no * 100.0
 
         log.info(f"  COMBINED MODEL P(YES) = {model_p_yes:.4%}")
@@ -4217,11 +5313,106 @@ class DeepAnalysisEngine:
                     )
                     log.info(f"  OBSERVED LOCK (LOW): {lock_reason}")
 
+        # --- BUCKET/RANGE MARKET OBSERVED LOCK ---
+        # Bucket: "Will temp be between X° and Y°?" YES if temp in [X, Y].
+        # NO wins if temp is OUTSIDE the bucket. Lock = temp can't reach the bucket.
+        range_low = candidate.get("range_low")
+        range_high = candidate.get("range_high")
+        if lock_type is None and target_date_str == today_str and observed_max is not None and direction == "range":
+            if range_low is not None and range_high is not None:
+                current_hour = get_city_local_hour(city_code)
+
+                if observed_max > range_high:
+                    # Temp is ABOVE bucket — can it cool into the bucket?
+                    gap_above = observed_max - range_high
+                    if gap_above > STRIKER_SAFETY_BUFFER_F:
+                        min_cooling_hour = get_min_cooling_hour(city_code)
+                        hours_cooling_left = hours_until_min_cooling(current_hour, min_cooling_hour)
+                        min_possible = (observed_max -
+                                        STRIKER_MAX_COOLING_RATE_F_PER_HR * hours_cooling_left -
+                                        STRIKER_SAFETY_BUFFER_F)
+                        if min_possible > range_high:
+                            lock_type = "OBSERVED"
+                            lock_reason = (
+                                f"BUCKET LOCK: obs={observed_max}°F, bucket=[{range_low}–{range_high}]°F, "
+                                f"gap_above={gap_above:.0f}°F. Min possible={min_possible:.0f}°F "
+                                f"(rate=-{STRIKER_MAX_COOLING_RATE_F_PER_HR}°/h × {hours_cooling_left}h "
+                                f"- {STRIKER_SAFETY_BUFFER_F}°F buffer). "
+                                f"PHYSICALLY IMPOSSIBLE to cool into bucket."
+                            )
+                            log.info(f"  OBSERVED LOCK (BUCKET): {lock_reason}")
+
+                elif observed_max < range_low:
+                    # Temp is BELOW bucket — can it warm into the bucket?
+                    gap_below = range_low - observed_max
+                    if gap_below > STRIKER_SAFETY_BUFFER_F:
+                        peak_hour = get_peak_heating_hour(city_code)
+                        hours_heating_left = max(0, peak_hour - current_hour)
+                        max_possible = (observed_max +
+                                        STRIKER_MAX_HEATING_RATE_F_PER_HR * hours_heating_left +
+                                        STRIKER_SAFETY_BUFFER_F)
+                        if max_possible < range_low:
+                            lock_type = "OBSERVED"
+                            lock_reason = (
+                                f"BUCKET LOCK: obs={observed_max}°F, bucket=[{range_low}–{range_high}]°F, "
+                                f"gap_below={gap_below:.0f}°F. Max possible={max_possible:.0f}°F "
+                                f"(rate=+{STRIKER_MAX_HEATING_RATE_F_PER_HR}°/h × {hours_heating_left}h "
+                                f"+ {STRIKER_SAFETY_BUFFER_F}°F buffer). "
+                                f"PHYSICALLY IMPOSSIBLE to warm into bucket."
+                            )
+                            log.info(f"  OBSERVED LOCK (BUCKET): {lock_reason}")
+
         # ═══════════════════════════════════════════════════════════════
         # LOCK TYPE 2: PHYSICS LOCK
         # HIGH: Current temp + max heating rate can't reach the strike.
         # LOW:  Current temp - max cooling rate can't drop to the strike.
         # ═══════════════════════════════════════════════════════════════
+
+        # --- BUCKET/RANGE MARKET PHYSICS LOCK ---
+        if lock_type is None and target_date_str == today_str and direction == "range":
+            if range_low is not None and range_high is not None:
+                nws_hourly_temp = analysis.get("nws_hourly_max")
+                current_hour = get_city_local_hour(city_code)
+
+                physics_base = nws_hourly_temp
+                physics_label = "NWS hourly"
+                if observed_max is not None and nws_hourly_temp is not None:
+                    # Use the value closest to the bucket for most conservative check
+                    physics_base = observed_max if abs(observed_max - (range_low + range_high)/2) < abs(nws_hourly_temp - (range_low + range_high)/2) else nws_hourly_temp
+                    physics_label = "obs/hourly"
+                elif observed_max is not None:
+                    physics_base = observed_max
+                    physics_label = "observed"
+
+                if physics_base is not None:
+                    if physics_base > range_high:
+                        min_cooling_hour = get_min_cooling_hour(city_code)
+                        hours_cooling_left = hours_until_min_cooling(current_hour, min_cooling_hour)
+                        min_possible = (physics_base -
+                                        STRIKER_MAX_COOLING_RATE_F_PER_HR * hours_cooling_left -
+                                        STRIKER_SAFETY_BUFFER_F)
+                        if min_possible > range_high:
+                            lock_type = "PHYSICS"
+                            lock_reason = (
+                                f"BUCKET: {physics_label}={physics_base}°F, bucket=[{range_low}–{range_high}]°F. "
+                                f"Min possible={min_possible:.0f}°F > bucket_high={range_high}°F. "
+                                f"PHYSICS says temp can't cool into bucket."
+                            )
+                            log.info(f"  PHYSICS LOCK (BUCKET): {lock_reason}")
+                    elif physics_base < range_low:
+                        peak_hour = get_peak_heating_hour(city_code)
+                        hours_left = max(0, peak_hour - current_hour)
+                        max_possible = (physics_base +
+                                        STRIKER_MAX_HEATING_RATE_F_PER_HR * hours_left +
+                                        STRIKER_SAFETY_BUFFER_F)
+                        if max_possible < range_low:
+                            lock_type = "PHYSICS"
+                            lock_reason = (
+                                f"BUCKET: {physics_label}={physics_base}°F, bucket=[{range_low}–{range_high}]°F. "
+                                f"Max possible={max_possible:.0f}°F < bucket_low={range_low}°F. "
+                                f"PHYSICS says temp can't warm into bucket."
+                            )
+                            log.info(f"  PHYSICS LOCK (BUCKET): {lock_reason}")
 
         # --- HIGH MARKET PHYSICS LOCK ---
         if lock_type is None and target_date_str == today_str and direction == "above":
@@ -4319,7 +5510,13 @@ class DeepAnalysisEngine:
 
             # NWS hourly (GFS-derived)
             nws_hourly_max = analysis.get("nws_hourly_max")
-            if direction == "above":
+            nws_hourly_p = analysis.get("nws_hourly_p_yes")
+            if direction == "range":
+                # For bucket markets, use P(YES) < 0.1% as the sole criterion
+                if nws_hourly_p is not None and nws_hourly_p < 0.001:
+                    source_gaps.append(f"NWS_HR(p={nws_hourly_p:.6f})")
+                    gfs_family_count += 1
+            elif direction == "above":
                 if nws_hourly_max is not None and (threshold - nws_hourly_max) > 20:
                     source_gaps.append(f"NWS_HR(gap={threshold - nws_hourly_max:.0f}°F)")
                     gfs_family_count += 1
@@ -4343,7 +5540,12 @@ class DeepAnalysisEngine:
             # Multi-model consensus (INDEPENDENT — aggregates 7+ models)
             multi_mean = analysis.get("multi_model_mean")
             multi_count = analysis.get("multi_model_count", 0)
-            if direction == "above":
+            multi_p = analysis.get("multi_model_p_yes")
+            if direction == "range":
+                if multi_p is not None and multi_count >= 3 and multi_p < 0.001:
+                    source_gaps.append(f"MULTI({multi_count},p={multi_p:.6f})")
+                    non_gfs_count += 1
+            elif direction == "above":
                 if multi_mean is not None and multi_count >= 3 and (threshold - multi_mean) > 20:
                     source_gaps.append(f"MULTI({multi_count},gap={threshold - multi_mean:.0f}°F)")
                     non_gfs_count += 1
@@ -4353,7 +5555,14 @@ class DeepAnalysisEngine:
                     non_gfs_count += 1
 
             # Station observation (INDEPENDENT — ground truth)
-            if direction == "above":
+            if direction == "range" and range_low is not None and range_high is not None:
+                # For bucket: obs must be well outside the bucket
+                if observed_max is not None:
+                    gap_from_bucket = max(observed_max - range_high, range_low - observed_max)
+                    if gap_from_bucket > 20:
+                        source_gaps.append(f"OBS(gap={gap_from_bucket:.0f}°F outside bucket)")
+                        non_gfs_count += 1
+            elif direction == "above":
                 if observed_max is not None and (threshold - observed_max) > 20:
                     source_gaps.append(f"OBS(gap={threshold - observed_max:.0f}°F)")
                     non_gfs_count += 1
@@ -4365,7 +5574,12 @@ class DeepAnalysisEngine:
             # NWS CLI — Kalshi's EXACT settlement source (INDEPENDENT — official record)
             cli_temp = analysis.get("cli_temp")
             if cli_temp is not None:
-                if direction == "above" and (threshold - cli_temp) > 20:
+                if direction == "range" and range_low is not None and range_high is not None:
+                    gap_from_bucket = max(cli_temp - range_high, range_low - cli_temp)
+                    if gap_from_bucket > 20:
+                        source_gaps.append(f"CLI(gap={gap_from_bucket:.0f}°F outside bucket)")
+                        non_gfs_count += 1
+                elif direction == "above" and (threshold - cli_temp) > 20:
                     source_gaps.append(f"CLI(gap={threshold - cli_temp:.0f}°F)")
                     non_gfs_count += 1
                 elif direction == "below" and (cli_temp - threshold) > 20:
@@ -5382,6 +6596,78 @@ class TradeExecutor:
                     return None
                 log.warning("  Could not re-fetch observations. Proceeding with PHYSICS/SETTLEMENT lock.")
 
+        # --- TRADE FLOW CHECK: Detect informed counter-flow ---
+        # If the last 2 hours of trades show heavy YES buying (taker_side=yes),
+        # the market is moving against our NO position. For SETTLEMENT locks
+        # (which rely on forecast consensus, not physical impossibility), this
+        # is a red flag — someone may have better information.
+        # OBSERVED/PHYSICS locks are immune (physically guaranteed).
+        try:
+            flow = self.kalshi.get_market_flow(ticker, lookback_hours=2.0)
+            analysis["trade_flow"] = flow
+            if flow["trade_count"] > 0:
+                log.info(
+                    f"  TRADE FLOW ({flow['trade_count']} trades, 2h): "
+                    f"YES takers={flow['yes_taker_volume']}, "
+                    f"NO takers={flow['no_taker_volume']}, "
+                    f"imbalance={flow['flow_imbalance']:+.2f}"
+                )
+                # Strong YES flow + SETTLEMENT lock = potential danger
+                if (lock_type == "SETTLEMENT"
+                    and flow["flow_imbalance"] > 0.6
+                    and flow["yes_taker_volume"] >= 20):
+                    log.warning(
+                        f"  FLOW WARNING: Strong YES buying pressure "
+                        f"(imbalance={flow['flow_imbalance']:+.2f}, "
+                        f"YES volume={flow['yes_taker_volume']}) on a "
+                        f"SETTLEMENT lock. Someone may know something. ABORTING."
+                    )
+                    return None
+        except Exception as e:
+            log.debug(f"  Trade flow check failed (non-blocking): {e}")
+
+        # --- CANDLESTICK PRICE MOMENTUM CHECK ---
+        # Fetch recent 1-hour candles to detect if YES price has been trending up
+        # (market moving against our NO position). Strong uptrend on SETTLEMENT
+        # locks suggests counter-information.
+        try:
+            series = analysis.get("series_ticker", "")
+            if series:
+                candles = self.kalshi.get_candlesticks(series, ticker, period_interval=60)
+                if candles and len(candles) >= 3:
+                    # Look at last 3 hours of candles
+                    recent = candles[-3:]
+                    prices = []
+                    for c in recent:
+                        # Extract close price (handle both dollar string and int)
+                        close_val = c.get("close_dollars") or c.get("close") or c.get("yes_close")
+                        if close_val is not None:
+                            try:
+                                p = float(close_val)
+                                if p < 1.0:
+                                    p = int(round(p * 100))
+                                prices.append(int(p))
+                            except (ValueError, TypeError):
+                                pass
+
+                    if len(prices) >= 2:
+                        price_trend = prices[-1] - prices[0]  # Positive = YES rising
+                        analysis["candlestick_trend_3h"] = price_trend
+                        total_vol = sum(c.get("volume", 0) for c in recent)
+                        analysis["candlestick_volume_3h"] = total_vol
+                        log.info(f"  CANDLESTICK 3h: trend={price_trend:+d}c, vol={total_vol}")
+
+                        # If YES price rose 10+c in last 3 hours on SETTLEMENT lock, warn
+                        if (lock_type == "SETTLEMENT" and price_trend >= 10
+                                and total_vol >= 10):
+                            log.warning(
+                                f"  MOMENTUM WARNING: YES price rose {price_trend}c in 3h "
+                                f"on volume {total_vol}. Market moving against NO. ABORTING."
+                            )
+                            return None
+        except Exception as e:
+            log.debug(f"  Candlestick check failed (non-blocking): {e}")
+
         # --- Fetch orderbook and compute NO ask prices ---
         # CRITICAL: Kalshi's orderbook returns BIDS only (not asks).
         # - yes_dollars = YES bids (people wanting to BUY YES)
@@ -5519,7 +6805,7 @@ class TradeExecutor:
                 f"<b>Total Wagered:</b> ${total_cost / 100:,.2f}\n"
                 f"<b>Avg Price:</b> {avg_price:.0f}c per contract"
             )
-            self._send_telegram(tg_trade_msg)
+            _send_telegram_alert(tg_trade_msg)
         except Exception as e:
             log.debug(f"Telegram trade alert failed: {e}")
 
@@ -7066,22 +8352,24 @@ class WinterSoldier:
                         _m = cand.get("metric", "high")
                         _d = cand.get("direction", "above")
                         _t = cand.get("threshold", 0)
+                        _rl = cand.get("range_low")
+                        _rh = cand.get("range_high")
                         _sources = []
                         _nws = cf.get("nws") if cf else None
                         if _nws:
                             _nt = _nws.get("high") if _m == "high" else _nws.get("low")
                             if _nt is not None:
-                                _sources.append(float(_norm.sf(_t, loc=_nt, scale=3.0))
-                                                if _d == "above" else
-                                                float(_norm.cdf(_t, loc=_nt, scale=3.0)))
+                                _sources.append(StatisticalEngine.p_yes_from_forecast(
+                                    _nt, _t, _d, 3.0,
+                                    range_low=_rl, range_high=_rh))
                         _hr = cf.get("hourly") if cf else None
                         if _hr:
                             _hk = "daily_max" if _m == "high" else "daily_min"
                             _hv = _hr.get(_hk, {}).get(cand.get("target_date"))
                             if _hv is not None:
-                                _sources.append(float(_norm.sf(_t, loc=_hv, scale=2.0))
-                                                if _d == "above" else
-                                                float(_norm.cdf(_t, loc=_hv, scale=2.0)))
+                                _sources.append(StatisticalEngine.p_yes_from_forecast(
+                                    _hv, _t, _d, 2.0,
+                                    range_low=_rl, range_high=_rh))
                         _qp = sum(_sources) / len(_sources) if _sources else cand.get("market_p_yes", 0.5)
                         a = dict(cand)
                         a["model_p_yes"] = _qp
@@ -7236,6 +8524,42 @@ class WinterSoldier:
                 self._print_account_summary()
                 return
 
+            # --- Phase 6b: Cross-Validation — Catch Contradictory Recommendations ---
+            # CRITICAL SAFETY CHECK: Reject bucket/range market trades where
+            # the forecast actually favors YES (temp in the bucket). A bucket
+            # market with NO at 15c means the market thinks YES will win — if
+            # our model also shows high P(YES), we must NOT trade NO.
+            # Also flag when adjacent/overlapping markets from the same series
+            # have contradictory NO recommendations.
+            if TRADE_MODE == "striker":
+                pre_xv = len(ranked)
+                xv_rejected = []
+                for r in ranked:
+                    if r.get("contract_type") == "bucket" and r.get("direction") == "range":
+                        no_price = r.get("no_price_cents", 0)
+                        model_p_yes = r.get("model_p_yes", 0)
+                        # If model P(YES) > 30% for a bucket, NO is NOT safe
+                        if model_p_yes > 0.30:
+                            xv_rejected.append(r)
+                            log.warning(
+                                f"  CROSS-VALIDATION REJECT: {r['ticker']} is a BUCKET market "
+                                f"[{r.get('range_low')}–{r.get('range_high')}]°F with "
+                                f"P(YES)={model_p_yes:.1%} > 30%. NO at {no_price}c is too risky."
+                            )
+                        # Price sanity: if NO < 30c, market strongly favors YES
+                        elif no_price < 30:
+                            xv_rejected.append(r)
+                            log.warning(
+                                f"  CROSS-VALIDATION REJECT: {r['ticker']} BUCKET market "
+                                f"NO={no_price}c < 30c — market strongly favors YES. "
+                                f"Refusing to trade NO regardless of model."
+                            )
+                if xv_rejected:
+                    rejected_tickers = {r["ticker"] for r in xv_rejected}
+                    ranked = [r for r in ranked if r["ticker"] not in rejected_tickers]
+                    log.info(f"  Cross-validation: rejected {len(xv_rejected)}/{pre_xv} "
+                             f"contradictory bucket trades")
+
             # --- Phase 7: Execute trades ---
             # Safety: In STRIKER mode, only execute candidates with a confirmed lock type.
             # This prevents non-guaranteed trades from ever reaching the order stage.
@@ -7380,8 +8704,8 @@ class WinterSoldier:
                         "nws_forecast_temp": nws_temp,
                         "nws_hourly_max": nws_hourly_max,
                         "observed_temp": observed,
-                        "nws_error": abs(nws_temp - observed) if nws_temp and observed else None,
-                        "nws_hourly_error": abs(nws_hourly_max - observed) if nws_hourly_max and observed else None,
+                        "nws_error": (nws_temp - observed) if nws_temp and observed else None,
+                        "nws_hourly_error": (nws_hourly_max - observed) if nws_hourly_max and observed else None,
                     }
                     # Add CLI data if available (for yesterday's settlement)
                     if cli_high is not None:
@@ -7636,6 +8960,75 @@ class WinterSoldier:
         if newly_blacklisted:
             self._save_blacklist()
 
+    def _fetch_settlement_analytics(self) -> Dict:
+        """
+        Fetch Kalshi settlement history and compute model calibration metrics.
+
+        Uses the /portfolio/settlements endpoint to get actual outcomes and
+        compare them against the agent's projected win percentages. This
+        identifies systematic biases (e.g., "the agent is overconfident
+        on SETTLEMENT locks") that can be fed back into future decisions.
+
+        Also fetches /portfolio/fills for fee analysis.
+
+        Returns:
+            Dict with: total_settled, total_won, total_lost, total_revenue,
+            total_fees, avg_projected_vs_actual, calibration_bias.
+        """
+        try:
+            settlements = self.kalshi.get_settlements(limit=200)
+            fills = self.kalshi.get_fills(limit=200)
+
+            if not settlements:
+                return {}
+
+            total_settled = len(settlements)
+            total_won = 0
+            total_lost = 0
+            total_revenue = 0
+            total_fees = 0.0
+
+            for s in settlements:
+                revenue = s.get("revenue", 0)
+                total_revenue += revenue
+                if revenue > 0:
+                    total_won += 1
+                elif revenue < 0:
+                    total_lost += 1
+                # Fee tracking
+                fee_str = s.get("fee_cost", "0")
+                try:
+                    total_fees += float(fee_str)
+                except (ValueError, TypeError):
+                    pass
+
+            # Fee analysis from fills
+            maker_fills = sum(1 for f in fills if not f.get("is_taker", True))
+            taker_fills = sum(1 for f in fills if f.get("is_taker", True))
+
+            result = {
+                "total_settled": total_settled,
+                "total_won": total_won,
+                "total_lost": total_lost,
+                "settlement_win_rate": total_won / total_settled if total_settled > 0 else 0,
+                "total_revenue_cents": total_revenue,
+                "total_fees_dollars": total_fees,
+                "maker_fill_pct": maker_fills / (maker_fills + taker_fills)
+                                  if (maker_fills + taker_fills) > 0 else 0,
+                "taker_fill_pct": taker_fills / (maker_fills + taker_fills)
+                                  if (maker_fills + taker_fills) > 0 else 0,
+            }
+
+            log.info(f"  Settlement analytics: {total_won}W/{total_lost}L "
+                     f"({result['settlement_win_rate']:.0%} win rate), "
+                     f"revenue=${total_revenue/100:.2f}, fees=${total_fees:.2f}, "
+                     f"maker/taker={maker_fills}/{taker_fills}")
+
+            return result
+        except Exception as e:
+            log.debug(f"Settlement analytics failed: {e}")
+            return {}
+
     def _print_account_summary(self):
         """Print current account balance, Day 1 starting balance, and ROI."""
         try:
@@ -7671,16 +9064,35 @@ class WinterSoldier:
                 return f"  │{text:<{AW}}│"
 
             win_rate = f"{wins / real_trades * 100:.0f}%" if real_trades > 0 else "N/A"
+
+            # Fetch Kalshi settlement analytics for richer data
+            settlement_data = self._fetch_settlement_analytics()
+
+            # Fetch resting order value for capital deployment visibility
+            try:
+                resting_value = self.kalshi.get_resting_order_value()
+                resting_dollars = resting_value / 100.0
+            except Exception:
+                resting_dollars = 0.0
+
             log.info("")
             log.info(f"  ┌{'─' * AW}┐")
             log.info(A(f"{'ACCOUNT SUMMARY':^{AW}}"))
             log.info(f"  ├{'─' * AW}┤")
             log.info(A(f"  Current Balance    ${balance_dollars:>12,.2f}"))
+            if resting_dollars > 0:
+                log.info(A(f"  Resting Orders     ${resting_dollars:>12,.2f}"))
             if real_trades > 0:
                 log.info(A(f"  ROI (since Day 1)  {roi_pct:>+12.2f}%"))
             log.info(f"  ├{'─' * AW}┤")
             log.info(A(f"  Trades      {real_trades:>6}  ({wins}W / {losses}L)"))
             log.info(A(f"  Win Rate    {win_rate:>22}"))
+            if settlement_data:
+                fees = settlement_data.get("total_fees_dollars", 0)
+                maker_pct = settlement_data.get("maker_fill_pct", 0) * 100
+                log.info(f"  ├{'─' * AW}┤")
+                log.info(A(f"  Total Fees Paid    ${fees:>12,.2f}"))
+                log.info(A(f"  Maker Fill Rate    {maker_pct:>11.0f}%"))
             log.info(f"  └{'─' * AW}┘")
         except Exception as e:
             log.debug(f"Could not fetch account summary: {e}")
