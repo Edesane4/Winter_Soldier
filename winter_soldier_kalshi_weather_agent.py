@@ -9558,12 +9558,22 @@ class WinterSoldier:
                     except Exception:
                         pass
 
-            # === INTELLIGENCE BRIEF — ALWAYS show top 5 candidates ===
-            # The brief is a visibility tool showing the agent's best analysis.
-            # ALL candidates with a projected win % are eligible for display,
-            # regardless of price or blacklist status. Filters only affect
-            # which candidates are EXECUTED, not which are DISPLAYED.
-            brief_candidates = [a for a in analyses if a.get("projected_win_pct") is not None]
+            # === INTELLIGENCE BRIEF — Show top 5 candidates ===
+            # Filter out future-date tickers until after 9 PM ET.
+            # Tomorrow's markets are watch targets only — showing them in the
+            # brief before 9 PM creates false confidence in non-executable trades.
+            today_str_brief = datetime.date.today().isoformat()
+            try:
+                et_hour = self.burst_scheduler.get_current_et().hour
+            except Exception:
+                et_hour = 12  # Default to daytime (hide future tickers)
+
+            if et_hour < 21:  # Before 9 PM ET: today only
+                brief_candidates = [a for a in analyses
+                                    if a.get("projected_win_pct") is not None
+                                    and a.get("target_date", today_str_brief) == today_str_brief]
+            else:  # 9 PM+ ET: show all including tomorrow
+                brief_candidates = [a for a in analyses if a.get("projected_win_pct") is not None]
             brief_candidates.sort(key=lambda x: -x.get("projected_win_pct", 0))
 
             # For execution filtering, track what was removed
