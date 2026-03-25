@@ -258,6 +258,21 @@ STOP_LOSS_ENABLED = os.getenv("STOP_LOSS_ENABLED", "1") == "1"                  
 STOP_LOSS_PCT = float(os.getenv("STOP_LOSS_PCT", "25.0"))                          # Sell if position down 25%+
 STOP_LOSS_LOCK_EXEMPT = os.getenv("STOP_LOSS_LOCK_EXEMPT", "1") == "1"             # Exempt LOCK tier (default YES)
 
+# --- Time-Gated Confidence (Forecast Uncertainty Decay) ---
+# NWS forecast error at different horizons for 2°F temperature buckets:
+#   2hr  out: ~1-2°F error → bucket confidence is real
+#   6hr  out: ~2-3°F error → bucket confidence somewhat inflated
+#   12hr out: ~3-4°F error → bucket confidence significantly inflated
+#   24hr out: ~4-6°F error → bucket confidence is fantasy
+#
+# STRONG/CONFIDENT tiers MUST NOT fire when time-to-settlement is too far out.
+# Only LOCK tiers (physics-proven) can fire at any time horizon.
+STRONG_MAX_HOURS_TO_SETTLEMENT = float(os.getenv("STRONG_MAX_HOURS", "8.0"))       # STRONG: max 8hrs to settlement
+CONFIDENT_MAX_HOURS_TO_SETTLEMENT = float(os.getenv("CONFIDENT_MAX_HOURS", "6.0")) # CONFIDENT: max 6hrs to settlement
+# Same-day requirement: STRONG/CONFIDENT only fire on same-day markets
+# where observed temperatures exist to anchor the forecast.
+REQUIRE_SAME_DAY_FOR_TIERS = os.getenv("REQUIRE_SAME_DAY_FOR_TIERS", "1") == "1"  # Default ON
+
 # --- City / Station Mapping ---
 # Maps city codes used in Kalshi tickers to NWS station IDs, coordinates, and names.
 # NWS stations are the settlement source for Kalshi weather markets.
@@ -5897,38 +5912,79 @@ class DeepAnalysisEngine:
         if lock_type is None:
             model_p_no = 1.0 - model_p_yes
 
-            # --- STRONG TIER: P(NO) >= 97%, 3+ corroborating sources ---
-            if model_p_no >= CONFIDENCE_TIER_STRONG_P_NO:
-                # Run corroboration check with STRONG-tier thresholds
-                strong_corr = self._count_corroborating_sources(
-                    analysis, candidate, threshold, direction, lock_type="STRONG"
-                )
-                if (strong_corr["count"] >= CONFIDENCE_TIER_STRONG_MIN_SOURCES
-                        and not strong_corr.get("contradictions")):
-                    lock_type = "STRONG"
-                    lock_reason = (
-                        f"STRONG TIER: Model P(NO)={model_p_no:.2%} >= {CONFIDENCE_TIER_STRONG_P_NO:.0%} "
-                        f"with {strong_corr['count']}/{CONFIDENCE_TIER_STRONG_MIN_SOURCES} sources "
-                        f"[{', '.join(strong_corr['names'])}]. "
-                        f"P(YES)={model_p_yes:.4%}. Strike {threshold}°F."
-                    )
-                    log.info(f"  STRONG LOCK: {lock_reason}")
+            # --- TIME-GATED CONFIDENCE ---
+            # STRONG/CONFIDENT tiers represent high-probability but NOT guaranteed
+            # outcomes. Forecast error grows with time horizon, so these tiers
+            # MUST only fire when settlement is close enough that the model
+            # probability reflects reality rather than an optimistic extrapolation.
+            #
+            # At 18-24hrs out, a 98% model P(NO) on a 2°F bucket is meaningless —
+            # NWS error alone spans 4-6°F, making the real probability ~60-80%.
+            # Restrict STRONG/CONFIDENT to short time horizons where observations
+            # anchor the forecast and error bars have collapsed.
+            hours_to_settle = analysis.get("time_to_settlement_hours", 24.0)
+            is_same_day = (target_date_str == today_str)
 
-            # --- CONFIDENT TIER: P(NO) >= 94%, 2+ corroborating sources ---
-            if lock_type is None and model_p_no >= CONFIDENCE_TIER_CONFIDENT_P_NO:
-                conf_corr = self._count_corroborating_sources(
-                    analysis, candidate, threshold, direction, lock_type="CONFIDENT"
+            # Gate: same-day requirement
+            tier_allowed = True
+            tier_block_reason = ""
+            if REQUIRE_SAME_DAY_FOR_TIERS and not is_same_day:
+                tier_allowed = False
+                tier_block_reason = (
+                    f"STRONG/CONFIDENT blocked: future-date market "
+                    f"(target={target_date_str}, today={today_str}). "
+                    f"Non-LOCK tiers require same-day markets with observed temps. "
+                    f"Only SETTLEMENT LOCK can fire on future dates."
                 )
-                if (conf_corr["count"] >= CONFIDENCE_TIER_CONFIDENT_MIN_SOURCES
-                        and not conf_corr.get("contradictions")):
-                    lock_type = "CONFIDENT"
-                    lock_reason = (
-                        f"CONFIDENT TIER: Model P(NO)={model_p_no:.2%} >= {CONFIDENCE_TIER_CONFIDENT_P_NO:.0%} "
-                        f"with {conf_corr['count']}/{CONFIDENCE_TIER_CONFIDENT_MIN_SOURCES} sources "
-                        f"[{', '.join(conf_corr['names'])}]. "
-                        f"P(YES)={model_p_yes:.4%}. Strike {threshold}°F."
+
+            # --- STRONG TIER: P(NO) >= 97%, 3+ sources, max 8hrs to settlement ---
+            if tier_allowed and model_p_no >= CONFIDENCE_TIER_STRONG_P_NO:
+                if hours_to_settle > STRONG_MAX_HOURS_TO_SETTLEMENT:
+                    log.info(f"  STRONG tier blocked: {hours_to_settle:.1f}h to settlement "
+                             f"> {STRONG_MAX_HOURS_TO_SETTLEMENT}h max. "
+                             f"Forecast error too high at this horizon.")
+                else:
+                    # Run corroboration check with STRONG-tier thresholds
+                    strong_corr = self._count_corroborating_sources(
+                        analysis, candidate, threshold, direction, lock_type="STRONG"
                     )
-                    log.info(f"  CONFIDENT LOCK: {lock_reason}")
+                    if (strong_corr["count"] >= CONFIDENCE_TIER_STRONG_MIN_SOURCES
+                            and not strong_corr.get("contradictions")):
+                        lock_type = "STRONG"
+                        lock_reason = (
+                            f"STRONG TIER: Model P(NO)={model_p_no:.2%} >= {CONFIDENCE_TIER_STRONG_P_NO:.0%} "
+                            f"with {strong_corr['count']}/{CONFIDENCE_TIER_STRONG_MIN_SOURCES} sources "
+                            f"[{', '.join(strong_corr['names'])}]. "
+                            f"P(YES)={model_p_yes:.4%}. Strike {threshold}°F. "
+                            f"Settlement in {hours_to_settle:.1f}h."
+                        )
+                        log.info(f"  STRONG LOCK: {lock_reason}")
+
+            # --- CONFIDENT TIER: P(NO) >= 94%, 2+ sources, max 6hrs to settlement ---
+            if lock_type is None and tier_allowed and model_p_no >= CONFIDENCE_TIER_CONFIDENT_P_NO:
+                if hours_to_settle > CONFIDENT_MAX_HOURS_TO_SETTLEMENT:
+                    log.info(f"  CONFIDENT tier blocked: {hours_to_settle:.1f}h to settlement "
+                             f"> {CONFIDENT_MAX_HOURS_TO_SETTLEMENT}h max. "
+                             f"Forecast error too high at this horizon.")
+                else:
+                    conf_corr = self._count_corroborating_sources(
+                        analysis, candidate, threshold, direction, lock_type="CONFIDENT"
+                    )
+                    if (conf_corr["count"] >= CONFIDENCE_TIER_CONFIDENT_MIN_SOURCES
+                            and not conf_corr.get("contradictions")):
+                        lock_type = "CONFIDENT"
+                        lock_reason = (
+                            f"CONFIDENT TIER: Model P(NO)={model_p_no:.2%} >= {CONFIDENCE_TIER_CONFIDENT_P_NO:.0%} "
+                            f"with {conf_corr['count']}/{CONFIDENCE_TIER_CONFIDENT_MIN_SOURCES} sources "
+                            f"[{', '.join(conf_corr['names'])}]. "
+                            f"P(YES)={model_p_yes:.4%}. Strike {threshold}°F. "
+                            f"Settlement in {hours_to_settle:.1f}h."
+                        )
+                        log.info(f"  CONFIDENT LOCK: {lock_reason}")
+
+            # Log if tier was blocked due to same-day requirement
+            if lock_type is None and not tier_allowed and tier_block_reason:
+                log.info(f"  {tier_block_reason}")
 
             # --- No tier qualified ---
             if lock_type is None:
