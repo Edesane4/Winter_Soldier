@@ -1573,11 +1573,18 @@ class KalshiAPIClient:
         """
         Get total value (in cents) of all resting (unfilled) limit orders.
 
+        Sums remaining_count * price for all resting orders.
+
         Returns:
             Total value in cents locked in resting orders.
         """
-        result = self._request("GET", "/portfolio/resting-order-total-value")
-        return result.get("resting_order_total_value", 0)
+        orders = self.get_orders(status="resting")
+        total = 0
+        for o in orders:
+            remaining = o.get("remaining_count", 0)
+            price = o.get("yes_price", 0) if o.get("side") == "yes" else o.get("no_price", 0)
+            total += remaining * price
+        return total
 
 
 
@@ -6311,19 +6318,28 @@ class DeepAnalysisEngine:
         # prediction that may be stale. When station data already shows the actual
         # temp (OBSERVED) or NWS hourly shows remaining-hours forecast (PHYSICS),
         # the daily forecast is superseded — don't let it veto a physical lock.
+        # Contradiction threshold: LOCK tiers use 10% (strict — must be guaranteed).
+        # STRONG/CONFIDENT tiers use 20% (probability-based — single source at 10-15%
+        # shouldn't veto when 3+ other sources agree at <2%). The NWS daily point
+        # forecast uses wide σ=3.3°F which inflates P(YES) near bucket boundaries;
+        # the NWS hourly (σ=2.2°F) is more precise and already checked separately.
+        contradiction_threshold = 0.20 if is_probability_tier else 0.10
+
         for src_name, src_p in [("NWS", nws_p), ("VC", vc_p), ("MC", mc_p)]:
-            if src_p is not None and src_p > 0.10:
+            if src_p is not None and src_p > contradiction_threshold:
                 # Skip MC default value — 0.5 means "no ensemble data", not a prediction
                 if src_name == "MC" and abs(src_p - 0.5) < 0.0001:
                     log.info(f"  MC P(YES)=50.00% is the no-data default — not counting as contradiction")
                     continue
-                # Skip NWS daily forecast for OBSERVED/PHYSICS locks — station
-                # observations and hourly forecasts are more authoritative than
-                # a daily point prediction that hasn't updated for time-of-day.
-                if src_name == "NWS" and is_physical_lock:
+                # Skip NWS daily forecast for physical locks AND probability tiers —
+                # the NWS hourly gridpoint forecast is more granular and authoritative.
+                # The daily forecast uses σ=3.3°F which inflates P(YES) near bucket
+                # boundaries (e.g., 10% when hourly shows 0.06%). Don't let the less
+                # precise source veto when the more precise source already confirmed.
+                if src_name == "NWS" and (is_physical_lock or is_probability_tier):
                     log.info(
-                        f"  NWS daily forecast P(YES)={src_p:.2%} skipped for {lock_type} lock — "
-                        f"station obs/hourly data supersedes daily forecast"
+                        f"  NWS daily forecast P(YES)={src_p:.2%} skipped for {lock_type} — "
+                        f"NWS hourly gridpoint is more authoritative"
                     )
                     continue
                 contradictions.append(f"{src_name}(p_yes={src_p:.2%})")
@@ -9009,6 +9025,20 @@ class WinterSoldier:
                 reanalyzed = non_quick + [r for r in reanalyzed_quick if r is not None]
                 top10 = reanalyzed
 
+                # CRITICAL: If re-analysis promoted any candidate to EXECUTE
+                # (e.g., STRONG/CONFIDENT tier detected during full analysis),
+                # inject it back into the main analyses list so it reaches
+                # rank_candidates() and actually gets traded.
+                for ra in reanalyzed:
+                    if (ra.get("recommendation") == "EXECUTE"
+                            and ra.get("brief_reanalyzed")
+                            and ra.get("ticker") not in {a.get("ticker") for a in analyses
+                                                          if a.get("recommendation") == "EXECUTE"}):
+                        analyses.append(ra)
+                        log.info(f"  BRIEF→EXECUTE: {ra.get('ticker')} promoted to execution "
+                                 f"({ra.get('confidence_tier', 'LOCK')} tier, "
+                                 f"win={ra.get('projected_win_pct', 0):.1f}%)")
+
             # Re-sort all 10 by win % after full analysis, then take top 5
             top10.sort(key=lambda x: -x.get("projected_win_pct", 0))
             top5 = top10[:5]
@@ -9038,11 +9068,22 @@ class WinterSoldier:
                             ls_reanalyzed[idx] = f.result()
                     # Replace quick-estimated long shots with full analysis
                     ls_quick_tickers = {c.get("ticker") for c in ls_quick}
+                    ls_full = [r for r in ls_reanalyzed if r is not None]
                     long_shots = ([ls for ls in long_shots
                                    if ls.get("ticker") not in ls_quick_tickers]
-                                  + [r for r in ls_reanalyzed if r is not None])
+                                  + ls_full)
                     long_shots.sort(key=lambda x: -x.get("projected_win_pct", 0))
                     long_shots = long_shots[:5]
+
+                    # Promote any long shots that qualified for execution during re-analysis
+                    for ls_ra in ls_full:
+                        if (ls_ra.get("recommendation") == "EXECUTE"
+                                and ls_ra.get("ticker") not in {a.get("ticker") for a in analyses
+                                                                  if a.get("recommendation") == "EXECUTE"}):
+                            analyses.append(ls_ra)
+                            log.info(f"  LONGSHOT→EXECUTE: {ls_ra.get('ticker')} promoted to execution "
+                                     f"({ls_ra.get('confidence_tier', 'LOCK')} tier, "
+                                     f"win={ls_ra.get('projected_win_pct', 0):.1f}%)")
 
             if top5 or long_shots:
                 self._display_intelligence_brief(top5, long_shots)
@@ -9465,8 +9506,11 @@ class WinterSoldier:
                 rec = cand.get("recommendation", "REJECT")
                 lock_type = cand.get("striker_lock_type", "")
 
-                if rec == "EXECUTE" and lock_type:
+                confidence_tier = cand.get("confidence_tier", "LOCK")
+                if rec == "EXECUTE" and lock_type and confidence_tier == "LOCK":
                     status = f">> {lock_type} LOCK"
+                elif rec == "EXECUTE" and lock_type and confidence_tier in ("STRONG", "CONFIDENT"):
+                    status = f">> {confidence_tier} TIER"
                 elif rec == "EXECUTE":
                     status = ">> EXECUTE"
                 else:
@@ -9529,9 +9573,12 @@ class WinterSoldier:
             title = f"  [{i+1}] {ticker} "
             log.info(f"  ║{title:─<{IW}}║")
 
-            # Badge
-            if rec == "EXECUTE" and lock_type:
+            # Badge — distinguish guaranteed LOCKs from probability-based tiers
+            confidence_tier = cand.get("confidence_tier", "LOCK")
+            if rec == "EXECUTE" and lock_type and confidence_tier == "LOCK":
                 log.info(L(f"  >> {lock_type} LOCK — GUARANTEED WIN <<"))
+            elif rec == "EXECUTE" and lock_type and confidence_tier in ("STRONG", "CONFIDENT"):
+                log.info(L(f"  >> {confidence_tier} TIER — {win_pct:.1f}% WIN <<"))
             elif is_quick:
                 log.info(L("  Quick Estimate"))
             else:
@@ -9621,7 +9668,11 @@ class WinterSoldier:
                 log.info(sep("─"))
                 log.info(L(f"  P(YES)={model_p_yes:.4%}  ->  P(NO)={model_p_no:.4%}  ->  Win={win_pct:.1f}%"))
                 if lock_type:
-                    log.info(L(f"  STRIKER {lock_type} LOCK  ->  Overridden to 100.00%"))
+                    confidence_tier = cand.get("confidence_tier", "LOCK")
+                    if confidence_tier == "LOCK":
+                        log.info(L(f"  STRIKER {lock_type} LOCK  ->  Overridden to 100.00%"))
+                    else:
+                        log.info(L(f"  STRIKER {confidence_tier} TIER ({lock_type})  ->  {win_pct:.2f}%"))
                 extras = []
                 if ev is not None:
                     extras.append(f"EV={ev:.4f}")
@@ -9654,18 +9705,21 @@ class WinterSoldier:
 
     def _fetch_settlement_analytics(self) -> Dict:
         """
-        Fetch Kalshi settlement history and compute model calibration metrics.
+        Fetch Kalshi settlement history and compute W/L and fee metrics.
 
-        Uses the /portfolio/settlements endpoint to get actual outcomes and
-        compare them against the agent's projected win percentages. This
-        identifies systematic biases (e.g., "the agent is overconfident
-        on SETTLEMENT locks") that can be fed back into future decisions.
+        Uses /portfolio/settlements for P&L per settled market and
+        /portfolio/fills for fee breakdowns.  Only counts settlements
+        that occurred AFTER the current Day-1 start date so that
+        FRESH_START resets are respected.
 
-        Also fetches /portfolio/fills for fee analysis.
+        Win/Loss definition (matches Kalshi):
+          +PnL  →  Win
+          −PnL  →  Loss
+          0 PnL with a position  →  Push (neither W nor L)
 
         Returns:
             Dict with: total_settled, total_won, total_lost, total_revenue,
-            total_fees, avg_projected_vs_actual, calibration_bias.
+            total_fees, settlement_win_rate, maker_fill_pct.
         """
         try:
             settlements = self.kalshi.get_settlements(limit=200)
@@ -9674,14 +9728,33 @@ class WinterSoldier:
             if not settlements:
                 return {}
 
-            total_settled = len(settlements)
+            # Only count settlements AFTER the current fresh-start date
+            # so FRESH_START=1 truly zeroes the W/L record.
+            starting = self.db.get_starting_balance()
+            start_date = starting["recorded_date"] if starting else None
+
+            total_settled = 0
             total_won = 0
             total_lost = 0
             total_revenue = 0
             total_fees = 0.0
 
             for s in settlements:
+                # Filter by date: skip settlements before the current Day 1
+                settled_time = s.get("settled_time", "") or ""
+                if start_date and settled_time:
+                    # settled_time is ISO format, start_date is YYYY-MM-DD
+                    if settled_time[:10] < start_date:
+                        continue
+
                 revenue = s.get("revenue", 0)
+                # Skip markets where we had no position
+                yes_count = s.get("yes_count_fp", 0) or 0
+                no_count = s.get("no_count_fp", 0) or 0
+                if yes_count == 0 and no_count == 0 and revenue == 0:
+                    continue
+
+                total_settled += 1
                 total_revenue += revenue
                 if revenue > 0:
                     total_won += 1
@@ -9694,9 +9767,17 @@ class WinterSoldier:
                 except (ValueError, TypeError):
                     pass
 
-            # Fee analysis from fills
-            maker_fills = sum(1 for f in fills if not f.get("is_taker", True))
-            taker_fills = sum(1 for f in fills if f.get("is_taker", True))
+            # Fee analysis from fills (also filtered by start date)
+            maker_fills = 0
+            taker_fills = 0
+            for f in fills:
+                fill_time = f.get("created_time", "") or ""
+                if start_date and fill_time and fill_time[:10] < start_date:
+                    continue
+                if f.get("is_taker", True):
+                    taker_fills += 1
+                else:
+                    maker_fills += 1
 
             result = {
                 "total_settled": total_settled,
@@ -9711,10 +9792,11 @@ class WinterSoldier:
                                   if (maker_fills + taker_fills) > 0 else 0,
             }
 
-            log.info(f"  Settlement analytics: {total_won}W/{total_lost}L "
-                     f"({result['settlement_win_rate']:.0%} win rate), "
-                     f"revenue=${total_revenue/100:.2f}, fees=${total_fees:.2f}, "
-                     f"maker/taker={maker_fills}/{taker_fills}")
+            if total_settled > 0:
+                log.info(f"  Settlement analytics: {total_won}W/{total_lost}L "
+                         f"({result['settlement_win_rate']:.0%} win rate), "
+                         f"revenue=${total_revenue/100:.2f}, fees=${total_fees:.2f}, "
+                         f"maker/taker={maker_fills}/{taker_fills}")
 
             return result
         except Exception as e:
@@ -9742,11 +9824,13 @@ class WinterSoldier:
             else:
                 roi_pct = 0.0
 
-            # Trade stats (only count actual wins/losses, exclude voids)
-            all_trades = self.db.get_all_resolved_trades()
-            wins = sum(1 for t in all_trades if t.get("resolved_outcome") == "win")
-            losses = sum(1 for t in all_trades if t.get("resolved_outcome") == "loss")
-            real_trades = wins + losses  # exclude voids from count
+            # W/L from Kalshi settlement P&L (source of truth):
+            # +PnL = Win, -PnL = Loss.  Filtered to current session (post FRESH_START).
+            settlement_data = self._fetch_settlement_analytics()
+
+            wins = settlement_data.get("total_won", 0)
+            losses = settlement_data.get("total_lost", 0)
+            real_trades = wins + losses
 
             AW = 42  # account summary inner width
 
@@ -9756,9 +9840,6 @@ class WinterSoldier:
                 return f"  │{text:<{AW}}│"
 
             win_rate = f"{wins / real_trades * 100:.0f}%" if real_trades > 0 else "N/A"
-
-            # Fetch Kalshi settlement analytics for richer data
-            settlement_data = self._fetch_settlement_analytics()
 
             # Fetch resting order value for capital deployment visibility
             try:
