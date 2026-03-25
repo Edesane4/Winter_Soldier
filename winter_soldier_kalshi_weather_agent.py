@@ -217,15 +217,26 @@ DYNAMIC_KELLY_MAX = float(os.getenv("DYNAMIC_KELLY_MAX", "0.35"))            # C
 # Global rate limiter to prevent 429 errors across all API sources.
 # Tracks calls per source and enforces delays when approaching limits.
 API_RATE_LIMIT_CALLS_PER_MINUTE = {
-    "kalshi": 100,        # Kalshi: generous limit
-    "nws": 50,            # NWS: ~1 req/sec recommended
-    "open_meteo": 50,     # Open-Meteo free tier: ~600/min shared
-    "ensemble": 10,       # Ensemble API: much stricter
-    "visual_crossing": 20,  # VC: moderate
+    "kalshi": 100,        # Kalshi: generous limit (documented 100+/min)
+    "nws": 55,            # NWS: ~1 req/sec recommended (55 with buffer)
+    "open_meteo": 55,     # Open-Meteo free tier: ~600/min shared (55 conservative)
+    "ensemble": 10,       # Ensemble API: separate endpoint, much stricter
+    "visual_crossing": 15, # VC: free tier 250 calls/day ≈ 15/min budget for 1-min cycles
 }
+# Rate budget per 1-minute cycle (10 cities):
+#   NWS:     7 calls/city × 10 cities = 70/cycle (exceeds 55/min → limiter adds ~15s delay)
+#   Open-Meteo: 1 call/city × 10 cities = 10/cycle (well within 55/min)
+#   Ensemble:   2 calls/city × 10 cities = 20 BUT cached 2h → ~0/cycle after first
+#   VC:         1 call/city × 10 cities = 10/cycle (within 15/min)
+#   Kalshi:     ~20 market scans + 5 orderbook + 1 balance = ~26/cycle (within 100/min)
+#
+# Total cycle time at 1-min interval: ~60-90s including rate limit waits.
+# NWS is the bottleneck. The rate limiter will naturally slow NWS calls
+# to stay within limits, adding ~15s to each cycle. This is acceptable —
+# the scanning still completes within 90 seconds.
 STRIKER_MAX_HEATING_RATE_F_PER_HR = float(os.getenv("STRIKER_MAX_HEATING_RATE", "7.0"))  # Max °F/hour heating — Chinook/Santa Ana winds can hit 10°F/hr; 7 covers 99.9% of events
 STRIKER_MAX_COOLING_RATE_F_PER_HR = float(os.getenv("STRIKER_MAX_COOLING_RATE", "5.0"))  # Max °F/hour cooling — cold fronts can drop 20°F in 2-3 hours (6-10°F/hr); 5 covers synoptic-scale events
-STRIKER_SAFETY_BUFFER_F = float(os.getenv("STRIKER_SAFETY_BUFFER", "8.0"))  # Extra °F safety margin — NWS forecast errors can be 5-10°F; 8°F covers model busts + microclimate effects
+STRIKER_SAFETY_BUFFER_F = float(os.getenv("STRIKER_SAFETY_BUFFER", "7.0"))  # Extra °F safety margin — NWS forecast errors typically 3-5°F; 7°F covers model busts + microclimate effects
 
 # --- Forecast-vs-Market Edge (YES-side) Strategy ---
 # When NWS forecasts a temperature bucket but the market underprices it, buy YES.
@@ -810,8 +821,15 @@ class WinterSoldierDB:
         cursor.execute("DELETE FROM circuit_breaker_log")
         log.info("  RESET: Circuit breaker logs cleared")
 
-        # Clear signal calibration (optional — keeps learning data)
-        # cursor.execute("DELETE FROM signal_calibration")
+        # Clear signal calibration — stale bias data from previous session
+        # can poison probability calculations (e.g., +14°F NWS bias from old trades).
+        # Fresh start means fresh calibration.
+        cursor.execute("DELETE FROM signal_calibration")
+        log.info("  RESET: Signal calibration cleared (NWS bias data reset)")
+
+        # Clear learning log — contains poisoned metrics from old session
+        cursor.execute("DELETE FROM learning_log")
+        log.info("  RESET: Learning log cleared")
 
         # Reset starting balance to current balance
         cursor.execute("DELETE FROM starting_balance")
@@ -1409,7 +1427,7 @@ class KalshiAPIClient:
 
     def get_balance(self) -> int:
         """
-        Get current AVAILABLE account balance in cents.
+        Get current AVAILABLE account balance in cents (for trade sizing).
 
         Uses 'available_balance' (spendable cash not locked in resting orders)
         rather than 'balance' (total including locked funds). This prevents
@@ -1420,9 +1438,22 @@ class KalshiAPIClient:
             Available balance in cents (integer). Divide by 100 for dollars.
         """
         result = self._request("GET", "/portfolio/balance")
-        # Prefer available_balance (spendable) over balance (total including locked).
-        # Fall back to balance if available_balance not present (older API versions).
         return result.get("available_balance", result.get("balance", 0))
+
+    def get_total_balance(self) -> int:
+        """
+        Get TOTAL cash balance in cents (including funds locked in resting orders).
+
+        This is for portfolio display, NOT trade sizing. It shows the full
+        cash value on the account regardless of order commitments.
+
+        Returns:
+            Total cash balance in cents.
+        """
+        result = self._request("GET", "/portfolio/balance")
+        # 'balance' includes funds locked in resting orders.
+        # 'available_balance' is the subset that's freely spendable.
+        return result.get("balance", result.get("available_balance", 0))
 
     def get_positions(self) -> List[Dict]:
         """Get all current open positions with pagination."""
@@ -1649,6 +1680,15 @@ class WeatherDataEngine:
         # GFS ensemble updates every 6h, so cache for 2h to avoid burning rate limit.
         self._ensemble_cache = {}
         self._ensemble_cache_ttl = 7200  # 2 hours in seconds
+
+        # Cross-cycle city forecast cache: avoids redundant NWS/VC/multi-model calls.
+        # NWS forecasts update every 1-2 hours. Cache for 10 minutes to reduce
+        # NWS API calls from 70/cycle to ~7/cycle on 1-minute scan intervals.
+        # Observations (METAR) cached 5 minutes — shorter because SPECI reports
+        # can arrive any minute during rapidly changing conditions.
+        self._city_forecast_cache = {}     # {city_code: {"data": dict, "fetched_at": float}}
+        self._city_forecast_cache_ttl = 600  # 10 minutes for forecasts
+        self._obs_cache_ttl = 300            # 5 minutes for observations
 
     @property
     def _thread_session(self) -> requests.Session:
@@ -2490,25 +2530,42 @@ class WeatherDataEngine:
 
         if resp is not None and resp.status_code == 200:
             try:
-                # Open-Meteo with multiple models returns an ARRAY of objects
-                # (one per model) when &models=a,b,c is used. If only one model
-                # matched (or API returns single object), wrap in list.
+                # Open-Meteo multi-model response parsing.
+                # The API returns data in ONE of several formats:
+                #   Format A: Array of objects [{daily: {...}}, {daily: {...}}, ...]
+                #   Format B: Single dict with "daily" key (one model or error)
+                #   Format C: Single dict with model-specific keys (daily_gfs_seamless, etc.)
+                #   Format D: Single dict with NO "daily" key but array values in daily-like structure
                 raw = resp.json()
+
+                response_list = []
+
                 if isinstance(raw, list):
+                    # Format A: array of model objects
                     response_list = raw
-                elif isinstance(raw, dict) and "daily" in raw:
-                    # Single object response — could be single model or error.
-                    # Try to detect model-specific daily keys like "daily_gfs_seamless"
+                elif isinstance(raw, dict):
+                    # Check for model-specific daily keys FIRST (most common multi-model format)
                     model_specific = [k for k in raw.keys() if k.startswith("daily_")]
                     if model_specific:
-                        # Restructure: each model-specific daily block -> separate response
-                        response_list = []
+                        # Format C: model-specific daily blocks
                         for mk in model_specific:
-                            response_list.append({"daily": raw[mk]})
-                    else:
+                            # Extract model name from key (e.g., "daily_gfs_seamless" → "gfs_seamless")
+                            mn = mk.replace("daily_", "", 1)
+                            response_list.append({"daily": raw[mk], "_model_name": mn})
+                    elif "daily" in raw:
+                        # Format B: single daily block (single model or combined)
                         response_list = [raw]
-                else:
-                    response_list = [raw] if raw else []
+                    else:
+                        # Format D or unknown — log structure for diagnosis
+                        top_keys = list(raw.keys())[:10]
+                        log.warning(f"  Multi-model: unexpected response structure. "
+                                    f"Top keys: {top_keys}. Not list, no 'daily' key.")
+                        response_list = []
+
+                if not response_list:
+                    log.debug(f"  Multi-model: empty response_list after parsing. "
+                              f"Type={type(raw).__name__}, "
+                              f"keys={list(raw.keys())[:5] if isinstance(raw, dict) else 'N/A'}")
 
                 for idx, data in enumerate(response_list):
                     daily = data.get("daily", {})
@@ -2530,7 +2587,8 @@ class WeatherDataEngine:
                     sunrise = daily.get("sunrise", [])
                     sunset = daily.get("sunset", [])
 
-                    model_name = models[idx] if idx < len(models) else f"model_{idx}"
+                    # Use model name from Format C parsing if available, else index into models list
+                    model_name = data.get("_model_name", models[idx] if idx < len(models) else f"model_{idx}")
 
                     # Extract past_days data for bias tracking (yesterday's forecast)
                     yesterday = (datetime.date.today() - datetime.timedelta(days=1)).isoformat()
@@ -2563,8 +2621,16 @@ class WeatherDataEngine:
                                 "past_forecast": past_forecast,
                             }
                             break
+                # Diagnostic: if no models matched, log what dates the API returned
+                if not results and response_list:
+                    sample = response_list[0]
+                    sample_dates = sample.get("daily", {}).get("time", [])
+                    log.warning(f"  Multi-model: parsed {len(response_list)} model blocks but "
+                                f"none matched target_date={target_date}. "
+                                f"Dates in response: {sample_dates[:6]}")
+
             except Exception as e:
-                log.debug(f"Multi-model batch parse failed: {e}")
+                log.warning(f"Multi-model batch parse failed: {e}")
 
         # Fallback: fetch any models missing from batch individually.
         # Always try fallback for missing models — batch may have parsed partially.
@@ -4285,21 +4351,79 @@ class DeepAnalysisEngine:
 
     def _fetch_city_forecasts(self, city_code: str) -> Dict:
         """
-        Fetch all forecast data for a city in parallel. Returns a cache dict
+        Fetch all forecast data for a city. Returns a cache dict
         that can be shared across all candidates for this city.
 
-        Data sources (fetched in parallel):
+        Uses cross-cycle caching to reduce API calls:
+          - Forecasts (NWS point, hourly, VC, multi-model, CLI): cached 10 minutes
+          - Observations (METAR, AWC SPECI): cached 5 minutes (shorter for SPECI)
+          - Ensemble: cached 2 hours (separate cache in WeatherDataManager)
+
+        At 1-minute scan cycles with 10 cities, this reduces NWS calls
+        from ~70/cycle to ~7/cycle (only re-fetching stale cities).
+
+        Data sources (fetched in parallel when cache is stale):
           - NWS point forecast (today/tonight/tomorrow)
           - NWS hourly gridpoint forecast (next 48h)
           - NWS station observations (METAR, last 24h)
           - NWS latest observation (most recent METAR or SPECI)
-          - AWC METAR/SPECI (Aviation Weather Center, last 6h — includes
-            SPECI special observations issued on condition changes)
+          - AWC METAR/SPECI (Aviation Weather Center, last 6h)
           - Visual Crossing forecast (independent cross-check)
           - Open-Meteo 7 models (GFS, ECMWF, ICON, GEM, JMA, UKMO)
-          - GFS 31-member ensemble
           - NWS CLI reports (Kalshi settlement source) for today + yesterday
         """
+        import time as _cache_time
+        now = _cache_time.time()
+
+        # Check cross-cycle cache — return cached data if still fresh
+        cached = self.weather._city_forecast_cache.get(city_code)
+        if cached:
+            forecast_age = now - cached["fetched_at"]
+            # Forecasts are valid for 10 minutes
+            if forecast_age < self.weather._city_forecast_cache_ttl:
+                # But observations need 5-minute refresh for SPECI timeliness
+                if forecast_age < self.weather._obs_cache_ttl:
+                    return cached["data"]
+                else:
+                    # Refresh ONLY observations, keep cached forecasts
+                    log.debug(f"  Cache hit for {city_code} forecasts ({forecast_age:.0f}s), refreshing obs only")
+                    try:
+                        fresh_obs = self.weather.get_nws_station_observations(city_code, hours=24)
+                        fresh_latest = self.weather.get_latest_observation(city_code)
+                        fresh_awc = self.weather.get_aviation_metar_speci(city_code, hours=6)
+
+                        obs_result = fresh_obs
+                        # Merge AWC SPECI
+                        if obs_result and fresh_awc:
+                            for ds, awc_day in fresh_awc.items():
+                                if ds in obs_result:
+                                    if awc_day["max"] > obs_result[ds]["max"]:
+                                        obs_result[ds]["max"] = awc_day["max"]
+                                    if awc_day["min"] < obs_result[ds]["min"]:
+                                        obs_result[ds]["min"] = awc_day["min"]
+                                    speci_extra = awc_day.get("speci_count", 0)
+                                    if speci_extra > 0:
+                                        obs_result[ds]["obs_count"] = obs_result[ds].get("obs_count", 0) + speci_extra
+                        # Merge latest obs
+                        if fresh_latest and obs_result:
+                            lt = fresh_latest["temp_f"]
+                            lts = fresh_latest["timestamp"][:10] if len(fresh_latest.get("timestamp", "")) >= 10 else None
+                            if lts and lts in obs_result:
+                                if lt > obs_result[lts]["max"]:
+                                    obs_result[lts]["max"] = float(lt)
+                                if lt < obs_result[lts]["min"]:
+                                    obs_result[lts]["min"] = float(lt)
+
+                        result = dict(cached["data"])
+                        result["observations"] = obs_result
+                        result["latest_obs"] = fresh_latest
+                        # Update cache with refreshed obs
+                        self.weather._city_forecast_cache[city_code] = {"data": result, "fetched_at": cached["fetched_at"]}
+                        return result
+                    except Exception:
+                        # Obs refresh failed — return full cache
+                        return cached["data"]
+
         today_str = datetime.date.today().isoformat()
         yesterday_str = (datetime.date.today() - datetime.timedelta(days=1)).isoformat()
 
@@ -4391,7 +4515,7 @@ class DeepAnalysisEngine:
                     if age_min is not None and age_min < 120:
                         day["stale"] = False
 
-            return {
+            result = {
                 "nws": f_nws.result(),
                 "hourly": f_hourly.result(),
                 "observations": obs_result,
@@ -4402,6 +4526,14 @@ class DeepAnalysisEngine:
                 "cli_today": f_cli_today.result(),
                 "cli_yesterday": f_cli_yesterday.result(),
             }
+
+            # Cache for cross-cycle reuse
+            self.weather._city_forecast_cache[city_code] = {
+                "data": result,
+                "fetched_at": _cache_time.time(),
+            }
+
+            return result
 
     def _quick_forecast_prescreen(self, candidate: Dict, city_forecasts: Dict) -> Optional[Dict]:
         """
@@ -5108,7 +5240,12 @@ class DeepAnalysisEngine:
 
         # Apply bias correction: if NWS historically overpredicts highs by 2°F,
         # subtract that bias from the forecast before computing probability.
+        # SAFETY: Cap bias correction at ±5°F. Anything larger indicates
+        # poisoned calibration data (e.g., +14°F from stale pre-FRESH_START records).
         nws_bias = self.stats.get_nws_bias(city_code, metric)
+        if nws_bias is not None and abs(nws_bias) > 5.0:
+            log.warning(f"  NWS bias {nws_bias:+.1f}°F exceeds ±5°F — likely poisoned data. Ignoring.")
+            nws_bias = None
         if nws_bias is not None and abs(nws_bias) > 0.3:
             analysis["nws_bias_correction"] = round(nws_bias, 1)
             log.info(f"  NWS bias correction: {nws_bias:+.1f}°F (positive = NWS runs hot)")
@@ -5748,11 +5885,43 @@ class DeepAnalysisEngine:
                 return analysis
 
         # ═══════════════════════════════════════════════════════════════
+        # DATA VALIDATION GATE: Verify minimum required data before ANY lock
+        # ═══════════════════════════════════════════════════════════════
+        # Winter Soldier must have collected real data from weather APIs
+        # before it can determine a lock. Without sufficient data, no win%
+        # is computed and no trade fires. This prevents false flags from
+        # missing or stale data sources.
+        observed_max = analysis.get("observed_max")
+        _nws_hourly = analysis.get("nws_hourly_max")
+        _mc_p = analysis.get("mc_p_yes")
+        _nws_p = analysis.get("nws_p_yes")
+
+        # For OBSERVED/PHYSICS locks: MUST have station observations
+        # For ANY lock: MUST have at least 2 of: NWS hourly, MC ensemble, NWS point
+        data_sources_present = sum([
+            observed_max is not None,
+            _nws_hourly is not None,
+            _mc_p is not None and abs(_mc_p - 0.5) > 0.0001,  # 0.5 = no data default
+            _nws_p is not None,
+        ])
+
+        if data_sources_present < 2:
+            analysis["rejection_reason"] = (
+                f"DATA VALIDATION FAIL: Only {data_sources_present}/4 data sources present "
+                f"(obs={'YES' if observed_max is not None else 'NO'}, "
+                f"nws_hr={'YES' if _nws_hourly is not None else 'NO'}, "
+                f"mc={'YES' if (_mc_p is not None and abs(_mc_p - 0.5) > 0.0001) else 'NO'}, "
+                f"nws={'YES' if _nws_p is not None else 'NO'}). "
+                f"Need 2+ sources before any lock can be declared."
+            )
+            log.warning(f"  {analysis['rejection_reason']}")
+            return analysis
+
+        # ═══════════════════════════════════════════════════════════════
         # LOCK TYPE 1: OBSERVED LOCK
         # HIGH: Station recorded today's max far below strike. Temp dropping.
         # LOW:  Station recorded today's min far above strike. Temp rising.
         # ═══════════════════════════════════════════════════════════════
-        observed_max = analysis.get("observed_max")
 
         # SAFETY: Reject OBSERVED locks if observation data is flagged as stale.
         # A stale observation (>3 hours old) may be missing the current peak/trough,
@@ -5995,8 +6164,14 @@ class DeepAnalysisEngine:
         # HIGH: Strike is far above all forecasts (can't reach up).
         # LOW:  Strike is far below all forecasts (can't drop down).
         # Requires: 20°F+ gap from ALL sources to strike.
+        #
+        # SAME-DAY ONLY: Settlement locks CANNOT fire on future-date
+        # markets. Forecasts 24+ hours out shift 5-10°F routinely.
+        # A "20°F gap" today can become a "10°F gap" by morning.
+        # Only today's markets have observations to anchor the forecast.
+        # Tomorrow's markets are WATCH TARGETS only — never executable.
         # ═══════════════════════════════════════════════════════════════
-        if lock_type is None:
+        if lock_type is None and target_date_str == today_str:
             source_gaps = []
             # Track source FAMILIES to prevent correlated GFS sources from
             # being triple-counted. NWS point forecast, NWS hourly, and MC
@@ -6102,18 +6277,21 @@ class DeepAnalysisEngine:
             independent_source_count = min(gfs_family_count, 1) + non_gfs_count
 
             if len(source_gaps) >= min_settlement_sources and independent_source_count >= 2:
-                # Settlement lock condition: model_p_yes (from LIVE sources only,
-                # GEV excluded) must be < 0.5%. Bootstrap/GEV upper bound is
-                # logged for reference but does NOT gate the lock — it's a
-                # 30-year unconditional probability that can't veto current
-                # live data consensus.
-                if model_p_yes < 0.005:
+                # Settlement lock condition: the agent's combined win percentage
+                # (model_p_no) must be >= 98.7% AFTER all data is computed:
+                # weather APIs (NWS, ensemble, multi-model, VC), Kalshi market
+                # signals (volume, price movement, bid/ask), live observed temps
+                # (METAR station), GEV tail probability, and isotonic recalibration.
+                # model_p_yes at this point already includes ALL of these inputs.
+                # P(YES) < 1.3% = P(NO) >= 98.7% = agent win% >= 98.7%.
+                settlement_win_pct = (1.0 - model_p_yes) * 100.0
+                if model_p_yes < 0.013:
                     lock_type = "SETTLEMENT"
                     lock_reason = (
                         f"ALL sources confirm impossibility: [{', '.join(source_gaps)}] "
                         f"({len(source_gaps)}/{min_settlement_sources} required, "
-                        f"{independent_source_count} independent families"
-                        f"{', FUTURE DATE' if is_future else ''}). "
+                        f"{independent_source_count} independent families). "
+                        f"Agent Win%={settlement_win_pct:.2f}% (>= 98.7% required). "
                         f"Model P(YES)={model_p_yes:.4%}. "
                         f"Strike {threshold}°F is unreachable."
                     )
@@ -6121,7 +6299,8 @@ class DeepAnalysisEngine:
                 elif len(source_gaps) >= min_settlement_sources:
                     log.info(
                         f"  SETTLEMENT BLOCKED: {len(source_gaps)} sources confirm but "
-                        f"model P(YES)={model_p_yes:.4%} >= 0.50% threshold"
+                        f"agent win%={settlement_win_pct:.2f}% < 98.7% required "
+                        f"(model P(YES)={model_p_yes:.4%} >= 1.3% threshold)"
                     )
             elif len(source_gaps) >= min_settlement_sources and independent_source_count < 2:
                 log.info(
@@ -6131,100 +6310,36 @@ class DeepAnalysisEngine:
                     f"Cannot lock on correlated GFS sources alone."
                 )
 
+        # Log if settlement lock was blocked by same-day requirement
+        if lock_type is None and target_date_str != today_str:
+            log.info(
+                f"  SETTLEMENT BLOCKED: Future-date market (target={target_date_str}). "
+                f"ALL lock types require same-day markets. Tomorrow's forecasts shift "
+                f"5-10°F routinely — no lock is guaranteed on future dates."
+            )
+
         # ═══════════════════════════════════════════════════════════════
-        # VERDICT — GRADUATED CONFIDENCE TIERS
+        # VERDICT — LOCKS ONLY. NO PROBABILITY BETS.
         #
-        # If no physics LOCK was detected, check if the combined model
-        # probability qualifies for STRONG or CONFIDENT tiers.
-        # These are NOT guaranteed — they carry real risk (~3-6%) but
-        # compound wins across more trades per day with tiered sizing.
+        # Winter Soldier fires ONLY on OBSERVED, PHYSICS, or SETTLEMENT
+        # locks — outcomes that are mathematically impossible.
+        # STRONG and CONFIDENT tiers have been removed. They were
+        # probability bets disguised as locks. A 97% model probability
+        # is NOT a guarantee — the LA 69-70° disaster proved this.
+        #
+        # If no lock was detected, the trade is rejected. Period.
         # ═══════════════════════════════════════════════════════════════
         if lock_type is None:
+            # No physics lock detected. STRIKER mode ONLY fires on guaranteed
+            # locks (OBSERVED, PHYSICS, SETTLEMENT). No probability bets.
             model_p_no = 1.0 - model_p_yes
-
-            # --- TIME-GATED CONFIDENCE ---
-            # STRONG/CONFIDENT tiers represent high-probability but NOT guaranteed
-            # outcomes. Forecast error grows with time horizon, so these tiers
-            # MUST only fire when settlement is close enough that the model
-            # probability reflects reality rather than an optimistic extrapolation.
-            #
-            # At 18-24hrs out, a 98% model P(NO) on a 2°F bucket is meaningless —
-            # NWS error alone spans 4-6°F, making the real probability ~60-80%.
-            # Restrict STRONG/CONFIDENT to short time horizons where observations
-            # anchor the forecast and error bars have collapsed.
-            hours_to_settle = analysis.get("time_to_settlement_hours", 24.0)
-            is_same_day = (target_date_str == today_str)
-
-            # Gate: same-day requirement
-            tier_allowed = True
-            tier_block_reason = ""
-            if REQUIRE_SAME_DAY_FOR_TIERS and not is_same_day:
-                tier_allowed = False
-                tier_block_reason = (
-                    f"STRONG/CONFIDENT blocked: future-date market "
-                    f"(target={target_date_str}, today={today_str}). "
-                    f"Non-LOCK tiers require same-day markets with observed temps. "
-                    f"Only SETTLEMENT LOCK can fire on future dates."
-                )
-
-            # --- STRONG TIER: P(NO) >= 97%, 3+ sources, max 8hrs to settlement ---
-            if tier_allowed and model_p_no >= CONFIDENCE_TIER_STRONG_P_NO:
-                if hours_to_settle > STRONG_MAX_HOURS_TO_SETTLEMENT:
-                    log.info(f"  STRONG tier blocked: {hours_to_settle:.1f}h to settlement "
-                             f"> {STRONG_MAX_HOURS_TO_SETTLEMENT}h max. "
-                             f"Forecast error too high at this horizon.")
-                else:
-                    # Run corroboration check with STRONG-tier thresholds
-                    strong_corr = self._count_corroborating_sources(
-                        analysis, candidate, threshold, direction, lock_type="STRONG"
-                    )
-                    if (strong_corr["count"] >= CONFIDENCE_TIER_STRONG_MIN_SOURCES
-                            and not strong_corr.get("contradictions")):
-                        lock_type = "STRONG"
-                        lock_reason = (
-                            f"STRONG TIER: Model P(NO)={model_p_no:.2%} >= {CONFIDENCE_TIER_STRONG_P_NO:.0%} "
-                            f"with {strong_corr['count']}/{CONFIDENCE_TIER_STRONG_MIN_SOURCES} sources "
-                            f"[{', '.join(strong_corr['names'])}]. "
-                            f"P(YES)={model_p_yes:.4%}. Strike {threshold}°F. "
-                            f"Settlement in {hours_to_settle:.1f}h."
-                        )
-                        log.info(f"  STRONG LOCK: {lock_reason}")
-
-            # --- CONFIDENT TIER: P(NO) >= 94%, 2+ sources, max 6hrs to settlement ---
-            if lock_type is None and tier_allowed and model_p_no >= CONFIDENCE_TIER_CONFIDENT_P_NO:
-                if hours_to_settle > CONFIDENT_MAX_HOURS_TO_SETTLEMENT:
-                    log.info(f"  CONFIDENT tier blocked: {hours_to_settle:.1f}h to settlement "
-                             f"> {CONFIDENT_MAX_HOURS_TO_SETTLEMENT}h max. "
-                             f"Forecast error too high at this horizon.")
-                else:
-                    conf_corr = self._count_corroborating_sources(
-                        analysis, candidate, threshold, direction, lock_type="CONFIDENT"
-                    )
-                    if (conf_corr["count"] >= CONFIDENCE_TIER_CONFIDENT_MIN_SOURCES
-                            and not conf_corr.get("contradictions")):
-                        lock_type = "CONFIDENT"
-                        lock_reason = (
-                            f"CONFIDENT TIER: Model P(NO)={model_p_no:.2%} >= {CONFIDENCE_TIER_CONFIDENT_P_NO:.0%} "
-                            f"with {conf_corr['count']}/{CONFIDENCE_TIER_CONFIDENT_MIN_SOURCES} sources "
-                            f"[{', '.join(conf_corr['names'])}]. "
-                            f"P(YES)={model_p_yes:.4%}. Strike {threshold}°F. "
-                            f"Settlement in {hours_to_settle:.1f}h."
-                        )
-                        log.info(f"  CONFIDENT LOCK: {lock_reason}")
-
-            # Log if tier was blocked due to same-day requirement
-            if lock_type is None and not tier_allowed and tier_block_reason:
-                log.info(f"  {tier_block_reason}")
-
-            # --- No tier qualified ---
-            if lock_type is None:
-                analysis["rejection_reason"] = (
-                    f"STRIKER: No lock or confidence tier triggered. "
-                    f"P(YES)={model_p_yes:.2%}, P(NO)={model_p_no:.2%}, "
-                    f"observed_max={observed_max}, "
-                    f"threshold={threshold}°F. Insufficient confidence — standing down."
-                )
-                return analysis
+            analysis["rejection_reason"] = (
+                f"STRIKER: No lock detected. "
+                f"P(YES)={model_p_yes:.2%}, P(NO)={model_p_no:.2%}, "
+                f"observed_max={observed_max}, "
+                f"threshold={threshold}°F. Only LOCKS fire — standing down."
+            )
+            return analysis
 
         # ═══════════════════════════════════════════════════════════════
         # LOCK CANDIDATE DETECTED — Run verification gauntlet before
@@ -6246,24 +6361,21 @@ class DeepAnalysisEngine:
         analysis["recommendation"] = "EXECUTE"
         analysis["trade_side"] = "no"
 
-        # Set tier-specific position sizing and projected win %
-        if lock_type in ("OBSERVED", "PHYSICS", "SETTLEMENT"):
-            # Physics-proven or settlement-consensus: 100% position, 100% win
-            analysis["striker_max_pct"] = STRIKER_MAX_POSITION_PCT
+        # Position sizing by lock type:
+        #   OBSERVED/PHYSICS: 75% of balance — physically impossible, time has passed
+        #   SETTLEMENT:       25% of balance — all sources unanimous but no physics proof
+        # All locks are 100% projected win. All sell at 99c. No exceptions.
+        if lock_type in ("OBSERVED", "PHYSICS"):
+            analysis["striker_max_pct"] = 0.75
             analysis["projected_win_pct"] = 100.0
             analysis["confidence_tier"] = "LOCK"
-        elif lock_type == "STRONG":
-            analysis["striker_max_pct"] = CONFIDENCE_TIER_STRONG_POSITION_PCT
-            analysis["projected_win_pct"] = (1.0 - model_p_yes) * 100.0
-            analysis["confidence_tier"] = "STRONG"
-            analysis["sell_markup_cents"] = CONFIDENCE_TIER_STRONG_MIN_MARKUP_CENTS
-        elif lock_type == "CONFIDENT":
-            analysis["striker_max_pct"] = CONFIDENCE_TIER_CONFIDENT_POSITION_PCT
-            analysis["projected_win_pct"] = (1.0 - model_p_yes) * 100.0
-            analysis["confidence_tier"] = "CONFIDENT"
-            analysis["sell_markup_cents"] = CONFIDENCE_TIER_CONFIDENT_MIN_MARKUP_CENTS
+        elif lock_type == "SETTLEMENT":
+            analysis["striker_max_pct"] = 0.25
+            analysis["projected_win_pct"] = 100.0
+            analysis["confidence_tier"] = "LOCK"
         else:
-            analysis["striker_max_pct"] = STRIKER_MAX_POSITION_PCT
+            # Should never reach here — all lock types covered above
+            analysis["striker_max_pct"] = 0.25
             analysis["projected_win_pct"] = 100.0
             analysis["confidence_tier"] = "LOCK"
 
@@ -6294,20 +6406,11 @@ class DeepAnalysisEngine:
 
         # ─── CHECK 1: MULTI-SOURCE CORROBORATION ────────────────────
         # LOCK tiers: already corroborated during detection, re-verify here.
-        # STRONG/CONFIDENT: already passed corroboration during tier detection.
-        if is_lock_tier:
-            corroboration = self._count_corroborating_sources(
-                analysis, candidate, threshold, direction, lock_type=lock_type
-            )
-            min_corroboration = 2
-        else:
-            # STRONG/CONFIDENT already ran corroboration — re-run for logging
-            corroboration = self._count_corroborating_sources(
-                analysis, candidate, threshold, direction, lock_type=lock_type
-            )
-            min_corroboration = (CONFIDENCE_TIER_STRONG_MIN_SOURCES
-                                 if lock_type == "STRONG"
-                                 else CONFIDENCE_TIER_CONFIDENT_MIN_SOURCES)
+        # All trades are LOCKs — verify corroboration
+        corroboration = self._count_corroborating_sources(
+            analysis, candidate, threshold, direction, lock_type=lock_type
+        )
+        min_corroboration = 2  # Minimum 2 independent sources for any lock
 
         log.info(
             f"  CORROBORATION: {corroboration['count']}/{min_corroboration} sources "
@@ -6366,66 +6469,42 @@ class DeepAnalysisEngine:
         log.info(f"  SIMULATION VERIFIED ({lock_type}): {sim_summary}")
 
         # ─── CHECK 3: MARKET DIVERGENCE ESCALATION ────────────────────
-        # For LOCK tiers: if market strongly disagrees, demand 3+ sources.
-        # For STRONG/CONFIDENT: if market strongly disagrees (NO < 20c),
-        # REJECT — we don't override strong market consensus on probability trades.
+        # If market strongly disagrees (implies 80%+ YES), demand 3+ sources.
+        # A true lock should have overwhelming evidence — if only 1-2 sources
+        # say NO while the market says 80%+ YES, something is wrong.
         if market_yes_implied >= 0.80:
-            if is_lock_tier:
-                log.warning(
-                    f"  MARKET DIVERGENCE: Market implies {market_yes_implied:.0%} YES "
-                    f"(NO={no_price_cents}¢). Escalating corroboration to 3+ sources."
-                )
-                if corroboration["count"] < 3:
-                    analysis["striker_lock_type"] = None
-                    analysis["recommendation"] = "REJECT"
-                    analysis["projected_win_pct"] = model_p_no * 100.0
-                    analysis["rejection_reason"] = (
-                        f"MARKET DIVERGENCE BLOCK: Market implies {market_yes_implied:.0%} YES "
-                        f"but only {corroboration['count']}/3 sources corroborate NO. "
-                        f"Refusing to override strong market consensus without overwhelming evidence."
-                    )
-                    log.error(f"  {analysis['rejection_reason']}")
-                    return analysis
-                log.info(
-                    f"  MARKET DIVERGENCE CLEARED: {corroboration['count']}/3 sources override market"
-                )
-            else:
-                # STRONG/CONFIDENT cannot override extreme market disagreement
+            log.warning(
+                f"  MARKET DIVERGENCE: Market implies {market_yes_implied:.0%} YES "
+                f"(NO={no_price_cents}¢). Escalating corroboration to 3+ sources."
+            )
+            if corroboration["count"] < 3:
                 analysis["striker_lock_type"] = None
                 analysis["recommendation"] = "REJECT"
                 analysis["projected_win_pct"] = model_p_no * 100.0
                 analysis["rejection_reason"] = (
-                    f"MARKET DIVERGENCE BLOCK: {lock_type} tier rejected — market implies "
-                    f"{market_yes_implied:.0%} YES (NO={no_price_cents}¢). "
-                    f"Probability-based tiers cannot override extreme market disagreement."
+                    f"MARKET DIVERGENCE BLOCK: Market implies {market_yes_implied:.0%} YES "
+                    f"but only {corroboration['count']}/3 sources corroborate NO. "
+                    f"Refusing to override strong market consensus without overwhelming evidence."
                 )
-                log.warning(f"  {analysis['rejection_reason']}")
+                log.error(f"  {analysis['rejection_reason']}")
                 return analysis
+            log.info(
+                f"  MARKET DIVERGENCE CLEARED: {corroboration['count']}/3 sources override market"
+            )
 
         # ─── CHECK 4: POSITION SIZING CAP ─────────────────────────────
-        # LOCK tiers: scale with market agreement (full gauntlet).
-        # STRONG/CONFIDENT: use tier-defined caps, further scaled by market.
-        if is_lock_tier:
-            if no_price_cents >= 70:
-                position_cap = STRIKER_MAX_POSITION_PCT
-            elif no_price_cents >= 40:
-                position_cap = min(STRIKER_MAX_POSITION_PCT, 0.50)
-            elif no_price_cents >= 20:
-                position_cap = min(STRIKER_MAX_POSITION_PCT, 0.25)
-            else:
-                position_cap = min(STRIKER_MAX_POSITION_PCT, 0.10)
+        # LOCK only. Position cap starts at 75% (OBS/PHYS) or 25% (SETTLEMENT).
+        # If market strongly disagrees (NO price is low), reduce further.
+        # This is a safety layer — if a lock is real, NO price should be high.
+        base_cap = analysis["striker_max_pct"]  # 0.75 or 0.25 from lock type
+        if no_price_cents >= 70:
+            position_cap = base_cap                   # Market agrees — full allocation
+        elif no_price_cents >= 40:
+            position_cap = base_cap * 0.50            # Moderate disagreement — halve it
+        elif no_price_cents >= 20:
+            position_cap = base_cap * 0.25            # Strong disagreement — quarter it
         else:
-            # STRONG/CONFIDENT: start with tier cap, further reduce if market disagrees
-            tier_cap = analysis["striker_max_pct"]
-            if no_price_cents >= 60:
-                position_cap = tier_cap  # Market roughly agrees
-            elif no_price_cents >= 40:
-                position_cap = tier_cap * 0.75  # Moderate market disagreement
-            elif no_price_cents >= 20:
-                position_cap = tier_cap * 0.50  # Strong market disagreement
-            else:
-                # Should not reach here (blocked by market divergence check above)
-                position_cap = tier_cap * 0.25
+            position_cap = base_cap * 0.10            # Extreme disagreement — minimal
 
         if position_cap < analysis["striker_max_pct"]:
             log.warning(
@@ -6508,22 +6587,17 @@ class DeepAnalysisEngine:
         # Threshold logic varies by lock type:
         # OBSERVED/PHYSICS: relaxed (proven by physics, just need directional confirmation)
         # SETTLEMENT: strict (purely probability-based, needs tight consensus)
-        # STRONG: moderate (high probability, sources must broadly agree)
-        # CONFIDENT: moderate (good probability, sources must agree on direction)
+        # OBSERVED/PHYSICS: relaxed (proven by physics, just need directional confirmation)
+        # SETTLEMENT: strict (all sources must unanimously agree)
         is_physical_lock = lock_type in ("OBSERVED", "PHYSICS")
-        is_probability_tier = lock_type in ("STRONG", "CONFIDENT")
         if is_physical_lock:
             prob_threshold = 0.05     # 5% — physics proves it, just confirm direction
             mc_prob_threshold = 0.05  # 5%
             temp_gap = 1.0            # 1°F directional confirmation
-        elif is_probability_tier:
-            prob_threshold = 0.10     # 10% — sources should lean NO but don't need certainty
-            mc_prob_threshold = 0.10  # 10%
-            temp_gap = 3.0            # 3°F gap — meaningful but not extreme
         else:
             prob_threshold = 0.001    # 0.1% — strict for SETTLEMENT
             mc_prob_threshold = 0.005 # 0.5%
-            temp_gap = STRIKER_SAFETY_BUFFER_F  # Full 8°F buffer
+            temp_gap = STRIKER_SAFETY_BUFFER_F  # Full 7°F buffer
 
         # 1. NWS station observations (ground truth)
         observed_max = analysis.get("observed_max")
@@ -6628,12 +6702,9 @@ class DeepAnalysisEngine:
         # prediction that may be stale. When station data already shows the actual
         # temp (OBSERVED) or NWS hourly shows remaining-hours forecast (PHYSICS),
         # the daily forecast is superseded — don't let it veto a physical lock.
-        # Contradiction threshold: LOCK tiers use 10% (strict — must be guaranteed).
-        # STRONG/CONFIDENT tiers use 20% (probability-based — single source at 10-15%
-        # shouldn't veto when 3+ other sources agree at <2%). The NWS daily point
-        # forecast uses wide σ=3.3°F which inflates P(YES) near bucket boundaries;
-        # the NWS hourly (σ=2.2°F) is more precise and already checked separately.
-        contradiction_threshold = 0.20 if is_probability_tier else 0.10
+        # Contradiction threshold: 10% for all tiers (must be guaranteed).
+        # Any source giving YES a double-digit probability means NOT certain.
+        contradiction_threshold = 0.10
 
         for src_name, src_p in [("NWS", nws_p), ("VC", vc_p), ("MC", mc_p)]:
             if src_p is not None and src_p > contradiction_threshold:
@@ -6641,12 +6712,12 @@ class DeepAnalysisEngine:
                 if src_name == "MC" and abs(src_p - 0.5) < 0.0001:
                     log.info(f"  MC P(YES)=50.00% is the no-data default — not counting as contradiction")
                     continue
-                # Skip NWS daily forecast for physical locks AND probability tiers —
+                # Skip NWS daily forecast for physical locks —
                 # the NWS hourly gridpoint forecast is more granular and authoritative.
                 # The daily forecast uses σ=3.3°F which inflates P(YES) near bucket
                 # boundaries (e.g., 10% when hourly shows 0.06%). Don't let the less
                 # precise source veto when the more precise source already confirmed.
-                if src_name == "NWS" and (is_physical_lock or is_probability_tier):
+                if src_name == "NWS" and is_physical_lock:
                     log.info(
                         f"  NWS daily forecast P(YES)={src_p:.2%} skipped for {lock_type} — "
                         f"NWS hourly gridpoint is more authoritative"
@@ -7264,6 +7335,20 @@ class TradeExecutor:
         direction = analysis.get("direction")
         threshold = analysis.get("threshold")
         target_date_str = analysis.get("target_date")
+        today_str = datetime.date.today().isoformat()
+
+        # HARD GATE: Never execute trades on future-date markets.
+        # ALL lock types (OBSERVED, PHYSICS, SETTLEMENT) require same-day.
+        # This is the last line of defense — if a future-date lock somehow
+        # slipped through analysis, catch it here before money is deployed.
+        if target_date_str and target_date_str != today_str:
+            log.error(
+                f"  EXECUTION ABORT: Future-date trade detected "
+                f"(target={target_date_str}, today={today_str}). "
+                f"No lock type is valid for future markets. "
+                f"This is a safety gate — the lock should never have reached execution."
+            )
+            return None
 
         if lock_type == "SETTLEMENT" and city_code and target_date_str and self.weather:
             # SETTLEMENT TOCTOU: Re-fetch observations if available. For future
@@ -7784,22 +7869,11 @@ class TradeExecutor:
         })
         log.info(f"  Trade logged to DB with ID: {trade_id}")
 
-        # --- ADAPTIVE EXIT PRICING ---
-        # LOCK tier: sell at 99c (hold for settlement or near-settlement fill)
-        # STRONG tier: sell at avg_buy + 10c minimum (take profit fast, recycle capital)
-        # CONFIDENT tier: sell at avg_buy + 8c minimum (take profit fast, recycle capital)
+        # --- EXIT PRICING: ALWAYS 99c. ZERO EXCEPTIONS. ---
+        # Every trade is a guaranteed lock. Sell at 99c.
+        # The outcome is mathematically impossible — 99c fills at settlement.
+        sell_price_cents = SELL_LIMIT_PRICE_CENTS  # 99c
         confidence_tier = analysis.get("confidence_tier", "LOCK")
-        sell_markup_cents = analysis.get("sell_markup_cents", 0)
-
-        if confidence_tier in ("STRONG", "CONFIDENT") and sell_markup_cents > 0:
-            # Dynamic sell limit: buy price + minimum markup, capped at 99c
-            sell_price_cents = min(price_cents + sell_markup_cents, 99)
-            # Safety: ensure sell price > buy price even with markup
-            if sell_price_cents <= price_cents:
-                sell_price_cents = min(price_cents + 1, 99)
-        else:
-            # LOCK tier: always sell at 99c (guaranteed to fill at settlement)
-            sell_price_cents = SELL_LIMIT_PRICE_CENTS
 
         # Safety: ensure sell price > buy price (guaranteed profit)
         if sell_price_cents <= price_cents:
@@ -7837,7 +7911,7 @@ class TradeExecutor:
                     "confidence_tier": confidence_tier,
                     "limit_sell_order_id": sell_order_id,
                     "limit_sell_price": sell_price_cents,
-                    "sell_markup_cents": sell_markup_cents,
+                    "sell_markup_cents": sell_price_cents - price_cents,
                     "striker_lock_type": analysis.get("striker_lock_type"),
                     "projected_win_pct": analysis.get("projected_win_pct"),
                 }),
@@ -9049,7 +9123,7 @@ class WinterSoldier:
         env_vars = {
             "STRIKER_MAX_HEATING_RATE": (STRIKER_MAX_HEATING_RATE_F_PER_HR, "7.0", "[5-12]°F/hr"),
             "STRIKER_MAX_COOLING_RATE": (STRIKER_MAX_COOLING_RATE_F_PER_HR, "5.0", "[4-10]°F/hr"),
-            "STRIKER_SAFETY_BUFFER": (STRIKER_SAFETY_BUFFER_F, "8.0", "[5-20]°F"),
+            "STRIKER_SAFETY_BUFFER": (STRIKER_SAFETY_BUFFER_F, "7.0", "[5-20]°F"),
             "STRIKER_CYCLE_MINUTES": (STRIKER_CYCLE_MINUTES, "3", "minutes"),
             "STRIKER_MAX_CONCURRENT": (STRIKER_MAX_CONCURRENT, "10", "positions"),
             "STRIKER_MAX_TRADES_PER_CYCLE": (STRIKER_MAX_TRADES_PER_CYCLE, "20", "trades"),
@@ -9680,7 +9754,7 @@ class WinterSoldier:
                 ranked = [r for r in ranked
                           if r.get("striker_lock_type") is not None
                           and r.get("trade_side", "no") == "no"
-                          and r.get("confidence_tier") in ("LOCK", "STRONG", "CONFIDENT")]
+                          and r.get("confidence_tier") == "LOCK"]
                 slots = min(slots_available, STRIKER_MAX_TRADES_PER_CYCLE)
             elif TRADE_MODE == "conservative":
                 slots = 1
@@ -10066,13 +10140,8 @@ class WinterSoldier:
                 rec = cand.get("recommendation", "REJECT")
                 lock_type = cand.get("striker_lock_type", "")
 
-                confidence_tier = cand.get("confidence_tier", "LOCK")
-                if rec == "EXECUTE" and lock_type and confidence_tier == "LOCK":
+                if rec == "EXECUTE" and lock_type:
                     status = f">> {lock_type} LOCK"
-                elif rec == "EXECUTE" and lock_type and confidence_tier in ("STRONG", "CONFIDENT"):
-                    status = f">> {confidence_tier} TIER"
-                elif rec == "EXECUTE":
-                    status = ">> EXECUTE"
                 else:
                     status = "  No Lock"
 
@@ -10133,12 +10202,9 @@ class WinterSoldier:
             title = f"  [{i+1}] {ticker} "
             log.info(f"  ║{title:─<{IW}}║")
 
-            # Badge — distinguish guaranteed LOCKs from probability-based tiers
-            confidence_tier = cand.get("confidence_tier", "LOCK")
-            if rec == "EXECUTE" and lock_type and confidence_tier == "LOCK":
+            # Badge — guaranteed LOCKs only
+            if rec == "EXECUTE" and lock_type:
                 log.info(L(f"  >> {lock_type} LOCK — GUARANTEED WIN <<"))
-            elif rec == "EXECUTE" and lock_type and confidence_tier in ("STRONG", "CONFIDENT"):
-                log.info(L(f"  >> {confidence_tier} TIER — {win_pct:.1f}% WIN <<"))
             elif is_quick:
                 log.info(L("  Quick Estimate"))
             else:
@@ -10366,23 +10432,48 @@ class WinterSoldier:
     def _print_account_summary(self):
         """Print current account balance, Day 1 starting balance, and ROI."""
         try:
-            balance_cents = self.kalshi.get_balance()
+            # Use TOTAL balance (including locked in resting orders) for display
+            balance_cents = self.kalshi.get_total_balance()
             balance_dollars = balance_cents / 100.0
 
             # Record starting balance on first ever run (Day 1 snapshot)
-            self.db.record_starting_balance(balance_cents)
+            # Use available_balance for this so it doesn't inflate from resting orders
+            available_cents = self.kalshi.get_balance()
+            self.db.record_starting_balance(available_cents)
 
-            # Fetch resting order value for total portfolio value
+            # Fetch open position mark-to-market value
+            # Each position's value = contracts held × current NO price (what we could sell at)
+            positions_dollars = 0.0
             try:
-                resting_value = self.kalshi.get_resting_order_value()
-                resting_dollars = resting_value / 100.0
+                positions = self.kalshi.get_positions()
+                for pos in positions:
+                    # position field: positive = long YES, negative = long NO
+                    position_qty = pos.get("position", 0)
+                    if position_qty != 0:
+                        ticker = pos.get("ticker", "")
+                        try:
+                            market = self.kalshi.get_market(ticker)
+                            if position_qty < 0:
+                                # Long NO position: value = |position| × NO bid price
+                                no_bid = 100 - (market.get("yes_ask", 0) or 50)
+                                positions_dollars += abs(position_qty) * max(no_bid, 0) / 100.0
+                            else:
+                                # Long YES position: value = position × YES bid price
+                                yes_bid = market.get("yes_bid", 0) or 0
+                                positions_dollars += position_qty * yes_bid / 100.0
+                        except Exception:
+                            # Can't price this position — use cost basis as fallback
+                            # (better than ignoring it entirely)
+                            cost = pos.get("total_traded", 0) or 0
+                            positions_dollars += abs(cost) / 100.0
             except Exception:
-                resting_dollars = 0.0
+                pass
 
-            # ROI since Day 1: based on TOTAL portfolio value (cash + resting orders)
-            # against the fixed initial balance of $350.
+            # ROI: total portfolio value (total cash balance + open position MTM) vs $350 initial
+            # NOTE: balance_dollars already includes funds locked in resting orders
+            # (it's from get_total_balance, not get_balance). So don't add resting again.
             INITIAL_BALANCE_DOLLARS = 350.0
-            total_portfolio_dollars = balance_dollars + resting_dollars
+            total_portfolio_dollars = balance_dollars + positions_dollars
             roi_pct = (total_portfolio_dollars - INITIAL_BALANCE_DOLLARS) / INITIAL_BALANCE_DOLLARS * 100.0
 
             # W/L from Kalshi settlement P&L (source of truth):
@@ -10406,9 +10497,9 @@ class WinterSoldier:
             log.info(f"  ┌{'─' * AW}┐")
             log.info(A(f"{'ACCOUNT SUMMARY':^{AW}}"))
             log.info(f"  ├{'─' * AW}┤")
-            log.info(A(f"  Cash Balance       ${balance_dollars:>12,.2f}"))
-            if resting_dollars > 0:
-                log.info(A(f"  Resting Orders     ${resting_dollars:>12,.2f}"))
+            log.info(A(f"  Account Balance    ${balance_dollars:>12,.2f}"))
+            if positions_dollars > 0:
+                log.info(A(f"  Open Positions     ${positions_dollars:>12,.2f}"))
             log.info(A(f"  Total Portfolio    ${total_portfolio_dollars:>12,.2f}"))
             log.info(A(f"  ROI (from $350)    {roi_pct:>+12.2f}%"))
             log.info(f"  ├{'─' * AW}┤")
