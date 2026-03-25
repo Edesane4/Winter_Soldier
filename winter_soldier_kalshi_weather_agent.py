@@ -758,6 +758,39 @@ class WinterSoldierDB:
         row = cursor.fetchone()
         return dict(row) if row else None
 
+    def reset_for_fresh_start(self, new_starting_balance_cents: int):
+        """
+        Reset ALL trade history, W/L stats, circuit breaker, and starting balance
+        for a completely fresh start. The agent starts tracking from NOW with the
+        given balance as the new Day 1 balance.
+
+        WARNING: This is irreversible. All historical trade data is deleted.
+        """
+        cursor = self.conn.cursor()
+
+        # Clear all trade history
+        cursor.execute("DELETE FROM trades")
+        log.info("  RESET: All trade history cleared")
+
+        # Clear circuit breaker logs
+        cursor.execute("DELETE FROM circuit_breaker_log")
+        log.info("  RESET: Circuit breaker logs cleared")
+
+        # Clear signal calibration (optional — keeps learning data)
+        # cursor.execute("DELETE FROM signal_calibration")
+
+        # Reset starting balance to current balance
+        cursor.execute("DELETE FROM starting_balance")
+        today = datetime.datetime.now(datetime.timezone.utc).strftime("%Y-%m-%d")
+        cursor.execute(
+            "INSERT INTO starting_balance (id, balance_cents, recorded_date) VALUES (1, ?, ?)",
+            (new_starting_balance_cents, today)
+        )
+        log.info(f"  RESET: New Day 1 balance set to ${new_starting_balance_cents / 100:,.2f} ({today})")
+
+        self.conn.commit()
+        log.info("  RESET COMPLETE: Fresh start — all stats zeroed, new Day 1 recorded")
+
     def cleanup_phantom_wins(self, kalshi_client) -> int:
         """One-time cleanup: re-check 'win' trades that may be phantom (buy never filled).
 
@@ -7556,6 +7589,21 @@ class ResolutionEngine:
                     log.info(f"  Cost: ${cost/100:.2f} → Payout: ${payout/100:.2f}")
                     log.info(f"  Return: {realized_return:+.1f}%")
                     log.info(f"{'='*60}")
+
+                    # --- Telegram alert: trade resolved ---
+                    try:
+                        emoji = "\u2705" if outcome == "win" else ("\u274c" if outcome == "loss" else "\u26aa")
+                        profit_cents = payout - cost
+                        _send_telegram_alert(
+                            f"<b>{emoji} TRADE RESOLVED</b>\n\n"
+                            f"<b>Ticker:</b> <code>{ticker}</code>\n"
+                            f"<b>Outcome:</b> {outcome.upper()}\n"
+                            f"<b>Cost:</b> ${cost/100:,.2f}\n"
+                            f"<b>Payout:</b> ${payout/100:,.2f}\n"
+                            f"<b>Profit:</b> ${profit_cents/100:+,.2f} ({realized_return:+.1f}%)"
+                        )
+                    except Exception:
+                        pass
                     continue
 
                 # --- Method 2: Portfolio shows no exposure for this ticker ---
@@ -7602,10 +7650,17 @@ class ResolutionEngine:
 
                         if buy_was_filled:
                             # Buy filled + no portfolio exposure = limit sell filled = WIN
-                            payout = contracts * SELL_LIMIT_PRICE_CENTS  # 99c per contract
+                            # Use actual sell price from trade notes (adaptive pricing)
+                            actual_sell_price = SELL_LIMIT_PRICE_CENTS  # default 99c
+                            try:
+                                notes = json.loads(trade.get("notes", "{}"))
+                                actual_sell_price = notes.get("limit_sell_price", SELL_LIMIT_PRICE_CENTS)
+                            except (json.JSONDecodeError, TypeError):
+                                pass
+                            payout = contracts * actual_sell_price
                             realized_return = ((payout - cost) / cost * 100) if cost > 0 else 0
                             outcome = "win"
-                            reason = "limit sell filled (no portfolio exposure, buy confirmed filled)"
+                            reason = f"limit sell filled @ {actual_sell_price}c (no portfolio exposure, buy confirmed filled)"
                         else:
                             # Buy never filled — no actual trade happened
                             payout = 0
@@ -7634,6 +7689,22 @@ class ResolutionEngine:
                     log.info(f"  Cost: ${cost/100:.2f} → Payout: ${payout/100:.2f}")
                     log.info(f"  Return: {realized_return:+.1f}%")
                     log.info(f"{'='*60}")
+
+                    # --- Telegram alert: trade resolved (portfolio) ---
+                    try:
+                        emoji = "\u2705" if outcome == "win" else ("\u274c" if outcome == "loss" else "\u26aa")
+                        profit_cents = payout - cost
+                        _send_telegram_alert(
+                            f"<b>{emoji} TRADE RESOLVED</b>\n\n"
+                            f"<b>Ticker:</b> <code>{ticker}</code>\n"
+                            f"<b>Outcome:</b> {outcome.upper()}\n"
+                            f"<b>Reason:</b> {reason}\n"
+                            f"<b>Cost:</b> ${cost/100:,.2f}\n"
+                            f"<b>Payout:</b> ${payout/100:,.2f}\n"
+                            f"<b>Profit:</b> ${profit_cents/100:+,.2f} ({realized_return:+.1f}%)"
+                        )
+                    except Exception:
+                        pass
                     continue
 
                 # --- Method 2b: Portfolio exists but position is zero ---
@@ -7659,7 +7730,14 @@ class ResolutionEngine:
                         continue
 
                     if buy_was_filled:
-                        payout = contracts * SELL_LIMIT_PRICE_CENTS
+                        # Use actual sell price from trade notes (adaptive pricing)
+                        actual_sell_price = SELL_LIMIT_PRICE_CENTS  # default 99c
+                        try:
+                            notes = json.loads(trade.get("notes", "{}"))
+                            actual_sell_price = notes.get("limit_sell_price", SELL_LIMIT_PRICE_CENTS)
+                        except (json.JSONDecodeError, TypeError):
+                            pass
+                        payout = contracts * actual_sell_price
                         realized_return = ((payout - cost) / cost * 100) if cost > 0 else 0
                         outcome = "win"
                     else:
@@ -7691,6 +7769,22 @@ class ResolutionEngine:
                     log.info(f"  Cost: ${cost/100:.2f} → Payout: ${payout/100:.2f}")
                     log.info(f"  Return: {realized_return:+.1f}%")
                     log.info(f"{'='*60}")
+
+                    # --- Telegram alert: trade resolved (zero exposure) ---
+                    if outcome != "void":  # Don't alert on void (no real trade happened)
+                        try:
+                            emoji = "\u2705" if outcome == "win" else "\u274c"
+                            profit_cents = payout - cost
+                            _send_telegram_alert(
+                                f"<b>{emoji} TRADE RESOLVED</b>\n\n"
+                                f"<b>Ticker:</b> <code>{ticker}</code>\n"
+                                f"<b>Outcome:</b> {outcome.upper()} (limit sell filled)\n"
+                                f"<b>Cost:</b> ${cost/100:,.2f}\n"
+                                f"<b>Payout:</b> ${payout/100:,.2f}\n"
+                                f"<b>Profit:</b> ${profit_cents/100:+,.2f} ({realized_return:+.1f}%)"
+                            )
+                        except Exception:
+                            pass
 
             except Exception as e:
                 log.warning(f"  Could not check resolution for {ticker}: {e}")
@@ -9720,6 +9814,29 @@ class WinterSoldier:
             log.info("\nWinter Soldier received SIGTERM — initiating graceful shutdown.")
             self._shutdown_requested = True
         signal.signal(signal.SIGTERM, _handle_sigterm)
+
+        # --- FRESH START: Reset W/L and trade history if requested ---
+        # Set FRESH_START=1 env var to wipe all trade history and start clean.
+        # The current account balance becomes the new Day 1 starting balance.
+        if os.getenv("FRESH_START", "0") == "1":
+            try:
+                balance_cents = self.kalshi.get_balance()
+                log.info(f"\n{'='*60}")
+                log.info(f"  FRESH START REQUESTED")
+                log.info(f"  Current balance: ${balance_cents / 100:,.2f}")
+                log.info(f"  Wiping all trade history and W/L stats...")
+                self.db.reset_for_fresh_start(balance_cents)
+                log.info(f"  All stats zeroed. New Day 1: ${balance_cents / 100:,.2f}")
+                log.info(f"{'='*60}\n")
+                _send_telegram_alert(
+                    f"<b>FRESH START</b>\n\n"
+                    f"All trade history cleared.\n"
+                    f"New Day 1 balance: <b>${balance_cents / 100:,.2f}</b>\n"
+                    f"W/L ratio reset to 0-0.\n"
+                    f"<i>Winter Soldier is ready to compound.</i>"
+                )
+            except Exception as e:
+                log.error(f"  Fresh start failed: {e}")
 
         # --- Cleanup phantom wins from previous sessions ---
         try:
