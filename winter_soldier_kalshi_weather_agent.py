@@ -810,8 +810,15 @@ class WinterSoldierDB:
         cursor.execute("DELETE FROM circuit_breaker_log")
         log.info("  RESET: Circuit breaker logs cleared")
 
-        # Clear signal calibration (optional — keeps learning data)
-        # cursor.execute("DELETE FROM signal_calibration")
+        # Clear signal calibration — stale bias data from previous session
+        # can poison probability calculations (e.g., +14°F NWS bias from old trades).
+        # Fresh start means fresh calibration.
+        cursor.execute("DELETE FROM signal_calibration")
+        log.info("  RESET: Signal calibration cleared (NWS bias data reset)")
+
+        # Clear learning log — contains poisoned metrics from old session
+        cursor.execute("DELETE FROM learning_log")
+        log.info("  RESET: Learning log cleared")
 
         # Reset starting balance to current balance
         cursor.execute("DELETE FROM starting_balance")
@@ -10372,17 +10379,44 @@ class WinterSoldier:
             # Record starting balance on first ever run (Day 1 snapshot)
             self.db.record_starting_balance(balance_cents)
 
-            # Fetch resting order value for total portfolio value
+            # Fetch resting order value
             try:
                 resting_value = self.kalshi.get_resting_order_value()
                 resting_dollars = resting_value / 100.0
             except Exception:
                 resting_dollars = 0.0
 
-            # ROI since Day 1: based on TOTAL portfolio value (cash + resting orders)
-            # against the fixed initial balance of $350.
+            # Fetch open position mark-to-market value
+            # Each position's value = contracts held × current NO price (what we could sell at)
+            positions_dollars = 0.0
+            try:
+                positions = self.kalshi.get_positions()
+                for pos in positions:
+                    # position field: positive = long YES, negative = long NO
+                    position_qty = pos.get("position", 0)
+                    if position_qty != 0:
+                        ticker = pos.get("ticker", "")
+                        try:
+                            market = self.kalshi.get_market(ticker)
+                            if position_qty < 0:
+                                # Long NO position: value = |position| × NO bid price
+                                no_bid = 100 - (market.get("yes_ask", 0) or 50)
+                                positions_dollars += abs(position_qty) * max(no_bid, 0) / 100.0
+                            else:
+                                # Long YES position: value = position × YES bid price
+                                yes_bid = market.get("yes_bid", 0) or 0
+                                positions_dollars += position_qty * yes_bid / 100.0
+                        except Exception:
+                            # Can't price this position — use cost basis as fallback
+                            # (better than ignoring it entirely)
+                            cost = pos.get("total_traded", 0) or 0
+                            positions_dollars += abs(cost) / 100.0
+            except Exception:
+                pass
+
+            # ROI: total portfolio value (cash + resting orders + position value) vs $350 initial
             INITIAL_BALANCE_DOLLARS = 350.0
-            total_portfolio_dollars = balance_dollars + resting_dollars
+            total_portfolio_dollars = balance_dollars + resting_dollars + positions_dollars
             roi_pct = (total_portfolio_dollars - INITIAL_BALANCE_DOLLARS) / INITIAL_BALANCE_DOLLARS * 100.0
 
             # W/L from Kalshi settlement P&L (source of truth):
@@ -10409,6 +10443,8 @@ class WinterSoldier:
             log.info(A(f"  Cash Balance       ${balance_dollars:>12,.2f}"))
             if resting_dollars > 0:
                 log.info(A(f"  Resting Orders     ${resting_dollars:>12,.2f}"))
+            if positions_dollars > 0:
+                log.info(A(f"  Open Positions     ${positions_dollars:>12,.2f}"))
             log.info(A(f"  Total Portfolio    ${total_portfolio_dollars:>12,.2f}"))
             log.info(A(f"  ROI (from $350)    {roi_pct:>+12.2f}%"))
             log.info(f"  ├{'─' * AW}┤")
