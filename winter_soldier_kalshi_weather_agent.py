@@ -6160,18 +6160,21 @@ class DeepAnalysisEngine:
             independent_source_count = min(gfs_family_count, 1) + non_gfs_count
 
             if len(source_gaps) >= min_settlement_sources and independent_source_count >= 2:
-                # Settlement lock condition: model_p_yes (from LIVE sources only,
-                # GEV excluded) must be < 0.5%. Bootstrap/GEV upper bound is
-                # logged for reference but does NOT gate the lock — it's a
-                # 30-year unconditional probability that can't veto current
-                # live data consensus.
-                if model_p_yes < 0.005:
+                # Settlement lock condition: the agent's combined win percentage
+                # (model_p_no) must be >= 98.7% AFTER all data is computed:
+                # weather APIs (NWS, ensemble, multi-model, VC), Kalshi market
+                # signals (volume, price movement, bid/ask), live observed temps
+                # (METAR station), GEV tail probability, and isotonic recalibration.
+                # model_p_yes at this point already includes ALL of these inputs.
+                # P(YES) < 1.3% = P(NO) >= 98.7% = agent win% >= 98.7%.
+                settlement_win_pct = (1.0 - model_p_yes) * 100.0
+                if model_p_yes < 0.013:
                     lock_type = "SETTLEMENT"
                     lock_reason = (
                         f"ALL sources confirm impossibility: [{', '.join(source_gaps)}] "
                         f"({len(source_gaps)}/{min_settlement_sources} required, "
-                        f"{independent_source_count} independent families"
-                        f"{', FUTURE DATE' if is_future else ''}). "
+                        f"{independent_source_count} independent families). "
+                        f"Agent Win%={settlement_win_pct:.2f}% (>= 98.7% required). "
                         f"Model P(YES)={model_p_yes:.4%}. "
                         f"Strike {threshold}°F is unreachable."
                     )
@@ -6179,7 +6182,8 @@ class DeepAnalysisEngine:
                 elif len(source_gaps) >= min_settlement_sources:
                     log.info(
                         f"  SETTLEMENT BLOCKED: {len(source_gaps)} sources confirm but "
-                        f"model P(YES)={model_p_yes:.4%} >= 0.50% threshold"
+                        f"agent win%={settlement_win_pct:.2f}% < 98.7% required "
+                        f"(model P(YES)={model_p_yes:.4%} >= 1.3% threshold)"
                     )
             elif len(source_gaps) >= min_settlement_sources and independent_source_count < 2:
                 log.info(
