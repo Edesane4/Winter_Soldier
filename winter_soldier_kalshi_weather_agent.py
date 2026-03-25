@@ -7174,7 +7174,7 @@ class TradeExecutor:
         # --- Telegram alert: trade completed ---
         try:
             tg_trade_msg = (
-                f"<b>🚨🚨 Homecoming…One…Freight car. 🚨🚨</b>\n\n"
+                f"<b>💥 PEW PEW 💥</b>\n\n"
                 f"<b>Ticker:</b> <code>{ticker}</code>\n"
                 f"<b>Agent Win %:</b> {win_pct:.2f}%\n"
                 f"<b>Total Contracts:</b> {total_contracts}\n"
