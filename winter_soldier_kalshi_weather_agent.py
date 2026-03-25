@@ -5768,11 +5768,43 @@ class DeepAnalysisEngine:
                 return analysis
 
         # ═══════════════════════════════════════════════════════════════
+        # DATA VALIDATION GATE: Verify minimum required data before ANY lock
+        # ═══════════════════════════════════════════════════════════════
+        # Winter Soldier must have collected real data from weather APIs
+        # before it can determine a lock. Without sufficient data, no win%
+        # is computed and no trade fires. This prevents false flags from
+        # missing or stale data sources.
+        observed_max = analysis.get("observed_max")
+        _nws_hourly = analysis.get("nws_hourly_max")
+        _mc_p = analysis.get("mc_p_yes")
+        _nws_p = analysis.get("nws_p_yes")
+
+        # For OBSERVED/PHYSICS locks: MUST have station observations
+        # For ANY lock: MUST have at least 2 of: NWS hourly, MC ensemble, NWS point
+        data_sources_present = sum([
+            observed_max is not None,
+            _nws_hourly is not None,
+            _mc_p is not None and abs(_mc_p - 0.5) > 0.0001,  # 0.5 = no data default
+            _nws_p is not None,
+        ])
+
+        if data_sources_present < 2:
+            analysis["rejection_reason"] = (
+                f"DATA VALIDATION FAIL: Only {data_sources_present}/4 data sources present "
+                f"(obs={'YES' if observed_max is not None else 'NO'}, "
+                f"nws_hr={'YES' if _nws_hourly is not None else 'NO'}, "
+                f"mc={'YES' if (_mc_p is not None and abs(_mc_p - 0.5) > 0.0001) else 'NO'}, "
+                f"nws={'YES' if _nws_p is not None else 'NO'}). "
+                f"Need 2+ sources before any lock can be declared."
+            )
+            log.warning(f"  {analysis['rejection_reason']}")
+            return analysis
+
+        # ═══════════════════════════════════════════════════════════════
         # LOCK TYPE 1: OBSERVED LOCK
         # HIGH: Station recorded today's max far below strike. Temp dropping.
         # LOW:  Station recorded today's min far above strike. Temp rising.
         # ═══════════════════════════════════════════════════════════════
-        observed_max = analysis.get("observed_max")
 
         # SAFETY: Reject OBSERVED locks if observation data is flagged as stale.
         # A stale observation (>3 hours old) may be missing the current peak/trough,
@@ -6166,99 +6198,27 @@ class DeepAnalysisEngine:
             )
 
         # ═══════════════════════════════════════════════════════════════
-        # VERDICT — GRADUATED CONFIDENCE TIERS
+        # VERDICT — LOCKS ONLY. NO PROBABILITY BETS.
         #
-        # If no physics LOCK was detected, check if the combined model
-        # probability qualifies for STRONG or CONFIDENT tiers.
-        # These are NOT guaranteed — they carry real risk (~3-6%) but
-        # compound wins across more trades per day with tiered sizing.
+        # Winter Soldier fires ONLY on OBSERVED, PHYSICS, or SETTLEMENT
+        # locks — outcomes that are mathematically impossible.
+        # STRONG and CONFIDENT tiers have been removed. They were
+        # probability bets disguised as locks. A 97% model probability
+        # is NOT a guarantee — the LA 69-70° disaster proved this.
+        #
+        # If no lock was detected, the trade is rejected. Period.
         # ═══════════════════════════════════════════════════════════════
         if lock_type is None:
+            # No physics lock detected. STRIKER mode ONLY fires on guaranteed
+            # locks (OBSERVED, PHYSICS, SETTLEMENT). No probability bets.
             model_p_no = 1.0 - model_p_yes
-
-            # --- TIME-GATED CONFIDENCE ---
-            # STRONG/CONFIDENT tiers represent high-probability but NOT guaranteed
-            # outcomes. Forecast error grows with time horizon, so these tiers
-            # MUST only fire when settlement is close enough that the model
-            # probability reflects reality rather than an optimistic extrapolation.
-            #
-            # At 18-24hrs out, a 98% model P(NO) on a 2°F bucket is meaningless —
-            # NWS error alone spans 4-6°F, making the real probability ~60-80%.
-            # Restrict STRONG/CONFIDENT to short time horizons where observations
-            # anchor the forecast and error bars have collapsed.
-            hours_to_settle = analysis.get("time_to_settlement_hours", 24.0)
-            is_same_day = (target_date_str == today_str)
-
-            # Gate: same-day requirement
-            tier_allowed = True
-            tier_block_reason = ""
-            if REQUIRE_SAME_DAY_FOR_TIERS and not is_same_day:
-                tier_allowed = False
-                tier_block_reason = (
-                    f"STRONG/CONFIDENT blocked: future-date market "
-                    f"(target={target_date_str}, today={today_str}). "
-                    f"Non-LOCK tiers require same-day markets with observed temps. "
-                    f"Only SETTLEMENT LOCK can fire on future dates."
-                )
-
-            # --- STRONG TIER: P(NO) >= 97%, 3+ sources, max 8hrs to settlement ---
-            if tier_allowed and model_p_no >= CONFIDENCE_TIER_STRONG_P_NO:
-                if hours_to_settle > STRONG_MAX_HOURS_TO_SETTLEMENT:
-                    log.info(f"  STRONG tier blocked: {hours_to_settle:.1f}h to settlement "
-                             f"> {STRONG_MAX_HOURS_TO_SETTLEMENT}h max. "
-                             f"Forecast error too high at this horizon.")
-                else:
-                    # Run corroboration check with STRONG-tier thresholds
-                    strong_corr = self._count_corroborating_sources(
-                        analysis, candidate, threshold, direction, lock_type="STRONG"
-                    )
-                    if (strong_corr["count"] >= CONFIDENCE_TIER_STRONG_MIN_SOURCES
-                            and not strong_corr.get("contradictions")):
-                        lock_type = "STRONG"
-                        lock_reason = (
-                            f"STRONG TIER: Model P(NO)={model_p_no:.2%} >= {CONFIDENCE_TIER_STRONG_P_NO:.0%} "
-                            f"with {strong_corr['count']}/{CONFIDENCE_TIER_STRONG_MIN_SOURCES} sources "
-                            f"[{', '.join(strong_corr['names'])}]. "
-                            f"P(YES)={model_p_yes:.4%}. Strike {threshold}°F. "
-                            f"Settlement in {hours_to_settle:.1f}h."
-                        )
-                        log.info(f"  STRONG LOCK: {lock_reason}")
-
-            # --- CONFIDENT TIER: P(NO) >= 94%, 2+ sources, max 6hrs to settlement ---
-            if lock_type is None and tier_allowed and model_p_no >= CONFIDENCE_TIER_CONFIDENT_P_NO:
-                if hours_to_settle > CONFIDENT_MAX_HOURS_TO_SETTLEMENT:
-                    log.info(f"  CONFIDENT tier blocked: {hours_to_settle:.1f}h to settlement "
-                             f"> {CONFIDENT_MAX_HOURS_TO_SETTLEMENT}h max. "
-                             f"Forecast error too high at this horizon.")
-                else:
-                    conf_corr = self._count_corroborating_sources(
-                        analysis, candidate, threshold, direction, lock_type="CONFIDENT"
-                    )
-                    if (conf_corr["count"] >= CONFIDENCE_TIER_CONFIDENT_MIN_SOURCES
-                            and not conf_corr.get("contradictions")):
-                        lock_type = "CONFIDENT"
-                        lock_reason = (
-                            f"CONFIDENT TIER: Model P(NO)={model_p_no:.2%} >= {CONFIDENCE_TIER_CONFIDENT_P_NO:.0%} "
-                            f"with {conf_corr['count']}/{CONFIDENCE_TIER_CONFIDENT_MIN_SOURCES} sources "
-                            f"[{', '.join(conf_corr['names'])}]. "
-                            f"P(YES)={model_p_yes:.4%}. Strike {threshold}°F. "
-                            f"Settlement in {hours_to_settle:.1f}h."
-                        )
-                        log.info(f"  CONFIDENT LOCK: {lock_reason}")
-
-            # Log if tier was blocked due to same-day requirement
-            if lock_type is None and not tier_allowed and tier_block_reason:
-                log.info(f"  {tier_block_reason}")
-
-            # --- No tier qualified ---
-            if lock_type is None:
-                analysis["rejection_reason"] = (
-                    f"STRIKER: No lock or confidence tier triggered. "
-                    f"P(YES)={model_p_yes:.2%}, P(NO)={model_p_no:.2%}, "
-                    f"observed_max={observed_max}, "
-                    f"threshold={threshold}°F. Insufficient confidence — standing down."
-                )
-                return analysis
+            analysis["rejection_reason"] = (
+                f"STRIKER: No lock detected. "
+                f"P(YES)={model_p_yes:.2%}, P(NO)={model_p_no:.2%}, "
+                f"observed_max={observed_max}, "
+                f"threshold={threshold}°F. Only LOCKS fire — standing down."
+            )
+            return analysis
 
         # ═══════════════════════════════════════════════════════════════
         # LOCK CANDIDATE DETECTED — Run verification gauntlet before
@@ -6280,24 +6240,21 @@ class DeepAnalysisEngine:
         analysis["recommendation"] = "EXECUTE"
         analysis["trade_side"] = "no"
 
-        # Set tier-specific position sizing and projected win %
-        if lock_type in ("OBSERVED", "PHYSICS", "SETTLEMENT"):
-            # Physics-proven or settlement-consensus: 100% position, 100% win
-            analysis["striker_max_pct"] = STRIKER_MAX_POSITION_PCT
+        # Position sizing by lock type:
+        #   OBSERVED/PHYSICS: 75% of balance — physically impossible, time has passed
+        #   SETTLEMENT:       25% of balance — all sources unanimous but no physics proof
+        # All locks are 100% projected win. All sell at 99c. No exceptions.
+        if lock_type in ("OBSERVED", "PHYSICS"):
+            analysis["striker_max_pct"] = 0.75
             analysis["projected_win_pct"] = 100.0
             analysis["confidence_tier"] = "LOCK"
-        elif lock_type == "STRONG":
-            analysis["striker_max_pct"] = CONFIDENCE_TIER_STRONG_POSITION_PCT
-            analysis["projected_win_pct"] = (1.0 - model_p_yes) * 100.0
-            analysis["confidence_tier"] = "STRONG"
-            analysis["sell_markup_cents"] = CONFIDENCE_TIER_STRONG_MIN_MARKUP_CENTS
-        elif lock_type == "CONFIDENT":
-            analysis["striker_max_pct"] = CONFIDENCE_TIER_CONFIDENT_POSITION_PCT
-            analysis["projected_win_pct"] = (1.0 - model_p_yes) * 100.0
-            analysis["confidence_tier"] = "CONFIDENT"
-            analysis["sell_markup_cents"] = CONFIDENCE_TIER_CONFIDENT_MIN_MARKUP_CENTS
+        elif lock_type == "SETTLEMENT":
+            analysis["striker_max_pct"] = 0.25
+            analysis["projected_win_pct"] = 100.0
+            analysis["confidence_tier"] = "LOCK"
         else:
-            analysis["striker_max_pct"] = STRIKER_MAX_POSITION_PCT
+            # Should never reach here — all lock types covered above
+            analysis["striker_max_pct"] = 0.25
             analysis["projected_win_pct"] = 100.0
             analysis["confidence_tier"] = "LOCK"
 
@@ -6328,20 +6285,11 @@ class DeepAnalysisEngine:
 
         # ─── CHECK 1: MULTI-SOURCE CORROBORATION ────────────────────
         # LOCK tiers: already corroborated during detection, re-verify here.
-        # STRONG/CONFIDENT: already passed corroboration during tier detection.
-        if is_lock_tier:
-            corroboration = self._count_corroborating_sources(
-                analysis, candidate, threshold, direction, lock_type=lock_type
-            )
-            min_corroboration = 2
-        else:
-            # STRONG/CONFIDENT already ran corroboration — re-run for logging
-            corroboration = self._count_corroborating_sources(
-                analysis, candidate, threshold, direction, lock_type=lock_type
-            )
-            min_corroboration = (CONFIDENCE_TIER_STRONG_MIN_SOURCES
-                                 if lock_type == "STRONG"
-                                 else CONFIDENCE_TIER_CONFIDENT_MIN_SOURCES)
+        # All trades are LOCKs — verify corroboration
+        corroboration = self._count_corroborating_sources(
+            analysis, candidate, threshold, direction, lock_type=lock_type
+        )
+        min_corroboration = 2  # Minimum 2 independent sources for any lock
 
         log.info(
             f"  CORROBORATION: {corroboration['count']}/{min_corroboration} sources "
@@ -6400,66 +6348,42 @@ class DeepAnalysisEngine:
         log.info(f"  SIMULATION VERIFIED ({lock_type}): {sim_summary}")
 
         # ─── CHECK 3: MARKET DIVERGENCE ESCALATION ────────────────────
-        # For LOCK tiers: if market strongly disagrees, demand 3+ sources.
-        # For STRONG/CONFIDENT: if market strongly disagrees (NO < 20c),
-        # REJECT — we don't override strong market consensus on probability trades.
+        # If market strongly disagrees (implies 80%+ YES), demand 3+ sources.
+        # A true lock should have overwhelming evidence — if only 1-2 sources
+        # say NO while the market says 80%+ YES, something is wrong.
         if market_yes_implied >= 0.80:
-            if is_lock_tier:
-                log.warning(
-                    f"  MARKET DIVERGENCE: Market implies {market_yes_implied:.0%} YES "
-                    f"(NO={no_price_cents}¢). Escalating corroboration to 3+ sources."
-                )
-                if corroboration["count"] < 3:
-                    analysis["striker_lock_type"] = None
-                    analysis["recommendation"] = "REJECT"
-                    analysis["projected_win_pct"] = model_p_no * 100.0
-                    analysis["rejection_reason"] = (
-                        f"MARKET DIVERGENCE BLOCK: Market implies {market_yes_implied:.0%} YES "
-                        f"but only {corroboration['count']}/3 sources corroborate NO. "
-                        f"Refusing to override strong market consensus without overwhelming evidence."
-                    )
-                    log.error(f"  {analysis['rejection_reason']}")
-                    return analysis
-                log.info(
-                    f"  MARKET DIVERGENCE CLEARED: {corroboration['count']}/3 sources override market"
-                )
-            else:
-                # STRONG/CONFIDENT cannot override extreme market disagreement
+            log.warning(
+                f"  MARKET DIVERGENCE: Market implies {market_yes_implied:.0%} YES "
+                f"(NO={no_price_cents}¢). Escalating corroboration to 3+ sources."
+            )
+            if corroboration["count"] < 3:
                 analysis["striker_lock_type"] = None
                 analysis["recommendation"] = "REJECT"
                 analysis["projected_win_pct"] = model_p_no * 100.0
                 analysis["rejection_reason"] = (
-                    f"MARKET DIVERGENCE BLOCK: {lock_type} tier rejected — market implies "
-                    f"{market_yes_implied:.0%} YES (NO={no_price_cents}¢). "
-                    f"Probability-based tiers cannot override extreme market disagreement."
+                    f"MARKET DIVERGENCE BLOCK: Market implies {market_yes_implied:.0%} YES "
+                    f"but only {corroboration['count']}/3 sources corroborate NO. "
+                    f"Refusing to override strong market consensus without overwhelming evidence."
                 )
-                log.warning(f"  {analysis['rejection_reason']}")
+                log.error(f"  {analysis['rejection_reason']}")
                 return analysis
+            log.info(
+                f"  MARKET DIVERGENCE CLEARED: {corroboration['count']}/3 sources override market"
+            )
 
         # ─── CHECK 4: POSITION SIZING CAP ─────────────────────────────
-        # LOCK tiers: scale with market agreement (full gauntlet).
-        # STRONG/CONFIDENT: use tier-defined caps, further scaled by market.
-        if is_lock_tier:
-            if no_price_cents >= 70:
-                position_cap = STRIKER_MAX_POSITION_PCT
-            elif no_price_cents >= 40:
-                position_cap = min(STRIKER_MAX_POSITION_PCT, 0.50)
-            elif no_price_cents >= 20:
-                position_cap = min(STRIKER_MAX_POSITION_PCT, 0.25)
-            else:
-                position_cap = min(STRIKER_MAX_POSITION_PCT, 0.10)
+        # LOCK only. Position cap starts at 75% (OBS/PHYS) or 25% (SETTLEMENT).
+        # If market strongly disagrees (NO price is low), reduce further.
+        # This is a safety layer — if a lock is real, NO price should be high.
+        base_cap = analysis["striker_max_pct"]  # 0.75 or 0.25 from lock type
+        if no_price_cents >= 70:
+            position_cap = base_cap                   # Market agrees — full allocation
+        elif no_price_cents >= 40:
+            position_cap = base_cap * 0.50            # Moderate disagreement — halve it
+        elif no_price_cents >= 20:
+            position_cap = base_cap * 0.25            # Strong disagreement — quarter it
         else:
-            # STRONG/CONFIDENT: start with tier cap, further reduce if market disagrees
-            tier_cap = analysis["striker_max_pct"]
-            if no_price_cents >= 60:
-                position_cap = tier_cap  # Market roughly agrees
-            elif no_price_cents >= 40:
-                position_cap = tier_cap * 0.75  # Moderate market disagreement
-            elif no_price_cents >= 20:
-                position_cap = tier_cap * 0.50  # Strong market disagreement
-            else:
-                # Should not reach here (blocked by market divergence check above)
-                position_cap = tier_cap * 0.25
+            position_cap = base_cap * 0.10            # Extreme disagreement — minimal
 
         if position_cap < analysis["striker_max_pct"]:
             log.warning(
@@ -6542,18 +6466,13 @@ class DeepAnalysisEngine:
         # Threshold logic varies by lock type:
         # OBSERVED/PHYSICS: relaxed (proven by physics, just need directional confirmation)
         # SETTLEMENT: strict (purely probability-based, needs tight consensus)
-        # STRONG: moderate (high probability, sources must broadly agree)
-        # CONFIDENT: moderate (good probability, sources must agree on direction)
+        # OBSERVED/PHYSICS: relaxed (proven by physics, just need directional confirmation)
+        # SETTLEMENT: strict (all sources must unanimously agree)
         is_physical_lock = lock_type in ("OBSERVED", "PHYSICS")
-        is_probability_tier = lock_type in ("STRONG", "CONFIDENT")
         if is_physical_lock:
             prob_threshold = 0.05     # 5% — physics proves it, just confirm direction
             mc_prob_threshold = 0.05  # 5%
             temp_gap = 1.0            # 1°F directional confirmation
-        elif is_probability_tier:
-            prob_threshold = 0.10     # 10% — sources should lean NO but don't need certainty
-            mc_prob_threshold = 0.10  # 10%
-            temp_gap = 3.0            # 3°F gap — meaningful but not extreme
         else:
             prob_threshold = 0.001    # 0.1% — strict for SETTLEMENT
             mc_prob_threshold = 0.005 # 0.5%
@@ -7832,22 +7751,10 @@ class TradeExecutor:
         })
         log.info(f"  Trade logged to DB with ID: {trade_id}")
 
-        # --- ADAPTIVE EXIT PRICING ---
-        # LOCK tier: sell at 99c (hold for settlement or near-settlement fill)
-        # STRONG tier: sell at avg_buy + 10c minimum (take profit fast, recycle capital)
-        # CONFIDENT tier: sell at avg_buy + 8c minimum (take profit fast, recycle capital)
-        confidence_tier = analysis.get("confidence_tier", "LOCK")
-        sell_markup_cents = analysis.get("sell_markup_cents", 0)
-
-        if confidence_tier in ("STRONG", "CONFIDENT") and sell_markup_cents > 0:
-            # Dynamic sell limit: buy price + minimum markup, capped at 99c
-            sell_price_cents = min(price_cents + sell_markup_cents, 99)
-            # Safety: ensure sell price > buy price even with markup
-            if sell_price_cents <= price_cents:
-                sell_price_cents = min(price_cents + 1, 99)
-        else:
-            # LOCK tier: always sell at 99c (guaranteed to fill at settlement)
-            sell_price_cents = SELL_LIMIT_PRICE_CENTS
+        # --- EXIT PRICING: ALWAYS 99c. ZERO EXCEPTIONS. ---
+        # Every trade is a guaranteed lock. Sell at 99c.
+        # The outcome is mathematically impossible — 99c fills at settlement.
+        sell_price_cents = SELL_LIMIT_PRICE_CENTS  # 99c
 
         # Safety: ensure sell price > buy price (guaranteed profit)
         if sell_price_cents <= price_cents:
@@ -9728,7 +9635,7 @@ class WinterSoldier:
                 ranked = [r for r in ranked
                           if r.get("striker_lock_type") is not None
                           and r.get("trade_side", "no") == "no"
-                          and r.get("confidence_tier") in ("LOCK", "STRONG", "CONFIDENT")]
+                          and r.get("confidence_tier") == "LOCK"]
                 slots = min(slots_available, STRIKER_MAX_TRADES_PER_CYCLE)
             elif TRADE_MODE == "conservative":
                 slots = 1
@@ -10114,13 +10021,8 @@ class WinterSoldier:
                 rec = cand.get("recommendation", "REJECT")
                 lock_type = cand.get("striker_lock_type", "")
 
-                confidence_tier = cand.get("confidence_tier", "LOCK")
-                if rec == "EXECUTE" and lock_type and confidence_tier == "LOCK":
+                if rec == "EXECUTE" and lock_type:
                     status = f">> {lock_type} LOCK"
-                elif rec == "EXECUTE" and lock_type and confidence_tier in ("STRONG", "CONFIDENT"):
-                    status = f">> {confidence_tier} TIER"
-                elif rec == "EXECUTE":
-                    status = ">> EXECUTE"
                 else:
                     status = "  No Lock"
 
@@ -10181,12 +10083,9 @@ class WinterSoldier:
             title = f"  [{i+1}] {ticker} "
             log.info(f"  ║{title:─<{IW}}║")
 
-            # Badge — distinguish guaranteed LOCKs from probability-based tiers
-            confidence_tier = cand.get("confidence_tier", "LOCK")
-            if rec == "EXECUTE" and lock_type and confidence_tier == "LOCK":
+            # Badge — guaranteed LOCKs only
+            if rec == "EXECUTE" and lock_type:
                 log.info(L(f"  >> {lock_type} LOCK — GUARANTEED WIN <<"))
-            elif rec == "EXECUTE" and lock_type and confidence_tier in ("STRONG", "CONFIDENT"):
-                log.info(L(f"  >> {confidence_tier} TIER — {win_pct:.1f}% WIN <<"))
             elif is_quick:
                 log.info(L("  Quick Estimate"))
             else:
