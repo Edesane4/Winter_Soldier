@@ -1869,15 +1869,15 @@ class WeatherDataEngine:
             has_overnight = any(h in hours for h in range(0, 7))   # 12 AM - 6 AM
             if not has_peak:
                 partial_dates[date_str] = "missing_peak"
-                log.warning(
-                    f"  PARTIAL HOURLY: {date_str} missing afternoon peak hours (12-18). "
-                    f"daily_max={daily_max.get(date_str)}°F may be too low."
+                log.debug(
+                    f"  Partial hourly: {date_str} missing peak hours (12-18). "
+                    f"daily_max={daily_max.get(date_str)}°F — normal if market hasn't reached peak yet."
                 )
             if not has_overnight:
                 partial_dates[date_str] = partial_dates.get(date_str, "") + "missing_overnight"
-                log.warning(
-                    f"  PARTIAL HOURLY: {date_str} missing overnight hours (0-6). "
-                    f"daily_min={daily_min.get(date_str)}°F may be too high."
+                log.debug(
+                    f"  Partial hourly: {date_str} missing overnight hours (0-6). "
+                    f"daily_min={daily_min.get(date_str)}°F — normal during daytime."
                 )
 
         # Return both max and min in a combined structure, with partial coverage flags
@@ -2013,9 +2013,9 @@ class WeatherDataEngine:
             for date_str, temps in daily_temps.items():
                 obs_count = temps.get("obs_count", 0)
                 if obs_count < 12:
-                    log.warning(
-                        f"  SPARSE OBS: {station_id} {date_str} has only {obs_count} readings "
-                        f"(expected ~24). Min={temps['min']}°F may be unreliable."
+                    log.info(
+                        f"  Sparse obs: {station_id} {date_str} has {obs_count}/24 readings. "
+                        f"Min={temps['min']}°F — lock detection uses safety buffer to account for gaps."
                     )
 
             # Freshness check: flag stale observations so consumers can reject them
@@ -2413,12 +2413,14 @@ class WeatherDataEngine:
                     cli_report_date = product_issue_date
 
                 # Reject if CLI report date doesn't match target date
+                # NOTE: This is EXPECTED for today's target — the CLI for today
+                # doesn't exist yet (today's observations haven't completed).
+                # The most recent CLI covers yesterday. Only log at debug level
+                # for mismatches since they're normal operating behavior.
                 if cli_report_date and cli_report_date != target_date:
-                    log.warning(
-                        f"  CLI DATE MISMATCH: Report covers {cli_report_date}, "
-                        f"but target is {target_date}. Discarding to prevent "
-                        f"stale data contamination (high={result['high']}°F, "
-                        f"low={result['low']}°F)."
+                    log.debug(
+                        f"  CLI report covers {cli_report_date}, "
+                        f"target is {target_date} — skipping (normal for today's target)."
                     )
                     return None
 
@@ -2621,13 +2623,24 @@ class WeatherDataEngine:
                                 "past_forecast": past_forecast,
                             }
                             break
-                # Diagnostic: if no models matched, log what dates the API returned
+                # Diagnostic: if no models matched, log exactly what the API returned
                 if not results and response_list:
                     sample = response_list[0]
-                    sample_dates = sample.get("daily", {}).get("time", [])
-                    log.warning(f"  Multi-model: parsed {len(response_list)} model blocks but "
-                                f"none matched target_date={target_date}. "
-                                f"Dates in response: {sample_dates[:6]}")
+                    sample_daily = sample.get("daily", {})
+                    sample_dates = sample_daily.get("time", [])
+                    sample_keys = list(sample_daily.keys())[:8]
+                    sample_highs = sample_daily.get("temperature_2m_max", [])[:3]
+                    log.warning(f"  Multi-model DIAG: {len(response_list)} blocks parsed, "
+                                f"0 matched target={target_date}. "
+                                f"Dates={sample_dates[:6]}, "
+                                f"daily_keys={sample_keys}, "
+                                f"highs_sample={sample_highs}")
+                elif not results and not response_list:
+                    # Response parsed but produced empty list
+                    raw_type = type(raw).__name__
+                    raw_keys = list(raw.keys())[:10] if isinstance(raw, dict) else "N/A"
+                    log.warning(f"  Multi-model DIAG: empty response_list. "
+                                f"raw_type={raw_type}, keys={raw_keys}")
 
             except Exception as e:
                 log.warning(f"Multi-model batch parse failed: {e}")
@@ -2656,6 +2669,9 @@ class WeatherDataEngine:
                                         "low": lows[i] if i < len(lows) else None,
                                         "model": model_name,
                                     }
+                            # Date not found in fallback response
+                            log.debug(f"  Multi-model fallback {model_name}: "
+                                      f"dates={dates[:4]}, target={target_date} — no match")
                             break
                         elif r.status_code == 429 and attempt == 0:
                             _time.sleep(3)
@@ -2674,7 +2690,7 @@ class WeatherDataEngine:
         if results:
             log.info(f"  Multi-model: {len(results)}/7 models OK for {city_code} on {target_date}")
             return results
-        log.warning(f"  Multi-model: all 7 models failed for {city_code} on {target_date}")
+        log.info(f"  Multi-model: no data for {city_code} on {target_date} (see DIAG above if first occurrence)")
         return None
 
     def select_best_forecast(self, multi_model: Dict, market_fair_value: float,
@@ -4647,10 +4663,9 @@ class DeepAnalysisEngine:
                         observed_max = None
                         cli_temp = None
                     elif delta > 3:
-                        log.warning(
-                            f"  CLI-OBS DIVERGENCE: CLI={cli_temp}°F vs obs={observed_max}°F "
-                            f"(delta={cli_temp - observed_max:+.0f}°F). CLI is the settlement "
-                            f"source — using CLI value for lock decisions."
+                        log.info(
+                            f"  CLI-OBS: CLI={cli_temp}°F vs obs={observed_max}°F "
+                            f"(delta={cli_temp - observed_max:+.0f}°F). Using CLI (settlement source)."
                         )
                         # CLI is the settlement source — prefer it over our observations
                         observed_max = cli_temp
