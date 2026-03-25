@@ -1416,7 +1416,7 @@ class KalshiAPIClient:
 
     def get_balance(self) -> int:
         """
-        Get current AVAILABLE account balance in cents.
+        Get current AVAILABLE account balance in cents (for trade sizing).
 
         Uses 'available_balance' (spendable cash not locked in resting orders)
         rather than 'balance' (total including locked funds). This prevents
@@ -1427,9 +1427,22 @@ class KalshiAPIClient:
             Available balance in cents (integer). Divide by 100 for dollars.
         """
         result = self._request("GET", "/portfolio/balance")
-        # Prefer available_balance (spendable) over balance (total including locked).
-        # Fall back to balance if available_balance not present (older API versions).
         return result.get("available_balance", result.get("balance", 0))
+
+    def get_total_balance(self) -> int:
+        """
+        Get TOTAL cash balance in cents (including funds locked in resting orders).
+
+        This is for portfolio display, NOT trade sizing. It shows the full
+        cash value on the account regardless of order commitments.
+
+        Returns:
+            Total cash balance in cents.
+        """
+        result = self._request("GET", "/portfolio/balance")
+        # 'balance' includes funds locked in resting orders.
+        # 'available_balance' is the subset that's freely spendable.
+        return result.get("balance", result.get("available_balance", 0))
 
     def get_positions(self) -> List[Dict]:
         """Get all current open positions with pagination."""
@@ -6002,8 +6015,14 @@ class DeepAnalysisEngine:
         # HIGH: Strike is far above all forecasts (can't reach up).
         # LOW:  Strike is far below all forecasts (can't drop down).
         # Requires: 20°F+ gap from ALL sources to strike.
+        #
+        # SAME-DAY ONLY: Settlement locks CANNOT fire on future-date
+        # markets. Forecasts 24+ hours out shift 5-10°F routinely.
+        # A "20°F gap" today can become a "10°F gap" by morning.
+        # Only today's markets have observations to anchor the forecast.
+        # Tomorrow's markets are WATCH TARGETS only — never executable.
         # ═══════════════════════════════════════════════════════════════
-        if lock_type is None:
+        if lock_type is None and target_date_str == today_str:
             source_gaps = []
             # Track source FAMILIES to prevent correlated GFS sources from
             # being triple-counted. NWS point forecast, NWS hourly, and MC
@@ -6137,6 +6156,14 @@ class DeepAnalysisEngine:
                     f"GFS-family={gfs_family_count}, non-GFS={non_gfs_count}. "
                     f"Cannot lock on correlated GFS sources alone."
                 )
+
+        # Log if settlement lock was blocked by same-day requirement
+        if lock_type is None and target_date_str != today_str:
+            log.info(
+                f"  SETTLEMENT BLOCKED: Future-date market (target={target_date_str}). "
+                f"ALL lock types require same-day markets. Tomorrow's forecasts shift "
+                f"5-10°F routinely — no lock is guaranteed on future dates."
+            )
 
         # ═══════════════════════════════════════════════════════════════
         # VERDICT — GRADUATED CONFIDENCE TIERS
@@ -7271,6 +7298,20 @@ class TradeExecutor:
         direction = analysis.get("direction")
         threshold = analysis.get("threshold")
         target_date_str = analysis.get("target_date")
+        today_str = datetime.date.today().isoformat()
+
+        # HARD GATE: Never execute trades on future-date markets.
+        # ALL lock types (OBSERVED, PHYSICS, SETTLEMENT) require same-day.
+        # This is the last line of defense — if a future-date lock somehow
+        # slipped through analysis, catch it here before money is deployed.
+        if target_date_str and target_date_str != today_str:
+            log.error(
+                f"  EXECUTION ABORT: Future-date trade detected "
+                f"(target={target_date_str}, today={today_str}). "
+                f"No lock type is valid for future markets. "
+                f"This is a safety gate — the lock should never have reached execution."
+            )
+            return None
 
         if lock_type == "SETTLEMENT" and city_code and target_date_str and self.weather:
             # SETTLEMENT TOCTOU: Re-fetch observations if available. For future
@@ -10373,18 +10414,14 @@ class WinterSoldier:
     def _print_account_summary(self):
         """Print current account balance, Day 1 starting balance, and ROI."""
         try:
-            balance_cents = self.kalshi.get_balance()
+            # Use TOTAL balance (including locked in resting orders) for display
+            balance_cents = self.kalshi.get_total_balance()
             balance_dollars = balance_cents / 100.0
 
             # Record starting balance on first ever run (Day 1 snapshot)
-            self.db.record_starting_balance(balance_cents)
-
-            # Fetch resting order value
-            try:
-                resting_value = self.kalshi.get_resting_order_value()
-                resting_dollars = resting_value / 100.0
-            except Exception:
-                resting_dollars = 0.0
+            # Use available_balance for this so it doesn't inflate from resting orders
+            available_cents = self.kalshi.get_balance()
+            self.db.record_starting_balance(available_cents)
 
             # Fetch open position mark-to-market value
             # Each position's value = contracts held × current NO price (what we could sell at)
@@ -10414,9 +10451,11 @@ class WinterSoldier:
             except Exception:
                 pass
 
-            # ROI: total portfolio value (cash + resting orders + position value) vs $350 initial
+            # ROI: total portfolio value (total cash balance + open position MTM) vs $350 initial
+            # NOTE: balance_dollars already includes funds locked in resting orders
+            # (it's from get_total_balance, not get_balance). So don't add resting again.
             INITIAL_BALANCE_DOLLARS = 350.0
-            total_portfolio_dollars = balance_dollars + resting_dollars + positions_dollars
+            total_portfolio_dollars = balance_dollars + positions_dollars
             roi_pct = (total_portfolio_dollars - INITIAL_BALANCE_DOLLARS) / INITIAL_BALANCE_DOLLARS * 100.0
 
             # W/L from Kalshi settlement P&L (source of truth):
@@ -10440,9 +10479,7 @@ class WinterSoldier:
             log.info(f"  ┌{'─' * AW}┐")
             log.info(A(f"{'ACCOUNT SUMMARY':^{AW}}"))
             log.info(f"  ├{'─' * AW}┤")
-            log.info(A(f"  Cash Balance       ${balance_dollars:>12,.2f}"))
-            if resting_dollars > 0:
-                log.info(A(f"  Resting Orders     ${resting_dollars:>12,.2f}"))
+            log.info(A(f"  Account Balance    ${balance_dollars:>12,.2f}"))
             if positions_dollars > 0:
                 log.info(A(f"  Open Positions     ${positions_dollars:>12,.2f}"))
             log.info(A(f"  Total Portfolio    ${total_portfolio_dollars:>12,.2f}"))
