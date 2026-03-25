@@ -188,7 +188,7 @@ MAX_CONCURRENT_POSITIONS = int(os.getenv("MAX_CONCURRENT_POSITIONS", "3"))  # Ma
 STRIKER_MAX_POSITION_PCT = float(os.getenv("STRIKER_MAX_POSITION_PCT", "1.00"))  # 100% of bankroll — outcome is guaranteed
 STRIKER_MAX_CONCURRENT = int(os.getenv("STRIKER_MAX_CONCURRENT", "10"))   # 10 simultaneous guaranteed positions
 STRIKER_MAX_TRADES_PER_CYCLE = int(os.getenv("STRIKER_MAX_TRADES_PER_CYCLE", "20"))  # 20 trades per scan
-STRIKER_CYCLE_MINUTES = int(os.getenv("STRIKER_CYCLE_MINUTES", "3"))      # Scan every 3 minutes — speed is edge
+STRIKER_CYCLE_MINUTES = int(os.getenv("STRIKER_CYCLE_MINUTES", "1"))      # Scan every 1 minute — speed is the edge, rate limiter handles throttling
 
 # --- GRADUATED CONFIDENCE TIERS ---
 # Three tiers of trade confidence, each with specific position sizing and exit strategy.
@@ -238,6 +238,40 @@ MIN_HOURS_TO_RESOLUTION = float(os.getenv("MIN_HOURS_TO_RESOLUTION", "2.0"))  # 
 # --- Circuit Breaker ---
 DAILY_LOSS_LIMIT_PCT = float(os.getenv("DAILY_LOSS_LIMIT_PCT", "15.0"))   # Stop trading if daily loss > 15%
 MAX_TRADES_PER_CYCLE = int(os.getenv("MAX_TRADES_PER_CYCLE", "5"))        # Max trades per scan cycle
+
+# --- Per-Series Concentration Limits ---
+# Prevents the agent from loading up on multiple brackets of the SAME underlying
+# temperature event (e.g., 4 different LA high-temp brackets). These brackets are
+# NOT independent — they're all determined by a single temperature reading.
+# If the agent bets "No" on 4 brackets and the temp lands in one of them, the loss
+# on that bracket dwarfs the combined profit from the other three.
+MAX_BRACKETS_PER_SERIES = int(os.getenv("MAX_BRACKETS_PER_SERIES", "2"))           # Max 2 brackets per series/event
+MAX_SERIES_EXPOSURE_PCT = float(os.getenv("MAX_SERIES_EXPOSURE_PCT", "0.35"))      # Max 35% of bankroll in one series
+
+# --- Stop-Loss for Non-Lock Trades ---
+# LOCK trades are mathematically guaranteed — no stop needed.
+# STRONG/CONFIDENT trades have high but NOT certain probability. If the market
+# moves against us (our NO price drops = YES side strengthening), we must cut
+# losses before a small edge trade turns into a portfolio-damaging loss.
+# Stop-loss triggers when our NO position has lost X% of its cost basis.
+STOP_LOSS_ENABLED = os.getenv("STOP_LOSS_ENABLED", "1") == "1"                     # Enable stop-loss (default ON)
+STOP_LOSS_PCT = float(os.getenv("STOP_LOSS_PCT", "25.0"))                          # Sell if position down 25%+
+STOP_LOSS_LOCK_EXEMPT = os.getenv("STOP_LOSS_LOCK_EXEMPT", "1") == "1"             # Exempt LOCK tier (default YES)
+
+# --- Time-Gated Confidence (Forecast Uncertainty Decay) ---
+# NWS forecast error at different horizons for 2°F temperature buckets:
+#   2hr  out: ~1-2°F error → bucket confidence is real
+#   6hr  out: ~2-3°F error → bucket confidence somewhat inflated
+#   12hr out: ~3-4°F error → bucket confidence significantly inflated
+#   24hr out: ~4-6°F error → bucket confidence is fantasy
+#
+# STRONG/CONFIDENT tiers MUST NOT fire when time-to-settlement is too far out.
+# Only LOCK tiers (physics-proven) can fire at any time horizon.
+STRONG_MAX_HOURS_TO_SETTLEMENT = float(os.getenv("STRONG_MAX_HOURS", "8.0"))       # STRONG: max 8hrs to settlement
+CONFIDENT_MAX_HOURS_TO_SETTLEMENT = float(os.getenv("CONFIDENT_MAX_HOURS", "6.0")) # CONFIDENT: max 6hrs to settlement
+# Same-day requirement: STRONG/CONFIDENT only fire on same-day markets
+# where observed temperatures exist to anchor the forecast.
+REQUIRE_SAME_DAY_FOR_TIERS = os.getenv("REQUIRE_SAME_DAY_FOR_TIERS", "1") == "1"  # Default ON
 
 # --- City / Station Mapping ---
 # Maps city codes used in Kalshi tickers to NWS station IDs, coordinates, and names.
@@ -1464,6 +1498,10 @@ class KalshiAPIClient:
             params["status"] = status
         result = self._request("GET", "/portfolio/orders", params=params)
         return result.get("orders", [])
+
+    def cancel_order(self, order_id: str) -> Dict:
+        """Cancel a resting order by order_id."""
+        return self._request("DELETE", f"/portfolio/orders/{order_id}")
 
     def get_fills(self, ticker: str = None, order_id: str = None,
                   min_ts: int = None, max_ts: int = None,
@@ -2926,6 +2964,80 @@ class StatisticalEngine:
 
     def __init__(self, db: WinterSoldierDB):
         self.db = db
+        self._calibration_model = None  # Isotonic regression model
+        self._calibration_n = 0         # Number of trades used to fit
+        self._calibration_fitted_at = 0  # Timestamp of last fit
+
+    def recalibrate(self, force: bool = False):
+        """
+        Fit an isotonic regression model to map raw model P(YES) to
+        calibrated P(YES) based on realized outcomes.
+
+        Isotonic regression is monotone-preserving: if raw model says
+        trade A is riskier than trade B, calibrated output preserves
+        that ordering. But it corrects systematic overconfidence or
+        underconfidence.
+
+        Only fits if we have 50+ resolved trades (need sufficient data
+        for reliable calibration). Re-fits every 25 new trades.
+        """
+        import time as _time
+        try:
+            all_trades = self.db.get_all_resolved_trades()
+            resolved = [t for t in all_trades
+                        if t.get("resolved_outcome") in ("win", "loss")
+                        and t.get("model_p_yes") is not None]
+
+            if len(resolved) < 50:
+                return  # Not enough data for reliable calibration
+
+            # Only re-fit if we have 25+ new trades since last fit
+            if not force and len(resolved) - self._calibration_n < 25:
+                return
+
+            from sklearn.isotonic import IsotonicRegression
+
+            predicted = np.array([t["model_p_yes"] for t in resolved])
+            # actual = 1 if YES won (our NO bet lost), 0 if NO won (we won)
+            actual = np.array([1.0 if t["resolved_outcome"] == "loss" else 0.0
+                               for t in resolved])
+
+            ir = IsotonicRegression(y_min=0.001, y_max=0.999, out_of_bounds="clip")
+            ir.fit(predicted, actual)
+
+            self._calibration_model = ir
+            self._calibration_n = len(resolved)
+            self._calibration_fitted_at = _time.time()
+
+            # Log calibration quality
+            calibrated = ir.predict(predicted)
+            raw_brier = float(np.mean((predicted - actual) ** 2))
+            cal_brier = float(np.mean((calibrated - actual) ** 2))
+            improvement = (1 - cal_brier / raw_brier) * 100 if raw_brier > 0 else 0
+
+            log.info(f"  RECALIBRATION: Fitted on {len(resolved)} trades. "
+                     f"Brier score: raw={raw_brier:.4f} → calibrated={cal_brier:.4f} "
+                     f"({improvement:+.1f}% improvement)")
+
+        except ImportError:
+            log.debug("  scikit-learn not installed — recalibration disabled")
+        except Exception as e:
+            log.debug(f"  Recalibration failed: {e}")
+
+    def calibrate_probability(self, raw_p_yes: float) -> float:
+        """
+        Apply isotonic recalibration to a raw model P(YES) if available.
+
+        If no calibration model is fitted yet, returns the raw probability
+        unchanged. This ensures zero degradation before sufficient data exists.
+        """
+        if self._calibration_model is None:
+            return raw_p_yes
+        try:
+            calibrated = float(self._calibration_model.predict([raw_p_yes])[0])
+            return calibrated
+        except Exception:
+            return raw_p_yes
 
     @staticmethod
     def dynamic_sigma(base_scale: float, city_code: str, metric: str,
@@ -3160,18 +3272,33 @@ class StatisticalEngine:
     def p_yes_from_forecast(forecast_temp: float, threshold: float,
                             direction: str, scale: float = 3.0,
                             range_low: float = None,
-                            range_high: float = None) -> float:
+                            range_high: float = None,
+                            metric: str = None,
+                            city_code: str = None) -> float:
         """
-        Compute P(YES) from a point forecast using Gaussian uncertainty.
+        Compute P(YES) from a point forecast using GEV distribution.
+
+        Uses Generalized Extreme Value (GEV) instead of Gaussian for
+        temperature extremes. GEV correctly models:
+          - Bounded upper tails for daily highs (can't exceed physical limits)
+          - Heavy cold tails for daily lows (arctic outbreaks)
+          - Asymmetric uncertainty (warm/cold sides differ)
+
+        Falls back to Gaussian (GEV shape=0 = Gumbel ≈ Gaussian) when
+        metric is not specified, maintaining backward compatibility.
 
         Handles three market types:
-          - "above": P(temp >= threshold) = sf(threshold, loc=forecast, scale)
-          - "below": P(temp <= threshold) = cdf(threshold, loc=forecast, scale)
-          - "range": P(range_low <= temp <= range_high) = cdf(high) - cdf(low)
-
-        This centralizes the probability calculation so tail vs bucket logic
-        is consistent everywhere and can't diverge.
+          - "above": P(temp >= threshold)
+          - "below": P(temp <= threshold)
+          - "range": P(range_low <= temp <= range_high)
         """
+        # Use GEV when we know the metric (high/low), else Gaussian fallback
+        if metric is not None:
+            shape = StatisticalEngine.get_gev_shape(metric, city_code or "")
+            return StatisticalEngine.p_yes_from_forecast_gev(
+                forecast_temp, threshold, direction, scale=scale,
+                shape=shape, range_low=range_low, range_high=range_high)
+        # Gaussian fallback (shape=0 GEV = Gumbel ≈ Gaussian for small shape)
         from scipy.stats import norm
         if direction == "range" and range_low is not None and range_high is not None:
             return float(norm.cdf(range_high, loc=forecast_temp, scale=scale)
@@ -3180,6 +3307,92 @@ class StatisticalEngine:
             return float(norm.sf(threshold, loc=forecast_temp, scale=scale))
         else:  # "below"
             return float(norm.cdf(threshold, loc=forecast_temp, scale=scale))
+
+    @staticmethod
+    def p_yes_from_forecast_gev(forecast_temp: float, threshold: float,
+                                 direction: str, scale: float = 3.0,
+                                 shape: float = 0.0,
+                                 range_low: float = None,
+                                 range_high: float = None) -> float:
+        """
+        Compute P(YES) using the Generalized Extreme Value (GEV) distribution.
+
+        Temperature extremes (daily high/low) follow GEV, not Gaussian.
+        GEV properly models:
+          - Bounded support (temps can't go to infinity)
+          - Skewness (warm/cold tails are asymmetric)
+          - Fat tails (extreme events are more likely than Gaussian predicts)
+
+        The shape parameter (xi) controls tail behavior:
+          xi = 0:   Gumbel (light tails, similar to Gaussian)
+          xi > 0:   Frechet (heavy right tail — warm extremes more likely)
+          xi < 0:   Weibull (bounded upper tail — physical temp limit)
+
+        For daily highs:  xi ~ -0.05 to -0.15 (bounded above, warm events limited)
+        For daily lows:   xi ~ 0.05 to 0.15 (heavy cold tail, cold snaps)
+
+        Args:
+            forecast_temp: Central forecast (GEV location parameter).
+            threshold: Strike temperature.
+            direction: "above", "below", or "range".
+            scale: GEV scale parameter (spread).
+            shape: GEV shape parameter xi (default 0 = Gumbel).
+            range_low: Lower bound for bucket markets.
+            range_high: Upper bound for bucket markets.
+
+        Returns:
+            P(YES) as float in [0, 1].
+        """
+        from scipy.stats import genextreme
+        # scipy's genextreme uses c = -xi (negated convention)
+        c = -shape
+        if direction == "range" and range_low is not None and range_high is not None:
+            return float(genextreme.cdf(range_high, c, loc=forecast_temp, scale=scale)
+                         - genextreme.cdf(range_low, c, loc=forecast_temp, scale=scale))
+        elif direction == "above":
+            return float(genextreme.sf(threshold, c, loc=forecast_temp, scale=scale))
+        else:  # "below"
+            return float(genextreme.cdf(threshold, c, loc=forecast_temp, scale=scale))
+
+    @staticmethod
+    def get_gev_shape(metric: str, city_code: str = "",
+                      month: int = None) -> float:
+        """
+        Return the GEV shape parameter (xi) for a city's temperature extremes.
+
+        Derived from published NOAA/NWS climate statistics for US cities.
+        Daily high temps have bounded upper tails (xi < 0, Weibull).
+        Daily low temps have heavier cold tails (xi > 0, Frechet).
+
+        Spring months (Mar-May) have wider variance than summer.
+
+        Returns:
+            GEV shape parameter xi.
+        """
+        if month is None:
+            month = datetime.date.today().month
+
+        if metric == "high":
+            # Daily highs: bounded upper tail (can't exceed ~120°F in US)
+            # Spring has wider swings than summer
+            if month in (12, 1, 2):
+                return -0.12  # Winter: tighter bound, less warm extreme potential
+            elif month in (3, 4, 5):
+                return -0.08  # Spring: moderate, transitional weather
+            elif month in (6, 7, 8):
+                return -0.05  # Summer: closer to Gumbel, heat domes possible
+            else:
+                return -0.10  # Fall: cooling, bounded
+        else:  # "low"
+            # Daily lows: heavier cold tail (arctic outbreaks, inversions)
+            if month in (12, 1, 2):
+                return 0.15   # Winter: heavy cold tail, polar vortex events
+            elif month in (3, 4, 5):
+                return 0.10   # Spring: moderate cold tail, late frosts
+            elif month in (6, 7, 8):
+                return 0.05   # Summer: light cold tail, radiative cooling only
+            else:
+                return 0.12   # Fall: increasing cold tail
 
 
 # ============================================================================
@@ -4913,8 +5126,9 @@ class DeepAnalysisEngine:
                     3.0, city_code, metric, target_date_str, analysis=analysis)
                 nws_p_yes = self.stats.p_yes_from_forecast(
                     corrected_nws, threshold, direction, scale=nws_sigma,
-                    range_low=range_low, range_high=range_high)
-                log.info(f"  NWS forecast: {corrected_nws:.1f}°F (σ={nws_sigma:.1f}°F) → P(YES) = {nws_p_yes:.4%}")
+                    range_low=range_low, range_high=range_high,
+                    metric=metric, city_code=city_code)
+                log.info(f"  NWS forecast: {corrected_nws:.1f}°F (σ={nws_sigma:.1f}°F, GEV) → P(YES) = {nws_p_yes:.4%}")
 
         analysis["nws_p_yes"] = nws_p_yes
 
@@ -4932,7 +5146,8 @@ class DeepAnalysisEngine:
                     2.0, city_code, metric, target_date_str, analysis=analysis)
                 nws_hourly_p_yes = self.stats.p_yes_from_forecast(
                     nws_hourly_max, threshold, direction, scale=hourly_sigma,
-                    range_low=range_low, range_high=range_high)
+                    range_low=range_low, range_high=range_high,
+                    metric=metric, city_code=city_code)
                 log.info(f"  NWS hourly max: {nws_hourly_max}°F (σ={hourly_sigma:.1f}°F) → P(YES) = {nws_hourly_p_yes:.4%}")
 
         analysis["nws_hourly_max"] = nws_hourly_max
@@ -5053,7 +5268,8 @@ class DeepAnalysisEngine:
                     3.0, city_code, metric, target_date_str, analysis=analysis)
                 vc_p_yes = self.stats.p_yes_from_forecast(
                     vc_temp, threshold, direction, scale=vc_sigma,
-                    range_low=range_low, range_high=range_high)
+                    range_low=range_low, range_high=range_high,
+                    metric=metric, city_code=city_code)
                 log.info(f"  Visual Crossing: {vc_temp}°F (σ={vc_sigma:.1f}°F) → P(YES) = {vc_p_yes:.4%}")
 
         analysis["vc_p_yes"] = vc_p_yes
@@ -5117,7 +5333,8 @@ class DeepAnalysisEngine:
                     model_spread=model_spread, analysis=analysis)
                 multi_model_p_yes = self.stats.p_yes_from_forecast(
                     model_mean, threshold, direction, scale=mm_sigma,
-                    range_low=range_low, range_high=range_high)
+                    range_low=range_low, range_high=range_high,
+                    metric=metric, city_code=city_code)
                 analysis["multi_model_p_yes"] = multi_model_p_yes
                 log.info(f"  Multi-model P(YES) = {multi_model_p_yes:.4%} (σ={mm_sigma:.1f}°F)")
 
@@ -5137,11 +5354,22 @@ class DeepAnalysisEngine:
 
         # --- Step 5b: Combined Model P(YES) ---
         # All sources now flow into the weighted combination
-        model_p_yes = self.stats.combined_model_probability(
+        raw_model_p_yes = self.stats.combined_model_probability(
             mc_p_yes, nws_p_yes, vc_p_yes,
             nws_hourly_p_yes=nws_hourly_p_yes,
             multi_model_p_yes=multi_model_p_yes,
         )
+
+        # --- Step 5b1: Isotonic Recalibration ---
+        # Apply learned calibration curve if available (50+ resolved trades).
+        # This corrects systematic overconfidence/underconfidence in the raw
+        # combined probability. Zero degradation if no calibration data exists.
+        model_p_yes = self.stats.calibrate_probability(raw_model_p_yes)
+        if abs(model_p_yes - raw_model_p_yes) > 0.001:
+            log.info(f"  RECALIBRATED: P(YES) {raw_model_p_yes:.4%} → {model_p_yes:.4%} "
+                     f"(Δ={model_p_yes - raw_model_p_yes:+.4%})")
+            analysis["raw_model_p_yes"] = raw_model_p_yes
+
         model_p_no = 1.0 - model_p_yes
 
         analysis["model_p_yes"] = model_p_yes
@@ -5314,6 +5542,46 @@ class DeepAnalysisEngine:
             analysis["market_sentiment_score"] = avg_sentiment
             labels = [s[0] for s in sentiment_signals]
             log.info(f"  MARKET SENTIMENT: {avg_sentiment:.2f} ({', '.join(labels)})")
+
+        # --- Step 5b4: Market Signal Probability Adjustment ---
+        # The market reflects information the weather models may not know:
+        # microclimate effects, station reporting quirks, settlement edge cases.
+        # When the market strongly disagrees with the model, nudge P(YES) toward
+        # the market's implied probability. This prevents the model from being
+        # overconfident when the market is screaming the opposite direction.
+        #
+        # Only applies when: (a) market has real volume (not stale/thin), and
+        # (b) market disagrees with model by >15pp. Small disagreements are
+        # the agent's edge — we don't want to neutralize our advantage.
+        market_p_yes_implied = candidate.get("market_p_yes", model_p_yes)
+        market_disagree = market_p_yes_implied - model_p_yes
+        market_vol = candidate.get("volume_24h", 0) or candidate.get("dollar_volume", 0) or 0
+
+        if abs(market_disagree) > 0.15 and market_vol >= 10:
+            # Market strongly disagrees and has real volume behind it.
+            # Bayesian nudge: blend model and market, weighting model heavier
+            # but giving the market a meaningful voice.
+            # Weight: 80% model / 20% market for moderate disagreement,
+            #         70% model / 30% market for extreme disagreement (>30pp).
+            if abs(market_disagree) > 0.30:
+                market_weight = 0.30
+            else:
+                market_weight = 0.20
+
+            blended_p_yes = model_p_yes * (1 - market_weight) + market_p_yes_implied * market_weight
+            market_adj = blended_p_yes - model_p_yes
+
+            if abs(market_adj) > 0.001:
+                log.info(f"  MARKET SIGNAL: Market implies P(YES)={market_p_yes_implied:.1%}, "
+                         f"model says {model_p_yes:.4%}. Disagreement={market_disagree:+.1%} "
+                         f"on volume={market_vol}.")
+                log.info(f"  Adjusting P(YES): {model_p_yes:.4%} → {blended_p_yes:.4%} "
+                         f"({market_adj:+.4%}, {market_weight:.0%} market weight)")
+                model_p_yes = blended_p_yes
+                model_p_no = 1.0 - model_p_yes
+                analysis["model_p_yes"] = model_p_yes
+                analysis["model_p_no"] = model_p_no
+                analysis["market_signal_adjustment"] = market_adj
 
         # --- Current Projected Winning Percentage ---
         # This is the data-driven probability that our NO bet wins, calculated from
@@ -5874,38 +6142,79 @@ class DeepAnalysisEngine:
         if lock_type is None:
             model_p_no = 1.0 - model_p_yes
 
-            # --- STRONG TIER: P(NO) >= 97%, 3+ corroborating sources ---
-            if model_p_no >= CONFIDENCE_TIER_STRONG_P_NO:
-                # Run corroboration check with STRONG-tier thresholds
-                strong_corr = self._count_corroborating_sources(
-                    analysis, candidate, threshold, direction, lock_type="STRONG"
-                )
-                if (strong_corr["count"] >= CONFIDENCE_TIER_STRONG_MIN_SOURCES
-                        and not strong_corr.get("contradictions")):
-                    lock_type = "STRONG"
-                    lock_reason = (
-                        f"STRONG TIER: Model P(NO)={model_p_no:.2%} >= {CONFIDENCE_TIER_STRONG_P_NO:.0%} "
-                        f"with {strong_corr['count']}/{CONFIDENCE_TIER_STRONG_MIN_SOURCES} sources "
-                        f"[{', '.join(strong_corr['names'])}]. "
-                        f"P(YES)={model_p_yes:.4%}. Strike {threshold}°F."
-                    )
-                    log.info(f"  STRONG LOCK: {lock_reason}")
+            # --- TIME-GATED CONFIDENCE ---
+            # STRONG/CONFIDENT tiers represent high-probability but NOT guaranteed
+            # outcomes. Forecast error grows with time horizon, so these tiers
+            # MUST only fire when settlement is close enough that the model
+            # probability reflects reality rather than an optimistic extrapolation.
+            #
+            # At 18-24hrs out, a 98% model P(NO) on a 2°F bucket is meaningless —
+            # NWS error alone spans 4-6°F, making the real probability ~60-80%.
+            # Restrict STRONG/CONFIDENT to short time horizons where observations
+            # anchor the forecast and error bars have collapsed.
+            hours_to_settle = analysis.get("time_to_settlement_hours", 24.0)
+            is_same_day = (target_date_str == today_str)
 
-            # --- CONFIDENT TIER: P(NO) >= 94%, 2+ corroborating sources ---
-            if lock_type is None and model_p_no >= CONFIDENCE_TIER_CONFIDENT_P_NO:
-                conf_corr = self._count_corroborating_sources(
-                    analysis, candidate, threshold, direction, lock_type="CONFIDENT"
+            # Gate: same-day requirement
+            tier_allowed = True
+            tier_block_reason = ""
+            if REQUIRE_SAME_DAY_FOR_TIERS and not is_same_day:
+                tier_allowed = False
+                tier_block_reason = (
+                    f"STRONG/CONFIDENT blocked: future-date market "
+                    f"(target={target_date_str}, today={today_str}). "
+                    f"Non-LOCK tiers require same-day markets with observed temps. "
+                    f"Only SETTLEMENT LOCK can fire on future dates."
                 )
-                if (conf_corr["count"] >= CONFIDENCE_TIER_CONFIDENT_MIN_SOURCES
-                        and not conf_corr.get("contradictions")):
-                    lock_type = "CONFIDENT"
-                    lock_reason = (
-                        f"CONFIDENT TIER: Model P(NO)={model_p_no:.2%} >= {CONFIDENCE_TIER_CONFIDENT_P_NO:.0%} "
-                        f"with {conf_corr['count']}/{CONFIDENCE_TIER_CONFIDENT_MIN_SOURCES} sources "
-                        f"[{', '.join(conf_corr['names'])}]. "
-                        f"P(YES)={model_p_yes:.4%}. Strike {threshold}°F."
+
+            # --- STRONG TIER: P(NO) >= 97%, 3+ sources, max 8hrs to settlement ---
+            if tier_allowed and model_p_no >= CONFIDENCE_TIER_STRONG_P_NO:
+                if hours_to_settle > STRONG_MAX_HOURS_TO_SETTLEMENT:
+                    log.info(f"  STRONG tier blocked: {hours_to_settle:.1f}h to settlement "
+                             f"> {STRONG_MAX_HOURS_TO_SETTLEMENT}h max. "
+                             f"Forecast error too high at this horizon.")
+                else:
+                    # Run corroboration check with STRONG-tier thresholds
+                    strong_corr = self._count_corroborating_sources(
+                        analysis, candidate, threshold, direction, lock_type="STRONG"
                     )
-                    log.info(f"  CONFIDENT LOCK: {lock_reason}")
+                    if (strong_corr["count"] >= CONFIDENCE_TIER_STRONG_MIN_SOURCES
+                            and not strong_corr.get("contradictions")):
+                        lock_type = "STRONG"
+                        lock_reason = (
+                            f"STRONG TIER: Model P(NO)={model_p_no:.2%} >= {CONFIDENCE_TIER_STRONG_P_NO:.0%} "
+                            f"with {strong_corr['count']}/{CONFIDENCE_TIER_STRONG_MIN_SOURCES} sources "
+                            f"[{', '.join(strong_corr['names'])}]. "
+                            f"P(YES)={model_p_yes:.4%}. Strike {threshold}°F. "
+                            f"Settlement in {hours_to_settle:.1f}h."
+                        )
+                        log.info(f"  STRONG LOCK: {lock_reason}")
+
+            # --- CONFIDENT TIER: P(NO) >= 94%, 2+ sources, max 6hrs to settlement ---
+            if lock_type is None and tier_allowed and model_p_no >= CONFIDENCE_TIER_CONFIDENT_P_NO:
+                if hours_to_settle > CONFIDENT_MAX_HOURS_TO_SETTLEMENT:
+                    log.info(f"  CONFIDENT tier blocked: {hours_to_settle:.1f}h to settlement "
+                             f"> {CONFIDENT_MAX_HOURS_TO_SETTLEMENT}h max. "
+                             f"Forecast error too high at this horizon.")
+                else:
+                    conf_corr = self._count_corroborating_sources(
+                        analysis, candidate, threshold, direction, lock_type="CONFIDENT"
+                    )
+                    if (conf_corr["count"] >= CONFIDENCE_TIER_CONFIDENT_MIN_SOURCES
+                            and not conf_corr.get("contradictions")):
+                        lock_type = "CONFIDENT"
+                        lock_reason = (
+                            f"CONFIDENT TIER: Model P(NO)={model_p_no:.2%} >= {CONFIDENCE_TIER_CONFIDENT_P_NO:.0%} "
+                            f"with {conf_corr['count']}/{CONFIDENCE_TIER_CONFIDENT_MIN_SOURCES} sources "
+                            f"[{', '.join(conf_corr['names'])}]. "
+                            f"P(YES)={model_p_yes:.4%}. Strike {threshold}°F. "
+                            f"Settlement in {hours_to_settle:.1f}h."
+                        )
+                        log.info(f"  CONFIDENT LOCK: {lock_reason}")
+
+            # Log if tier was blocked due to same-day requirement
+            if lock_type is None and not tier_allowed and tier_block_reason:
+                log.info(f"  {tier_block_reason}")
 
             # --- No tier qualified ---
             if lock_type is None:
@@ -6031,29 +6340,30 @@ class DeepAnalysisEngine:
             log.error(f"  {analysis['rejection_reason']}")
             return analysis
 
-        # ─── CHECK 2: 5-SIMULATION VERIFICATION (LOCK tiers only) ───
-        # STRONG/CONFIDENT tiers skip simulation verification — they are
-        # probability-based (not physics-based) and the model consensus
-        # IS the signal. Simulations would just re-check the same models.
-        sim_summary = "N/A (probability tier)"
-        if is_lock_tier:
-            sim_result = self._verify_lock_with_simulations(
-                analysis, candidate, threshold, direction, lock_type
+        # ─── CHECK 2: 5-SIMULATION VERIFICATION (ALL tiers) ──────────
+        # ALL tiers must survive the simulation gauntlet. STRONG/CONFIDENT
+        # are NOT physics-proven — they carry real risk. The simulation
+        # gauntlet catches overconfident model output by running 5 independent
+        # checks (physics envelope, NWS hourly, ensemble spread, multi-model,
+        # GEV). If ANY simulation shows a plausible path to the strike, VETO.
+        # This is the single most important safety check after the LA 69-70°
+        # disaster where 98.3% model confidence masked a ~60% real probability.
+        sim_summary = "N/A"
+        sim_result = self._verify_lock_with_simulations(
+            analysis, candidate, threshold, direction, lock_type
+        )
+        if not sim_result["verified"]:
+            analysis["striker_lock_type"] = None
+            analysis["recommendation"] = "REJECT"
+            analysis["projected_win_pct"] = model_p_no * 100.0
+            analysis["rejection_reason"] = (
+                f"SIMULATION VETO: {lock_type} {'lock' if is_lock_tier else 'tier'} "
+                f"failed verification. {sim_result['reason']}"
             )
-            if not sim_result["verified"]:
-                analysis["striker_lock_type"] = None
-                analysis["recommendation"] = "REJECT"
-                analysis["projected_win_pct"] = model_p_no * 100.0
-                analysis["rejection_reason"] = (
-                    f"SIMULATION VETO: {lock_type} lock failed verification. "
-                    f"{sim_result['reason']}"
-                )
-                log.error(f"  {analysis['rejection_reason']}")
-                return analysis
-            sim_summary = sim_result['summary']
-            log.info(f"  SIMULATION VERIFIED: {sim_summary}")
-        else:
-            log.info(f"  SIMULATION SKIP: {lock_type} tier uses model consensus, not physics proof")
+            log.error(f"  {analysis['rejection_reason']}")
+            return analysis
+        sim_summary = sim_result['summary']
+        log.info(f"  SIMULATION VERIFIED ({lock_type}): {sim_summary}")
 
         # ─── CHECK 3: MARKET DIVERGENCE ESCALATION ────────────────────
         # For LOCK tiers: if market strongly disagrees, demand 3+ sources.
@@ -6388,7 +6698,35 @@ class DeepAnalysisEngine:
                     )
                     return {"count": 0, "names": [], "disagreement": max_spread}
 
-        return {"count": len(sources), "names": sources}
+        # ─── GFS-FAMILY INDEPENDENCE CHECK ────────────────────────────
+        # NWS hourly, NWS point forecast, and MC ensemble all derive from
+        # the GFS model. When GFS busts, ALL three bust together. Counting
+        # them as independent sources is the root cause of overconfidence.
+        #
+        # Source families:
+        #   GFS-FAMILY:   NWS_HR, NWS, MC (all GFS-derived)
+        #   INDEPENDENT:  OBS (station), VC (proprietary), CLI (settlement),
+        #                 MULTI (ECMWF/ICON/JMA dominate when GFS-independent
+        #                 models outnumber GFS)
+        #
+        # Rule: GFS-family counts as AT MOST 1 source. Total independent
+        # count = independent_sources + min(gfs_family_count, 1).
+        gfs_family_prefixes = ("NWS_HR", "NWS(", "MC(")
+        gfs_count = sum(1 for s in sources if any(s.startswith(p) for p in gfs_family_prefixes))
+        independent_count = len(sources) - gfs_count
+        # GFS family contributes at most 1 to the count
+        effective_count = independent_count + min(gfs_count, 1)
+
+        if gfs_count > 1:
+            log.info(
+                f"  GFS-FAMILY: {gfs_count} GFS-derived sources detected "
+                f"({[s for s in sources if any(s.startswith(p) for p in gfs_family_prefixes)]}). "
+                f"Counting as 1. Effective sources: {effective_count}/{len(sources)}"
+            )
+
+        return {"count": effective_count, "names": sources,
+                "raw_count": len(sources), "gfs_family_count": gfs_count,
+                "independent_count": independent_count}
 
     def _verify_lock_with_simulations(self, analysis: Dict, candidate: Dict,
                                        threshold: float, direction: str,
@@ -6682,11 +7020,31 @@ class DeepAnalysisEngine:
                 if ev_after_fees > 0:
                     executable.append(fc)
 
-        # Sort by EV (descending), then by model confidence
-        executable.sort(key=lambda x: (
-            -x.get("ev_after_fees", 0),
-            x.get("model_p_yes", 1) if x.get("trade_side") != "yes" else -x.get("nws_accuracy", 0),
-        ))
+        # --- STRIKER: Sort by CAPITAL EFFICIENCY (compounding speed) ---
+        # For compounding, what matters is ROI × deployable volume, not raw EV.
+        # A lock at 85c (15c profit = 17.6% ROI) compounds 3x faster than
+        # a lock at 97c (3c profit = 3.1% ROI). Factor in orderbook depth
+        # to prioritize locks where we can actually deploy meaningful capital.
+        if TRADE_MODE == "striker":
+            for x in executable:
+                no_price = x.get("no_price_cents", 95) or 95
+                profit_per = 100 - no_price
+                roi_pct = profit_per / no_price if no_price > 0 else 0
+                depth = x.get("orderbook_depth_no", 1) or 1
+                # Capital efficiency score: ROI × sqrt(depth)
+                # sqrt(depth) dampens depth's influence so a 50-depth lock
+                # at 85c still beats a 500-depth lock at 98c
+                x["capital_efficiency"] = roi_pct * (depth ** 0.5)
+            executable.sort(key=lambda x: (
+                -x.get("capital_efficiency", 0),
+                -x.get("ev_after_fees", 0),
+            ))
+        else:
+            # Non-striker: sort by EV (descending), then by model confidence
+            executable.sort(key=lambda x: (
+                -x.get("ev_after_fees", 0),
+                x.get("model_p_yes", 1) if x.get("trade_side") != "yes" else -x.get("nws_accuracy", 0),
+            ))
 
         # Cap at trades per cycle (striker uses its own higher limit)
         trade_cap = STRIKER_MAX_TRADES_PER_CYCLE if TRADE_MODE == "striker" else MAX_TRADES_PER_CYCLE
@@ -7812,6 +8170,153 @@ class ResolutionEngine:
         pending = self.db.get_pending_trades()
         return len(pending) > 0
 
+    def check_stop_losses(self) -> List[Dict]:
+        """
+        Check active non-LOCK positions for stop-loss triggers.
+
+        For STRONG/CONFIDENT tier trades, if the current NO price has dropped
+        far enough below our buy price that we've lost STOP_LOSS_PCT of cost
+        basis, market-sell to cut losses.
+
+        LOCK trades are exempt — they are mathematically guaranteed.
+
+        Returns:
+            List of trades that were stopped out.
+        """
+        if not STOP_LOSS_ENABLED:
+            return []
+
+        pending = self.db.get_pending_trades()
+        if not pending:
+            return []
+
+        stopped_out = []
+
+        for trade in pending:
+            ticker = trade["ticker"]
+            cost_cents = trade.get("total_cost_cents") or 0
+            contracts = trade.get("contracts") or 0
+            buy_price_cents = trade.get("no_price_cents") or 0
+
+            if cost_cents <= 0 or contracts <= 0:
+                continue
+
+            # Check confidence tier from trade notes
+            confidence_tier = "LOCK"
+            try:
+                notes = json.loads(trade.get("notes", "{}"))
+                confidence_tier = notes.get("confidence_tier", "LOCK")
+            except (json.JSONDecodeError, TypeError):
+                pass
+
+            # LOCK trades are exempt from stop-loss — outcome is guaranteed
+            if STOP_LOSS_LOCK_EXEMPT and confidence_tier == "LOCK":
+                continue
+
+            # Get current market price for our NO position
+            try:
+                market = self.kalshi.get_market(ticker)
+                status = market.get("status", "").lower()
+                if status in ("settled", "closed"):
+                    continue  # Will be resolved by check_pending_trades
+
+                # Current NO price — what we could sell at NOW
+                current_no_price = market.get("no_ask", 0) or market.get("no_bid", 0) or 0
+                if current_no_price <= 0:
+                    # Try to get from yes price
+                    yes_bid = market.get("yes_bid", 0)
+                    if yes_bid and yes_bid > 0:
+                        current_no_price = 100 - yes_bid
+                    else:
+                        continue  # Can't determine current value
+
+                # Calculate unrealized loss:
+                # We bought NO at buy_price_cents, current NO bid is current_no_price
+                # If current_no_price < buy_price_cents, we're underwater
+                current_value_cents = current_no_price * contracts
+                loss_cents = cost_cents - current_value_cents
+                loss_pct = (loss_cents / cost_cents) * 100.0 if cost_cents > 0 else 0
+
+                if loss_pct >= STOP_LOSS_PCT:
+                    log.warning(f"\n{'!'*60}")
+                    log.warning(f"STOP-LOSS TRIGGERED: {ticker}")
+                    log.warning(f"  Tier: {confidence_tier} | Buy: {buy_price_cents}c | "
+                                f"Current NO: {current_no_price}c")
+                    log.warning(f"  Unrealized loss: ${loss_cents/100:.2f} "
+                                f"({loss_pct:.1f}% > {STOP_LOSS_PCT}% limit)")
+                    log.warning(f"  Selling {contracts} contracts at market...")
+
+                    # Cancel existing limit sell first
+                    try:
+                        notes_data = json.loads(trade.get("notes", "{}"))
+                        limit_sell_id = notes_data.get("limit_sell_order_id")
+                        if limit_sell_id:
+                            self.kalshi.cancel_order(limit_sell_id)
+                            log.info(f"  Cancelled limit sell order {limit_sell_id}")
+                    except Exception as e:
+                        log.debug(f"  Could not cancel limit sell: {e}")
+
+                    # Market sell to exit position
+                    try:
+                        sell_response = self.kalshi.create_order(
+                            ticker=ticker,
+                            side=trade.get("side", "no"),
+                            action="sell",
+                            order_type="limit",
+                            count=contracts,
+                            price_cents=max(current_no_price - 2, 1),  # Aggressive: 2c below ask to ensure fill
+                            client_order_id=str(uuid.uuid4()),
+                        )
+                        sell_order_id = sell_response.get("order", {}).get("order_id",
+                                        sell_response.get("order_id", "unknown"))
+
+                        # Estimate payout (may fill slightly differently)
+                        est_payout = max(current_no_price - 2, 1) * contracts
+                        est_return = ((est_payout - cost_cents) / cost_cents * 100) if cost_cents > 0 else -100
+
+                        self.db.update_trade(trade["id"], {
+                            "status": "resolved",
+                            "resolved_outcome": "loss",
+                            "payout_cents": est_payout,
+                            "realized_return_pct": est_return,
+                        })
+
+                        stopped_out.append({
+                            **trade,
+                            "resolved_outcome": "loss",
+                            "payout_cents": est_payout,
+                            "realized_return_pct": est_return,
+                            "stop_loss_reason": f"NO dropped from {buy_price_cents}c to {current_no_price}c "
+                                                f"({loss_pct:.1f}% loss)",
+                        })
+
+                        log.warning(f"  STOP-LOSS EXECUTED: Sold @ ~{max(current_no_price - 2, 1)}c "
+                                    f"(est loss: ${loss_cents/100:.2f})")
+                        log.warning(f"{'!'*60}")
+
+                        # Telegram alert
+                        try:
+                            _send_telegram_alert(
+                                f"<b>\u26a0\ufe0f STOP-LOSS TRIGGERED</b>\n\n"
+                                f"<b>Ticker:</b> <code>{ticker}</code>\n"
+                                f"<b>Tier:</b> {confidence_tier}\n"
+                                f"<b>Buy Price:</b> {buy_price_cents}c\n"
+                                f"<b>Current NO:</b> {current_no_price}c\n"
+                                f"<b>Loss:</b> ${loss_cents/100:,.2f} ({loss_pct:.1f}%)\n"
+                                f"<b>Action:</b> Position closed"
+                            )
+                        except Exception:
+                            pass
+
+                    except Exception as e:
+                        log.error(f"  STOP-LOSS SELL FAILED for {ticker}: {e}")
+                        # Don't mark as resolved — retry next cycle
+
+            except Exception as e:
+                log.debug(f"  Could not check stop-loss for {ticker}: {e}")
+
+        return stopped_out
+
     def daily_learning(self):
         """
         Daily self-improvement cycle.
@@ -7831,6 +8336,11 @@ class ResolutionEngine:
         if not all_trades:
             log.info("  No resolved trades yet. Nothing to learn from.")
             return
+
+        # --- Isotonic Recalibration Update ---
+        # Re-fit the calibration model if we have enough new data.
+        # This corrects systematic probability errors discovered from outcomes.
+        self.stats.recalibrate()
 
         recent_trades = self.db.get_recent_trades(30)
         total = len(all_trades)
@@ -8672,9 +9182,18 @@ class WinterSoldier:
             # Resolution FIRST so outcomes inform daily learning
             log.info("\n[PHASE 1] Checking for unresolved positions...")
             resolved = self.resolver.check_pending_trades()
+
+            # --- Phase 1b: Stop-Loss Check ---
+            # After resolution, check remaining open positions for stop-loss triggers.
+            # Only applies to STRONG/CONFIDENT tiers — LOCK trades are exempt.
+            stopped = self.resolver.check_stop_losses()
+            if stopped:
+                resolved.extend(stopped)
+
             if resolved:
                 for r in resolved:
-                    log.info(f"  Resolved: {r['ticker']} → {r['resolved_outcome'].upper()}")
+                    log.info(f"  Resolved: {r['ticker']} → {r['resolved_outcome'].upper()}"
+                             + (f" (STOP-LOSS)" if r.get("stop_loss_reason") else ""))
                     # Update circuit breaker
                     pnl_pct = r.get("realized_return_pct", 0)
                     pnl_cents = (r.get("payout_cents", 0) or 0) - (r.get("total_cost_cents", 0) or 0)
@@ -9174,15 +9693,56 @@ class WinterSoldier:
             active_position_tickers = self.db.get_active_position_tickers()
             seen_tickers: set = set()
             deduped: list = []
+
+            # --- Per-Series Concentration Guard ---
+            # Count how many brackets we ALREADY hold per series, and track
+            # estimated cost basis per series to enforce MAX_SERIES_EXPOSURE_PCT.
+            series_bracket_counts: Dict[str, int] = {}
+            series_cost_basis: Dict[str, float] = {}
+
+            # Build series counts from active positions in the DB
+            try:
+                cursor = self.db.conn.cursor()
+                cursor.execute(
+                    "SELECT ticker, series_ticker, total_cost_cents FROM trades "
+                    "WHERE status IN ('pending', 'placed')"
+                )
+                for row in cursor.fetchall():
+                    st = row[1] or ""
+                    if st:
+                        series_bracket_counts[st] = series_bracket_counts.get(st, 0) + 1
+                        cost = (row[2] or 0) / 100.0
+                        series_cost_basis[st] = series_cost_basis.get(st, 0.0) + cost
+            except Exception:
+                pass  # Graceful fallback — column may not exist yet
+
+            current_balance = self.kalshi.get_balance() / 100.0
+            max_series_dollars = current_balance * MAX_SERIES_EXPOSURE_PCT
+
             for r in ranked[:slots]:
                 t = r.get("ticker", "")
+                st = r.get("series_ticker", "")
+                est_cost = r.get("no_price_cents", 0) * r.get("contracts", 1) / 100.0
+
                 if t in active_position_tickers:
                     log.info(f"  Skipping {t} — active position already held")
                 elif t in seen_tickers:
                     log.info(f"  Skipping {t} — duplicate in this cycle")
+                elif st and series_bracket_counts.get(st, 0) >= MAX_BRACKETS_PER_SERIES:
+                    log.warning(f"  Skipping {t} — series {st} already has "
+                                f"{series_bracket_counts[st]} bracket(s) "
+                                f"(max {MAX_BRACKETS_PER_SERIES})")
+                elif st and (series_cost_basis.get(st, 0.0) + est_cost) > max_series_dollars:
+                    log.warning(f"  Skipping {t} — series {st} exposure "
+                                f"${series_cost_basis.get(st, 0.0) + est_cost:.2f} would exceed "
+                                f"${max_series_dollars:.2f} ({MAX_SERIES_EXPOSURE_PCT:.0%} of bankroll)")
                 else:
                     seen_tickers.add(t)
                     deduped.append(r)
+                    # Track the new bracket for subsequent iterations
+                    if st:
+                        series_bracket_counts[st] = series_bracket_counts.get(st, 0) + 1
+                        series_cost_basis[st] = series_cost_basis.get(st, 0.0) + est_cost
             trades_to_execute = deduped
 
             if slots_available == 0:
@@ -9812,17 +10372,18 @@ class WinterSoldier:
             # Record starting balance on first ever run (Day 1 snapshot)
             self.db.record_starting_balance(balance_cents)
 
-            # Retrieve Day 1 starting balance
-            starting = self.db.get_starting_balance()
-            starting_cents = starting["balance_cents"] if starting else balance_cents
-            starting_dollars = starting_cents / 100.0
-            starting_date = starting["recorded_date"] if starting else "today"
+            # Fetch resting order value for total portfolio value
+            try:
+                resting_value = self.kalshi.get_resting_order_value()
+                resting_dollars = resting_value / 100.0
+            except Exception:
+                resting_dollars = 0.0
 
-            # ROI since Day 1
-            if starting_cents > 0:
-                roi_pct = (balance_cents - starting_cents) / starting_cents * 100.0
-            else:
-                roi_pct = 0.0
+            # ROI since Day 1: based on TOTAL portfolio value (cash + resting orders)
+            # against the fixed initial balance of $350.
+            INITIAL_BALANCE_DOLLARS = 350.0
+            total_portfolio_dollars = balance_dollars + resting_dollars
+            roi_pct = (total_portfolio_dollars - INITIAL_BALANCE_DOLLARS) / INITIAL_BALANCE_DOLLARS * 100.0
 
             # W/L from Kalshi settlement P&L (source of truth):
             # +PnL = Win, -PnL = Loss.  Filtered to current session (post FRESH_START).
@@ -9841,31 +10402,18 @@ class WinterSoldier:
 
             win_rate = f"{wins / real_trades * 100:.0f}%" if real_trades > 0 else "N/A"
 
-            # Fetch resting order value for capital deployment visibility
-            try:
-                resting_value = self.kalshi.get_resting_order_value()
-                resting_dollars = resting_value / 100.0
-            except Exception:
-                resting_dollars = 0.0
-
             log.info("")
             log.info(f"  ┌{'─' * AW}┐")
             log.info(A(f"{'ACCOUNT SUMMARY':^{AW}}"))
             log.info(f"  ├{'─' * AW}┤")
-            log.info(A(f"  Current Balance    ${balance_dollars:>12,.2f}"))
+            log.info(A(f"  Cash Balance       ${balance_dollars:>12,.2f}"))
             if resting_dollars > 0:
                 log.info(A(f"  Resting Orders     ${resting_dollars:>12,.2f}"))
-            if real_trades > 0:
-                log.info(A(f"  ROI (since Day 1)  {roi_pct:>+12.2f}%"))
+            log.info(A(f"  Total Portfolio    ${total_portfolio_dollars:>12,.2f}"))
+            log.info(A(f"  ROI (from $350)    {roi_pct:>+12.2f}%"))
             log.info(f"  ├{'─' * AW}┤")
             log.info(A(f"  Trades      {real_trades:>6}  ({wins}W / {losses}L)"))
             log.info(A(f"  Win Rate    {win_rate:>22}"))
-            if settlement_data:
-                fees = settlement_data.get("total_fees_dollars", 0)
-                maker_pct = settlement_data.get("maker_fill_pct", 0) * 100
-                log.info(f"  ├{'─' * AW}┤")
-                log.info(A(f"  Total Fees Paid    ${fees:>12,.2f}"))
-                log.info(A(f"  Maker Fill Rate    {maker_pct:>11.0f}%"))
             log.info(f"  └{'─' * AW}┘")
         except Exception as e:
             log.debug(f"Could not fetch account summary: {e}")
