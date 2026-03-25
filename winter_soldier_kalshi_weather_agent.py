@@ -9705,18 +9705,21 @@ class WinterSoldier:
 
     def _fetch_settlement_analytics(self) -> Dict:
         """
-        Fetch Kalshi settlement history and compute model calibration metrics.
+        Fetch Kalshi settlement history and compute W/L and fee metrics.
 
-        Uses the /portfolio/settlements endpoint to get actual outcomes and
-        compare them against the agent's projected win percentages. This
-        identifies systematic biases (e.g., "the agent is overconfident
-        on SETTLEMENT locks") that can be fed back into future decisions.
+        Uses /portfolio/settlements for P&L per settled market and
+        /portfolio/fills for fee breakdowns.  Only counts settlements
+        that occurred AFTER the current Day-1 start date so that
+        FRESH_START resets are respected.
 
-        Also fetches /portfolio/fills for fee analysis.
+        Win/Loss definition (matches Kalshi):
+          +PnL  →  Win
+          −PnL  →  Loss
+          0 PnL with a position  →  Push (neither W nor L)
 
         Returns:
             Dict with: total_settled, total_won, total_lost, total_revenue,
-            total_fees, avg_projected_vs_actual, calibration_bias.
+            total_fees, settlement_win_rate, maker_fill_pct.
         """
         try:
             settlements = self.kalshi.get_settlements(limit=200)
@@ -9725,6 +9728,11 @@ class WinterSoldier:
             if not settlements:
                 return {}
 
+            # Only count settlements AFTER the current fresh-start date
+            # so FRESH_START=1 truly zeroes the W/L record.
+            starting = self.db.get_starting_balance()
+            start_date = starting["recorded_date"] if starting else None
+
             total_settled = 0
             total_won = 0
             total_lost = 0
@@ -9732,14 +9740,19 @@ class WinterSoldier:
             total_fees = 0.0
 
             for s in settlements:
+                # Filter by date: skip settlements before the current Day 1
+                settled_time = s.get("settled_time", "") or ""
+                if start_date and settled_time:
+                    # settled_time is ISO format, start_date is YYYY-MM-DD
+                    if settled_time[:10] < start_date:
+                        continue
+
                 revenue = s.get("revenue", 0)
-                # Only count settlements where we actually had a position.
-                # Kalshi returns settlements for all markets the user touched,
-                # including markets with zero position (e.g., cancelled orders).
+                # Skip markets where we had no position
                 yes_count = s.get("yes_count_fp", 0) or 0
                 no_count = s.get("no_count_fp", 0) or 0
                 if yes_count == 0 and no_count == 0 and revenue == 0:
-                    continue  # No position — skip
+                    continue
 
                 total_settled += 1
                 total_revenue += revenue
@@ -9754,9 +9767,17 @@ class WinterSoldier:
                 except (ValueError, TypeError):
                     pass
 
-            # Fee analysis from fills
-            maker_fills = sum(1 for f in fills if not f.get("is_taker", True))
-            taker_fills = sum(1 for f in fills if f.get("is_taker", True))
+            # Fee analysis from fills (also filtered by start date)
+            maker_fills = 0
+            taker_fills = 0
+            for f in fills:
+                fill_time = f.get("created_time", "") or ""
+                if start_date and fill_time and fill_time[:10] < start_date:
+                    continue
+                if f.get("is_taker", True):
+                    taker_fills += 1
+                else:
+                    maker_fills += 1
 
             result = {
                 "total_settled": total_settled,
@@ -9771,10 +9792,11 @@ class WinterSoldier:
                                   if (maker_fills + taker_fills) > 0 else 0,
             }
 
-            log.info(f"  Settlement analytics: {total_won}W/{total_lost}L "
-                     f"({result['settlement_win_rate']:.0%} win rate), "
-                     f"revenue=${total_revenue/100:.2f}, fees=${total_fees:.2f}, "
-                     f"maker/taker={maker_fills}/{taker_fills}")
+            if total_settled > 0:
+                log.info(f"  Settlement analytics: {total_won}W/{total_lost}L "
+                         f"({result['settlement_win_rate']:.0%} win rate), "
+                         f"revenue=${total_revenue/100:.2f}, fees=${total_fees:.2f}, "
+                         f"maker/taker={maker_fills}/{taker_fills}")
 
             return result
         except Exception as e:
@@ -9802,11 +9824,13 @@ class WinterSoldier:
             else:
                 roi_pct = 0.0
 
-            # Trade stats (only count actual wins/losses, exclude voids)
-            all_trades = self.db.get_all_resolved_trades()
-            wins = sum(1 for t in all_trades if t.get("resolved_outcome") == "win")
-            losses = sum(1 for t in all_trades if t.get("resolved_outcome") == "loss")
-            real_trades = wins + losses  # exclude voids from count
+            # W/L from Kalshi settlement P&L (source of truth):
+            # +PnL = Win, -PnL = Loss.  Filtered to current session (post FRESH_START).
+            settlement_data = self._fetch_settlement_analytics()
+
+            wins = settlement_data.get("total_won", 0)
+            losses = settlement_data.get("total_lost", 0)
+            real_trades = wins + losses
 
             AW = 42  # account summary inner width
 
@@ -9816,9 +9840,6 @@ class WinterSoldier:
                 return f"  │{text:<{AW}}│"
 
             win_rate = f"{wins / real_trades * 100:.0f}%" if real_trades > 0 else "N/A"
-
-            # Fetch Kalshi settlement analytics for richer data
-            settlement_data = self._fetch_settlement_analytics()
 
             # Fetch resting order value for capital deployment visibility
             try:
