@@ -1681,6 +1681,15 @@ class WeatherDataEngine:
         self._ensemble_cache = {}
         self._ensemble_cache_ttl = 7200  # 2 hours in seconds
 
+        # Cross-cycle city forecast cache: avoids redundant NWS/VC/multi-model calls.
+        # NWS forecasts update every 1-2 hours. Cache for 10 minutes to reduce
+        # NWS API calls from 70/cycle to ~7/cycle on 1-minute scan intervals.
+        # Observations (METAR) cached 5 minutes — shorter because SPECI reports
+        # can arrive any minute during rapidly changing conditions.
+        self._city_forecast_cache = {}     # {city_code: {"data": dict, "fetched_at": float}}
+        self._city_forecast_cache_ttl = 600  # 10 minutes for forecasts
+        self._obs_cache_ttl = 300            # 5 minutes for observations
+
     @property
     def _thread_session(self) -> requests.Session:
         """Thread-local session for safe concurrent API calls."""
@@ -4342,21 +4351,79 @@ class DeepAnalysisEngine:
 
     def _fetch_city_forecasts(self, city_code: str) -> Dict:
         """
-        Fetch all forecast data for a city in parallel. Returns a cache dict
+        Fetch all forecast data for a city. Returns a cache dict
         that can be shared across all candidates for this city.
 
-        Data sources (fetched in parallel):
+        Uses cross-cycle caching to reduce API calls:
+          - Forecasts (NWS point, hourly, VC, multi-model, CLI): cached 10 minutes
+          - Observations (METAR, AWC SPECI): cached 5 minutes (shorter for SPECI)
+          - Ensemble: cached 2 hours (separate cache in WeatherDataManager)
+
+        At 1-minute scan cycles with 10 cities, this reduces NWS calls
+        from ~70/cycle to ~7/cycle (only re-fetching stale cities).
+
+        Data sources (fetched in parallel when cache is stale):
           - NWS point forecast (today/tonight/tomorrow)
           - NWS hourly gridpoint forecast (next 48h)
           - NWS station observations (METAR, last 24h)
           - NWS latest observation (most recent METAR or SPECI)
-          - AWC METAR/SPECI (Aviation Weather Center, last 6h — includes
-            SPECI special observations issued on condition changes)
+          - AWC METAR/SPECI (Aviation Weather Center, last 6h)
           - Visual Crossing forecast (independent cross-check)
           - Open-Meteo 7 models (GFS, ECMWF, ICON, GEM, JMA, UKMO)
-          - GFS 31-member ensemble
           - NWS CLI reports (Kalshi settlement source) for today + yesterday
         """
+        import time as _cache_time
+        now = _cache_time.time()
+
+        # Check cross-cycle cache — return cached data if still fresh
+        cached = self.weather._city_forecast_cache.get(city_code)
+        if cached:
+            forecast_age = now - cached["fetched_at"]
+            # Forecasts are valid for 10 minutes
+            if forecast_age < self.weather._city_forecast_cache_ttl:
+                # But observations need 5-minute refresh for SPECI timeliness
+                if forecast_age < self.weather._obs_cache_ttl:
+                    return cached["data"]
+                else:
+                    # Refresh ONLY observations, keep cached forecasts
+                    log.debug(f"  Cache hit for {city_code} forecasts ({forecast_age:.0f}s), refreshing obs only")
+                    try:
+                        fresh_obs = self.weather.get_nws_station_observations(city_code, hours=24)
+                        fresh_latest = self.weather.get_latest_observation(city_code)
+                        fresh_awc = self.weather.get_aviation_metar_speci(city_code, hours=6)
+
+                        obs_result = fresh_obs
+                        # Merge AWC SPECI
+                        if obs_result and fresh_awc:
+                            for ds, awc_day in fresh_awc.items():
+                                if ds in obs_result:
+                                    if awc_day["max"] > obs_result[ds]["max"]:
+                                        obs_result[ds]["max"] = awc_day["max"]
+                                    if awc_day["min"] < obs_result[ds]["min"]:
+                                        obs_result[ds]["min"] = awc_day["min"]
+                                    speci_extra = awc_day.get("speci_count", 0)
+                                    if speci_extra > 0:
+                                        obs_result[ds]["obs_count"] = obs_result[ds].get("obs_count", 0) + speci_extra
+                        # Merge latest obs
+                        if fresh_latest and obs_result:
+                            lt = fresh_latest["temp_f"]
+                            lts = fresh_latest["timestamp"][:10] if len(fresh_latest.get("timestamp", "")) >= 10 else None
+                            if lts and lts in obs_result:
+                                if lt > obs_result[lts]["max"]:
+                                    obs_result[lts]["max"] = float(lt)
+                                if lt < obs_result[lts]["min"]:
+                                    obs_result[lts]["min"] = float(lt)
+
+                        result = dict(cached["data"])
+                        result["observations"] = obs_result
+                        result["latest_obs"] = fresh_latest
+                        # Update cache with refreshed obs
+                        self.weather._city_forecast_cache[city_code] = {"data": result, "fetched_at": cached["fetched_at"]}
+                        return result
+                    except Exception:
+                        # Obs refresh failed — return full cache
+                        return cached["data"]
+
         today_str = datetime.date.today().isoformat()
         yesterday_str = (datetime.date.today() - datetime.timedelta(days=1)).isoformat()
 
@@ -4448,7 +4515,7 @@ class DeepAnalysisEngine:
                     if age_min is not None and age_min < 120:
                         day["stale"] = False
 
-            return {
+            result = {
                 "nws": f_nws.result(),
                 "hourly": f_hourly.result(),
                 "observations": obs_result,
@@ -4459,6 +4526,14 @@ class DeepAnalysisEngine:
                 "cli_today": f_cli_today.result(),
                 "cli_yesterday": f_cli_yesterday.result(),
             }
+
+            # Cache for cross-cycle reuse
+            self.weather._city_forecast_cache[city_code] = {
+                "data": result,
+                "fetched_at": _cache_time.time(),
+            }
+
+            return result
 
     def _quick_forecast_prescreen(self, candidate: Dict, city_forecasts: Dict) -> Optional[Dict]:
         """
