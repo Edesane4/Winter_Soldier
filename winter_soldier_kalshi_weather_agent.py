@@ -10372,17 +10372,18 @@ class WinterSoldier:
             # Record starting balance on first ever run (Day 1 snapshot)
             self.db.record_starting_balance(balance_cents)
 
-            # Retrieve Day 1 starting balance
-            starting = self.db.get_starting_balance()
-            starting_cents = starting["balance_cents"] if starting else balance_cents
-            starting_dollars = starting_cents / 100.0
-            starting_date = starting["recorded_date"] if starting else "today"
+            # Fetch resting order value for total portfolio value
+            try:
+                resting_value = self.kalshi.get_resting_order_value()
+                resting_dollars = resting_value / 100.0
+            except Exception:
+                resting_dollars = 0.0
 
-            # ROI since Day 1
-            if starting_cents > 0:
-                roi_pct = (balance_cents - starting_cents) / starting_cents * 100.0
-            else:
-                roi_pct = 0.0
+            # ROI since Day 1: based on TOTAL portfolio value (cash + resting orders)
+            # against the fixed initial balance of $350.
+            INITIAL_BALANCE_DOLLARS = 350.0
+            total_portfolio_dollars = balance_dollars + resting_dollars
+            roi_pct = (total_portfolio_dollars - INITIAL_BALANCE_DOLLARS) / INITIAL_BALANCE_DOLLARS * 100.0
 
             # W/L from Kalshi settlement P&L (source of truth):
             # +PnL = Win, -PnL = Loss.  Filtered to current session (post FRESH_START).
@@ -10401,31 +10402,18 @@ class WinterSoldier:
 
             win_rate = f"{wins / real_trades * 100:.0f}%" if real_trades > 0 else "N/A"
 
-            # Fetch resting order value for capital deployment visibility
-            try:
-                resting_value = self.kalshi.get_resting_order_value()
-                resting_dollars = resting_value / 100.0
-            except Exception:
-                resting_dollars = 0.0
-
             log.info("")
             log.info(f"  ┌{'─' * AW}┐")
             log.info(A(f"{'ACCOUNT SUMMARY':^{AW}}"))
             log.info(f"  ├{'─' * AW}┤")
-            log.info(A(f"  Current Balance    ${balance_dollars:>12,.2f}"))
+            log.info(A(f"  Cash Balance       ${balance_dollars:>12,.2f}"))
             if resting_dollars > 0:
                 log.info(A(f"  Resting Orders     ${resting_dollars:>12,.2f}"))
-            if real_trades > 0:
-                log.info(A(f"  ROI (since Day 1)  {roi_pct:>+12.2f}%"))
+            log.info(A(f"  Total Portfolio    ${total_portfolio_dollars:>12,.2f}"))
+            log.info(A(f"  ROI (from $350)    {roi_pct:>+12.2f}%"))
             log.info(f"  ├{'─' * AW}┤")
             log.info(A(f"  Trades      {real_trades:>6}  ({wins}W / {losses}L)"))
             log.info(A(f"  Win Rate    {win_rate:>22}"))
-            if settlement_data:
-                fees = settlement_data.get("total_fees_dollars", 0)
-                maker_pct = settlement_data.get("maker_fill_pct", 0) * 100
-                log.info(f"  ├{'─' * AW}┤")
-                log.info(A(f"  Total Fees Paid    ${fees:>12,.2f}"))
-                log.info(A(f"  Maker Fill Rate    {maker_pct:>11.0f}%"))
             log.info(f"  └{'─' * AW}┘")
         except Exception as e:
             log.debug(f"Could not fetch account summary: {e}")
