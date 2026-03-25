@@ -1573,11 +1573,18 @@ class KalshiAPIClient:
         """
         Get total value (in cents) of all resting (unfilled) limit orders.
 
+        Sums remaining_count * price for all resting orders.
+
         Returns:
             Total value in cents locked in resting orders.
         """
-        result = self._request("GET", "/portfolio/resting-order-total-value")
-        return result.get("resting_order_total_value", 0)
+        orders = self.get_orders(status="resting")
+        total = 0
+        for o in orders:
+            remaining = o.get("remaining_count", 0)
+            price = o.get("yes_price", 0) if o.get("side") == "yes" else o.get("no_price", 0)
+            total += remaining * price
+        return total
 
 
 
@@ -9718,7 +9725,7 @@ class WinterSoldier:
             if not settlements:
                 return {}
 
-            total_settled = len(settlements)
+            total_settled = 0
             total_won = 0
             total_lost = 0
             total_revenue = 0
@@ -9726,6 +9733,15 @@ class WinterSoldier:
 
             for s in settlements:
                 revenue = s.get("revenue", 0)
+                # Only count settlements where we actually had a position.
+                # Kalshi returns settlements for all markets the user touched,
+                # including markets with zero position (e.g., cancelled orders).
+                yes_count = s.get("yes_count_fp", 0) or 0
+                no_count = s.get("no_count_fp", 0) or 0
+                if yes_count == 0 and no_count == 0 and revenue == 0:
+                    continue  # No position — skip
+
+                total_settled += 1
                 total_revenue += revenue
                 if revenue > 0:
                     total_won += 1
