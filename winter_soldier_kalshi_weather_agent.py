@@ -225,7 +225,7 @@ API_RATE_LIMIT_CALLS_PER_MINUTE = {
 }
 STRIKER_MAX_HEATING_RATE_F_PER_HR = float(os.getenv("STRIKER_MAX_HEATING_RATE", "7.0"))  # Max °F/hour heating — Chinook/Santa Ana winds can hit 10°F/hr; 7 covers 99.9% of events
 STRIKER_MAX_COOLING_RATE_F_PER_HR = float(os.getenv("STRIKER_MAX_COOLING_RATE", "5.0"))  # Max °F/hour cooling — cold fronts can drop 20°F in 2-3 hours (6-10°F/hr); 5 covers synoptic-scale events
-STRIKER_SAFETY_BUFFER_F = float(os.getenv("STRIKER_SAFETY_BUFFER", "8.0"))  # Extra °F safety margin — NWS forecast errors can be 5-10°F; 8°F covers model busts + microclimate effects
+STRIKER_SAFETY_BUFFER_F = float(os.getenv("STRIKER_SAFETY_BUFFER", "7.0"))  # Extra °F safety margin — NWS forecast errors typically 3-5°F; 7°F covers model busts + microclimate effects
 
 # --- Forecast-vs-Market Edge (YES-side) Strategy ---
 # When NWS forecasts a temperature bucket but the market underprices it, buy YES.
@@ -6480,7 +6480,7 @@ class DeepAnalysisEngine:
         else:
             prob_threshold = 0.001    # 0.1% — strict for SETTLEMENT
             mc_prob_threshold = 0.005 # 0.5%
-            temp_gap = STRIKER_SAFETY_BUFFER_F  # Full 8°F buffer
+            temp_gap = STRIKER_SAFETY_BUFFER_F  # Full 7°F buffer
 
         # 1. NWS station observations (ground truth)
         observed_max = analysis.get("observed_max")
@@ -9006,7 +9006,7 @@ class WinterSoldier:
         env_vars = {
             "STRIKER_MAX_HEATING_RATE": (STRIKER_MAX_HEATING_RATE_F_PER_HR, "7.0", "[5-12]°F/hr"),
             "STRIKER_MAX_COOLING_RATE": (STRIKER_MAX_COOLING_RATE_F_PER_HR, "5.0", "[4-10]°F/hr"),
-            "STRIKER_SAFETY_BUFFER": (STRIKER_SAFETY_BUFFER_F, "8.0", "[5-20]°F"),
+            "STRIKER_SAFETY_BUFFER": (STRIKER_SAFETY_BUFFER_F, "7.0", "[5-20]°F"),
             "STRIKER_CYCLE_MINUTES": (STRIKER_CYCLE_MINUTES, "3", "minutes"),
             "STRIKER_MAX_CONCURRENT": (STRIKER_MAX_CONCURRENT, "10", "positions"),
             "STRIKER_MAX_TRADES_PER_CYCLE": (STRIKER_MAX_TRADES_PER_CYCLE, "20", "trades"),
