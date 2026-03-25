@@ -141,7 +141,7 @@ TRADE_MODE = _requested_mode
 MAX_NO_BUY_PRICE_CENTS = 98      # NEVER buy NO above 98c — must leave room for 99c sell limit
 MAX_YES_PRICE_CENTS = 98          # Scan markets where YES <= 98c (NO >= 2c, room for sell limit)
 SELL_LIMIT_PRICE_CENTS = 99       # Always post sell limit at 99c after buying NO
-MIN_NO_PRICE_CENTS = 6            # Skip NO <= 5c — market already agrees, no liquidity/edge to capture
+MIN_NO_PRICE_CENTS = 65           # Only wager on contracts at 65c+ — filters uncertain markets, ensures meaningful profit per contract
 MIN_MODEL_EDGE_PCT = 4.0         # Minimum edge: model P(YES) must be >= 4pp below market
 MIN_EV_THRESHOLD = 0.25          # Minimum expected value threshold (25%)
 MIN_VOLUME_DOLLARS = 0           # Striker: no volume minimum — outcome is guaranteed
@@ -7573,15 +7573,15 @@ class TradeExecutor:
         log.info(f"  Orderbook levels: {len(no_levels)}")
 
         # --- Sweep every level, cheapest first (biggest margin) ---
-        # NEVER buy above 98c — must leave room for 99c sell limit.
-        # We NEVER hold to settlement. Always: buy ≤98c → sell limit 99c → recycle.
+        # Only buy NO at 65c-98c. Below 65c = market too uncertain. Above 98c = no room for 99c sell.
+        # Always: buy 65c-98c → sell limit 99c → recycle capital.
         for price_cents, qty_available in sorted(no_levels, key=lambda x: x[0]):
             if remaining_budget_cents <= 0:
                 log.info("  Position cap reached — stopping sweep")
                 break
             if balance_cents <= 0:
                 break
-            if price_cents <= 0 or price_cents > MAX_NO_BUY_PRICE_CENTS:
+            if price_cents < MIN_NO_PRICE_CENTS or price_cents > MAX_NO_BUY_PRICE_CENTS:
                 continue
 
             # Buy as many as we can afford at this level, respecting position cap
