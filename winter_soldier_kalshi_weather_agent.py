@@ -217,12 +217,23 @@ DYNAMIC_KELLY_MAX = float(os.getenv("DYNAMIC_KELLY_MAX", "0.35"))            # C
 # Global rate limiter to prevent 429 errors across all API sources.
 # Tracks calls per source and enforces delays when approaching limits.
 API_RATE_LIMIT_CALLS_PER_MINUTE = {
-    "kalshi": 100,        # Kalshi: generous limit
-    "nws": 50,            # NWS: ~1 req/sec recommended
-    "open_meteo": 50,     # Open-Meteo free tier: ~600/min shared
-    "ensemble": 10,       # Ensemble API: much stricter
-    "visual_crossing": 20,  # VC: moderate
+    "kalshi": 100,        # Kalshi: generous limit (documented 100+/min)
+    "nws": 55,            # NWS: ~1 req/sec recommended (55 with buffer)
+    "open_meteo": 55,     # Open-Meteo free tier: ~600/min shared (55 conservative)
+    "ensemble": 10,       # Ensemble API: separate endpoint, much stricter
+    "visual_crossing": 15, # VC: free tier 250 calls/day ≈ 15/min budget for 1-min cycles
 }
+# Rate budget per 1-minute cycle (10 cities):
+#   NWS:     7 calls/city × 10 cities = 70/cycle (exceeds 55/min → limiter adds ~15s delay)
+#   Open-Meteo: 1 call/city × 10 cities = 10/cycle (well within 55/min)
+#   Ensemble:   2 calls/city × 10 cities = 20 BUT cached 2h → ~0/cycle after first
+#   VC:         1 call/city × 10 cities = 10/cycle (within 15/min)
+#   Kalshi:     ~20 market scans + 5 orderbook + 1 balance = ~26/cycle (within 100/min)
+#
+# Total cycle time at 1-min interval: ~60-90s including rate limit waits.
+# NWS is the bottleneck. The rate limiter will naturally slow NWS calls
+# to stay within limits, adding ~15s to each cycle. This is acceptable —
+# the scanning still completes within 90 seconds.
 STRIKER_MAX_HEATING_RATE_F_PER_HR = float(os.getenv("STRIKER_MAX_HEATING_RATE", "7.0"))  # Max °F/hour heating — Chinook/Santa Ana winds can hit 10°F/hr; 7 covers 99.9% of events
 STRIKER_MAX_COOLING_RATE_F_PER_HR = float(os.getenv("STRIKER_MAX_COOLING_RATE", "5.0"))  # Max °F/hour cooling — cold fronts can drop 20°F in 2-3 hours (6-10°F/hr); 5 covers synoptic-scale events
 STRIKER_SAFETY_BUFFER_F = float(os.getenv("STRIKER_SAFETY_BUFFER", "7.0"))  # Extra °F safety margin — NWS forecast errors typically 3-5°F; 7°F covers model busts + microclimate effects
@@ -2510,25 +2521,42 @@ class WeatherDataEngine:
 
         if resp is not None and resp.status_code == 200:
             try:
-                # Open-Meteo with multiple models returns an ARRAY of objects
-                # (one per model) when &models=a,b,c is used. If only one model
-                # matched (or API returns single object), wrap in list.
+                # Open-Meteo multi-model response parsing.
+                # The API returns data in ONE of several formats:
+                #   Format A: Array of objects [{daily: {...}}, {daily: {...}}, ...]
+                #   Format B: Single dict with "daily" key (one model or error)
+                #   Format C: Single dict with model-specific keys (daily_gfs_seamless, etc.)
+                #   Format D: Single dict with NO "daily" key but array values in daily-like structure
                 raw = resp.json()
+
+                response_list = []
+
                 if isinstance(raw, list):
+                    # Format A: array of model objects
                     response_list = raw
-                elif isinstance(raw, dict) and "daily" in raw:
-                    # Single object response — could be single model or error.
-                    # Try to detect model-specific daily keys like "daily_gfs_seamless"
+                elif isinstance(raw, dict):
+                    # Check for model-specific daily keys FIRST (most common multi-model format)
                     model_specific = [k for k in raw.keys() if k.startswith("daily_")]
                     if model_specific:
-                        # Restructure: each model-specific daily block -> separate response
-                        response_list = []
+                        # Format C: model-specific daily blocks
                         for mk in model_specific:
-                            response_list.append({"daily": raw[mk]})
-                    else:
+                            # Extract model name from key (e.g., "daily_gfs_seamless" → "gfs_seamless")
+                            mn = mk.replace("daily_", "", 1)
+                            response_list.append({"daily": raw[mk], "_model_name": mn})
+                    elif "daily" in raw:
+                        # Format B: single daily block (single model or combined)
                         response_list = [raw]
-                else:
-                    response_list = [raw] if raw else []
+                    else:
+                        # Format D or unknown — log structure for diagnosis
+                        top_keys = list(raw.keys())[:10]
+                        log.warning(f"  Multi-model: unexpected response structure. "
+                                    f"Top keys: {top_keys}. Not list, no 'daily' key.")
+                        response_list = []
+
+                if not response_list:
+                    log.debug(f"  Multi-model: empty response_list after parsing. "
+                              f"Type={type(raw).__name__}, "
+                              f"keys={list(raw.keys())[:5] if isinstance(raw, dict) else 'N/A'}")
 
                 for idx, data in enumerate(response_list):
                     daily = data.get("daily", {})
@@ -2550,7 +2578,8 @@ class WeatherDataEngine:
                     sunrise = daily.get("sunrise", [])
                     sunset = daily.get("sunset", [])
 
-                    model_name = models[idx] if idx < len(models) else f"model_{idx}"
+                    # Use model name from Format C parsing if available, else index into models list
+                    model_name = data.get("_model_name", models[idx] if idx < len(models) else f"model_{idx}")
 
                     # Extract past_days data for bias tracking (yesterday's forecast)
                     yesterday = (datetime.date.today() - datetime.timedelta(days=1)).isoformat()
@@ -2583,8 +2612,16 @@ class WeatherDataEngine:
                                 "past_forecast": past_forecast,
                             }
                             break
+                # Diagnostic: if no models matched, log what dates the API returned
+                if not results and response_list:
+                    sample = response_list[0]
+                    sample_dates = sample.get("daily", {}).get("time", [])
+                    log.warning(f"  Multi-model: parsed {len(response_list)} model blocks but "
+                                f"none matched target_date={target_date}. "
+                                f"Dates in response: {sample_dates[:6]}")
+
             except Exception as e:
-                log.debug(f"Multi-model batch parse failed: {e}")
+                log.warning(f"Multi-model batch parse failed: {e}")
 
         # Fallback: fetch any models missing from batch individually.
         # Always try fallback for missing models — batch may have parsed partially.
@@ -5128,7 +5165,12 @@ class DeepAnalysisEngine:
 
         # Apply bias correction: if NWS historically overpredicts highs by 2°F,
         # subtract that bias from the forecast before computing probability.
+        # SAFETY: Cap bias correction at ±5°F. Anything larger indicates
+        # poisoned calibration data (e.g., +14°F from stale pre-FRESH_START records).
         nws_bias = self.stats.get_nws_bias(city_code, metric)
+        if nws_bias is not None and abs(nws_bias) > 5.0:
+            log.warning(f"  NWS bias {nws_bias:+.1f}°F exceeds ±5°F — likely poisoned data. Ignoring.")
+            nws_bias = None
         if nws_bias is not None and abs(nws_bias) > 0.3:
             analysis["nws_bias_correction"] = round(nws_bias, 1)
             log.info(f"  NWS bias correction: {nws_bias:+.1f}°F (positive = NWS runs hot)")
