@@ -10399,17 +10399,17 @@ class WinterSoldier:
                         continue
 
                 revenue = s.get("revenue", 0)
-                # Skip markets where we had no position
-                yes_count = s.get("yes_count_fp", 0) or 0
-                no_count = s.get("no_count_fp", 0) or 0
-                if yes_count == 0 and no_count == 0 and revenue == 0:
+                # Skip markets where we had no real P&L outcome.
+                # revenue = 0 means break-even or exited before settlement —
+                # not a W or L. Only count settlements with actual +/- P&L.
+                if revenue == 0:
                     continue
 
                 total_settled += 1
                 total_revenue += revenue
                 if revenue > 0:
                     total_won += 1
-                elif revenue < 0:
+                else:
                     total_lost += 1
                 # Fee tracking
                 fee_str = s.get("fee_cost", "0")
@@ -10618,8 +10618,8 @@ class WinterSoldier:
         if TRADE_MODE == "striker":
             default_cycle_minutes = STRIKER_CYCLE_MINUTES
             log.info("\nWinter Soldier entering STRIKER autonomous loop.")
-            log.info(f"Default cycle: every 5 minutes (rate-limit optimized)")
-            log.info(f"Burst-scan: 2-minute cycles around weather data update times")
+            log.info(f"Default cycle: every {STRIKER_CYCLE_MINUTES} minute(s)")
+            log.info(f"Each cycle re-reads balance → wins compound automatically.")
             log.info(f"Each cycle re-reads balance → wins compound automatically.")
             log.info("Press Ctrl+C to stop.\n")
         else:
@@ -10646,17 +10646,15 @@ class WinterSoldier:
                 log.error(f"Unhandled error in main loop: {e}")
                 log.error(traceback.format_exc())
 
-            # In STRIKER mode: scan every 5 minutes by default (rate-limit safe).
-            # During burst windows (around data updates), accelerate to 2 minutes.
-            # The rate limiter prevents 429 errors regardless of scan frequency.
+            # In STRIKER mode: use STRIKER_CYCLE_MINUTES from config.
+            # Rate limiter + forecast caching handle API limits regardless of frequency.
             if TRADE_MODE == "striker":
+                sleep_seconds = STRIKER_CYCLE_MINUTES * 60
                 in_burst, burst_source, _ = self.burst_scheduler.is_in_burst_window()
                 if in_burst:
-                    sleep_seconds = 120  # 2 minutes during burst windows
-                    sleep_reason = f"STRIKER BURST: 2m scan ({burst_source})"
+                    sleep_reason = f"STRIKER BURST: {STRIKER_CYCLE_MINUTES}m scan ({burst_source})"
                 else:
-                    sleep_seconds = 300  # 5 minutes default
-                    sleep_reason = "STRIKER: 5m scan (rate-limit optimized)"
+                    sleep_reason = f"STRIKER: {STRIKER_CYCLE_MINUTES}m scan"
             else:
                 sleep_seconds, sleep_reason = self.burst_scheduler.get_sleep_duration(
                     default_cycle_minutes
