@@ -6585,12 +6585,9 @@ class DeepAnalysisEngine:
         # prediction that may be stale. When station data already shows the actual
         # temp (OBSERVED) or NWS hourly shows remaining-hours forecast (PHYSICS),
         # the daily forecast is superseded — don't let it veto a physical lock.
-        # Contradiction threshold: LOCK tiers use 10% (strict — must be guaranteed).
-        # STRONG/CONFIDENT tiers use 20% (probability-based — single source at 10-15%
-        # shouldn't veto when 3+ other sources agree at <2%). The NWS daily point
-        # forecast uses wide σ=3.3°F which inflates P(YES) near bucket boundaries;
-        # the NWS hourly (σ=2.2°F) is more precise and already checked separately.
-        contradiction_threshold = 0.20 if is_probability_tier else 0.10
+        # Contradiction threshold: 10% for all tiers (must be guaranteed).
+        # Any source giving YES a double-digit probability means NOT certain.
+        contradiction_threshold = 0.10
 
         for src_name, src_p in [("NWS", nws_p), ("VC", vc_p), ("MC", mc_p)]:
             if src_p is not None and src_p > contradiction_threshold:
@@ -6598,12 +6595,12 @@ class DeepAnalysisEngine:
                 if src_name == "MC" and abs(src_p - 0.5) < 0.0001:
                     log.info(f"  MC P(YES)=50.00% is the no-data default — not counting as contradiction")
                     continue
-                # Skip NWS daily forecast for physical locks AND probability tiers —
+                # Skip NWS daily forecast for physical locks —
                 # the NWS hourly gridpoint forecast is more granular and authoritative.
                 # The daily forecast uses σ=3.3°F which inflates P(YES) near bucket
                 # boundaries (e.g., 10% when hourly shows 0.06%). Don't let the less
                 # precise source veto when the more precise source already confirmed.
-                if src_name == "NWS" and (is_physical_lock or is_probability_tier):
+                if src_name == "NWS" and is_physical_lock:
                     log.info(
                         f"  NWS daily forecast P(YES)={src_p:.2%} skipped for {lock_type} — "
                         f"NWS hourly gridpoint is more authoritative"
@@ -7759,6 +7756,7 @@ class TradeExecutor:
         # Every trade is a guaranteed lock. Sell at 99c.
         # The outcome is mathematically impossible — 99c fills at settlement.
         sell_price_cents = SELL_LIMIT_PRICE_CENTS  # 99c
+        confidence_tier = analysis.get("confidence_tier", "LOCK")
 
         # Safety: ensure sell price > buy price (guaranteed profit)
         if sell_price_cents <= price_cents:
@@ -7796,7 +7794,7 @@ class TradeExecutor:
                     "confidence_tier": confidence_tier,
                     "limit_sell_order_id": sell_order_id,
                     "limit_sell_price": sell_price_cents,
-                    "sell_markup_cents": sell_markup_cents,
+                    "sell_markup_cents": sell_price_cents - price_cents,
                     "striker_lock_type": analysis.get("striker_lock_type"),
                     "projected_win_pct": analysis.get("projected_win_pct"),
                 }),
