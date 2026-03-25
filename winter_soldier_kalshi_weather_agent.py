@@ -248,6 +248,16 @@ MAX_TRADES_PER_CYCLE = int(os.getenv("MAX_TRADES_PER_CYCLE", "5"))        # Max 
 MAX_BRACKETS_PER_SERIES = int(os.getenv("MAX_BRACKETS_PER_SERIES", "2"))           # Max 2 brackets per series/event
 MAX_SERIES_EXPOSURE_PCT = float(os.getenv("MAX_SERIES_EXPOSURE_PCT", "0.35"))      # Max 35% of bankroll in one series
 
+# --- Stop-Loss for Non-Lock Trades ---
+# LOCK trades are mathematically guaranteed — no stop needed.
+# STRONG/CONFIDENT trades have high but NOT certain probability. If the market
+# moves against us (our NO price drops = YES side strengthening), we must cut
+# losses before a small edge trade turns into a portfolio-damaging loss.
+# Stop-loss triggers when our NO position has lost X% of its cost basis.
+STOP_LOSS_ENABLED = os.getenv("STOP_LOSS_ENABLED", "1") == "1"                     # Enable stop-loss (default ON)
+STOP_LOSS_PCT = float(os.getenv("STOP_LOSS_PCT", "25.0"))                          # Sell if position down 25%+
+STOP_LOSS_LOCK_EXEMPT = os.getenv("STOP_LOSS_LOCK_EXEMPT", "1") == "1"             # Exempt LOCK tier (default YES)
+
 # --- City / Station Mapping ---
 # Maps city codes used in Kalshi tickers to NWS station IDs, coordinates, and names.
 # NWS stations are the settlement source for Kalshi weather markets.
@@ -1473,6 +1483,10 @@ class KalshiAPIClient:
             params["status"] = status
         result = self._request("GET", "/portfolio/orders", params=params)
         return result.get("orders", [])
+
+    def cancel_order(self, order_id: str) -> Dict:
+        """Cancel a resting order by order_id."""
+        return self._request("DELETE", f"/portfolio/orders/{order_id}")
 
     def get_fills(self, ticker: str = None, order_id: str = None,
                   min_ts: int = None, max_ts: int = None,
@@ -7821,6 +7835,153 @@ class ResolutionEngine:
         pending = self.db.get_pending_trades()
         return len(pending) > 0
 
+    def check_stop_losses(self) -> List[Dict]:
+        """
+        Check active non-LOCK positions for stop-loss triggers.
+
+        For STRONG/CONFIDENT tier trades, if the current NO price has dropped
+        far enough below our buy price that we've lost STOP_LOSS_PCT of cost
+        basis, market-sell to cut losses.
+
+        LOCK trades are exempt — they are mathematically guaranteed.
+
+        Returns:
+            List of trades that were stopped out.
+        """
+        if not STOP_LOSS_ENABLED:
+            return []
+
+        pending = self.db.get_pending_trades()
+        if not pending:
+            return []
+
+        stopped_out = []
+
+        for trade in pending:
+            ticker = trade["ticker"]
+            cost_cents = trade.get("total_cost_cents") or 0
+            contracts = trade.get("contracts") or 0
+            buy_price_cents = trade.get("no_price_cents") or 0
+
+            if cost_cents <= 0 or contracts <= 0:
+                continue
+
+            # Check confidence tier from trade notes
+            confidence_tier = "LOCK"
+            try:
+                notes = json.loads(trade.get("notes", "{}"))
+                confidence_tier = notes.get("confidence_tier", "LOCK")
+            except (json.JSONDecodeError, TypeError):
+                pass
+
+            # LOCK trades are exempt from stop-loss — outcome is guaranteed
+            if STOP_LOSS_LOCK_EXEMPT and confidence_tier == "LOCK":
+                continue
+
+            # Get current market price for our NO position
+            try:
+                market = self.kalshi.get_market(ticker)
+                status = market.get("status", "").lower()
+                if status in ("settled", "closed"):
+                    continue  # Will be resolved by check_pending_trades
+
+                # Current NO price — what we could sell at NOW
+                current_no_price = market.get("no_ask", 0) or market.get("no_bid", 0) or 0
+                if current_no_price <= 0:
+                    # Try to get from yes price
+                    yes_bid = market.get("yes_bid", 0)
+                    if yes_bid and yes_bid > 0:
+                        current_no_price = 100 - yes_bid
+                    else:
+                        continue  # Can't determine current value
+
+                # Calculate unrealized loss:
+                # We bought NO at buy_price_cents, current NO bid is current_no_price
+                # If current_no_price < buy_price_cents, we're underwater
+                current_value_cents = current_no_price * contracts
+                loss_cents = cost_cents - current_value_cents
+                loss_pct = (loss_cents / cost_cents) * 100.0 if cost_cents > 0 else 0
+
+                if loss_pct >= STOP_LOSS_PCT:
+                    log.warning(f"\n{'!'*60}")
+                    log.warning(f"STOP-LOSS TRIGGERED: {ticker}")
+                    log.warning(f"  Tier: {confidence_tier} | Buy: {buy_price_cents}c | "
+                                f"Current NO: {current_no_price}c")
+                    log.warning(f"  Unrealized loss: ${loss_cents/100:.2f} "
+                                f"({loss_pct:.1f}% > {STOP_LOSS_PCT}% limit)")
+                    log.warning(f"  Selling {contracts} contracts at market...")
+
+                    # Cancel existing limit sell first
+                    try:
+                        notes_data = json.loads(trade.get("notes", "{}"))
+                        limit_sell_id = notes_data.get("limit_sell_order_id")
+                        if limit_sell_id:
+                            self.kalshi.cancel_order(limit_sell_id)
+                            log.info(f"  Cancelled limit sell order {limit_sell_id}")
+                    except Exception as e:
+                        log.debug(f"  Could not cancel limit sell: {e}")
+
+                    # Market sell to exit position
+                    try:
+                        sell_response = self.kalshi.create_order(
+                            ticker=ticker,
+                            side=trade.get("side", "no"),
+                            action="sell",
+                            order_type="limit",
+                            count=contracts,
+                            price_cents=max(current_no_price - 2, 1),  # Aggressive: 2c below ask to ensure fill
+                            client_order_id=str(uuid.uuid4()),
+                        )
+                        sell_order_id = sell_response.get("order", {}).get("order_id",
+                                        sell_response.get("order_id", "unknown"))
+
+                        # Estimate payout (may fill slightly differently)
+                        est_payout = max(current_no_price - 2, 1) * contracts
+                        est_return = ((est_payout - cost_cents) / cost_cents * 100) if cost_cents > 0 else -100
+
+                        self.db.update_trade(trade["id"], {
+                            "status": "resolved",
+                            "resolved_outcome": "loss",
+                            "payout_cents": est_payout,
+                            "realized_return_pct": est_return,
+                        })
+
+                        stopped_out.append({
+                            **trade,
+                            "resolved_outcome": "loss",
+                            "payout_cents": est_payout,
+                            "realized_return_pct": est_return,
+                            "stop_loss_reason": f"NO dropped from {buy_price_cents}c to {current_no_price}c "
+                                                f"({loss_pct:.1f}% loss)",
+                        })
+
+                        log.warning(f"  STOP-LOSS EXECUTED: Sold @ ~{max(current_no_price - 2, 1)}c "
+                                    f"(est loss: ${loss_cents/100:.2f})")
+                        log.warning(f"{'!'*60}")
+
+                        # Telegram alert
+                        try:
+                            _send_telegram_alert(
+                                f"<b>\u26a0\ufe0f STOP-LOSS TRIGGERED</b>\n\n"
+                                f"<b>Ticker:</b> <code>{ticker}</code>\n"
+                                f"<b>Tier:</b> {confidence_tier}\n"
+                                f"<b>Buy Price:</b> {buy_price_cents}c\n"
+                                f"<b>Current NO:</b> {current_no_price}c\n"
+                                f"<b>Loss:</b> ${loss_cents/100:,.2f} ({loss_pct:.1f}%)\n"
+                                f"<b>Action:</b> Position closed"
+                            )
+                        except Exception:
+                            pass
+
+                    except Exception as e:
+                        log.error(f"  STOP-LOSS SELL FAILED for {ticker}: {e}")
+                        # Don't mark as resolved — retry next cycle
+
+            except Exception as e:
+                log.debug(f"  Could not check stop-loss for {ticker}: {e}")
+
+        return stopped_out
+
     def daily_learning(self):
         """
         Daily self-improvement cycle.
@@ -8681,9 +8842,18 @@ class WinterSoldier:
             # Resolution FIRST so outcomes inform daily learning
             log.info("\n[PHASE 1] Checking for unresolved positions...")
             resolved = self.resolver.check_pending_trades()
+
+            # --- Phase 1b: Stop-Loss Check ---
+            # After resolution, check remaining open positions for stop-loss triggers.
+            # Only applies to STRONG/CONFIDENT tiers — LOCK trades are exempt.
+            stopped = self.resolver.check_stop_losses()
+            if stopped:
+                resolved.extend(stopped)
+
             if resolved:
                 for r in resolved:
-                    log.info(f"  Resolved: {r['ticker']} → {r['resolved_outcome'].upper()}")
+                    log.info(f"  Resolved: {r['ticker']} → {r['resolved_outcome'].upper()}"
+                             + (f" (STOP-LOSS)" if r.get("stop_loss_reason") else ""))
                     # Update circuit breaker
                     pnl_pct = r.get("realized_return_pct", 0)
                     pnl_cents = (r.get("payout_cents", 0) or 0) - (r.get("total_cost_cents", 0) or 0)
