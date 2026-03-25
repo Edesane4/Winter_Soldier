@@ -239,6 +239,15 @@ MIN_HOURS_TO_RESOLUTION = float(os.getenv("MIN_HOURS_TO_RESOLUTION", "2.0"))  # 
 DAILY_LOSS_LIMIT_PCT = float(os.getenv("DAILY_LOSS_LIMIT_PCT", "15.0"))   # Stop trading if daily loss > 15%
 MAX_TRADES_PER_CYCLE = int(os.getenv("MAX_TRADES_PER_CYCLE", "5"))        # Max trades per scan cycle
 
+# --- Per-Series Concentration Limits ---
+# Prevents the agent from loading up on multiple brackets of the SAME underlying
+# temperature event (e.g., 4 different LA high-temp brackets). These brackets are
+# NOT independent — they're all determined by a single temperature reading.
+# If the agent bets "No" on 4 brackets and the temp lands in one of them, the loss
+# on that bracket dwarfs the combined profit from the other three.
+MAX_BRACKETS_PER_SERIES = int(os.getenv("MAX_BRACKETS_PER_SERIES", "2"))           # Max 2 brackets per series/event
+MAX_SERIES_EXPOSURE_PCT = float(os.getenv("MAX_SERIES_EXPOSURE_PCT", "0.35"))      # Max 35% of bankroll in one series
+
 # --- City / Station Mapping ---
 # Maps city codes used in Kalshi tickers to NWS station IDs, coordinates, and names.
 # NWS stations are the settlement source for Kalshi weather markets.
@@ -9174,15 +9183,56 @@ class WinterSoldier:
             active_position_tickers = self.db.get_active_position_tickers()
             seen_tickers: set = set()
             deduped: list = []
+
+            # --- Per-Series Concentration Guard ---
+            # Count how many brackets we ALREADY hold per series, and track
+            # estimated cost basis per series to enforce MAX_SERIES_EXPOSURE_PCT.
+            series_bracket_counts: Dict[str, int] = {}
+            series_cost_basis: Dict[str, float] = {}
+
+            # Build series counts from active positions in the DB
+            try:
+                cursor = self.db.conn.cursor()
+                cursor.execute(
+                    "SELECT ticker, series_ticker, total_cost_cents FROM trades "
+                    "WHERE status IN ('pending', 'placed')"
+                )
+                for row in cursor.fetchall():
+                    st = row[1] or ""
+                    if st:
+                        series_bracket_counts[st] = series_bracket_counts.get(st, 0) + 1
+                        cost = (row[2] or 0) / 100.0
+                        series_cost_basis[st] = series_cost_basis.get(st, 0.0) + cost
+            except Exception:
+                pass  # Graceful fallback — column may not exist yet
+
+            current_balance = self.kalshi.get_balance() / 100.0
+            max_series_dollars = current_balance * MAX_SERIES_EXPOSURE_PCT
+
             for r in ranked[:slots]:
                 t = r.get("ticker", "")
+                st = r.get("series_ticker", "")
+                est_cost = r.get("no_price_cents", 0) * r.get("contracts", 1) / 100.0
+
                 if t in active_position_tickers:
                     log.info(f"  Skipping {t} — active position already held")
                 elif t in seen_tickers:
                     log.info(f"  Skipping {t} — duplicate in this cycle")
+                elif st and series_bracket_counts.get(st, 0) >= MAX_BRACKETS_PER_SERIES:
+                    log.warning(f"  Skipping {t} — series {st} already has "
+                                f"{series_bracket_counts[st]} bracket(s) "
+                                f"(max {MAX_BRACKETS_PER_SERIES})")
+                elif st and (series_cost_basis.get(st, 0.0) + est_cost) > max_series_dollars:
+                    log.warning(f"  Skipping {t} — series {st} exposure "
+                                f"${series_cost_basis.get(st, 0.0) + est_cost:.2f} would exceed "
+                                f"${max_series_dollars:.2f} ({MAX_SERIES_EXPOSURE_PCT:.0%} of bankroll)")
                 else:
                     seen_tickers.add(t)
                     deduped.append(r)
+                    # Track the new bracket for subsequent iterations
+                    if st:
+                        series_bracket_counts[st] = series_bracket_counts.get(st, 0) + 1
+                        series_cost_basis[st] = series_cost_basis.get(st, 0.0) + est_cost
             trades_to_execute = deduped
 
             if slots_available == 0:
