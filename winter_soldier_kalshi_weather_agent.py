@@ -188,7 +188,7 @@ MAX_CONCURRENT_POSITIONS = int(os.getenv("MAX_CONCURRENT_POSITIONS", "3"))  # Ma
 STRIKER_MAX_POSITION_PCT = float(os.getenv("STRIKER_MAX_POSITION_PCT", "1.00"))  # 100% of bankroll — outcome is guaranteed
 STRIKER_MAX_CONCURRENT = int(os.getenv("STRIKER_MAX_CONCURRENT", "10"))   # 10 simultaneous guaranteed positions
 STRIKER_MAX_TRADES_PER_CYCLE = int(os.getenv("STRIKER_MAX_TRADES_PER_CYCLE", "20"))  # 20 trades per scan
-STRIKER_CYCLE_MINUTES = int(os.getenv("STRIKER_CYCLE_MINUTES", "3"))      # Scan every 3 minutes — speed is edge
+STRIKER_CYCLE_MINUTES = int(os.getenv("STRIKER_CYCLE_MINUTES", "1"))      # Scan every 1 minute — speed is the edge, rate limiter handles throttling
 
 # --- GRADUATED CONFIDENCE TIERS ---
 # Three tiers of trade confidence, each with specific position sizing and exit strategy.
@@ -2964,6 +2964,80 @@ class StatisticalEngine:
 
     def __init__(self, db: WinterSoldierDB):
         self.db = db
+        self._calibration_model = None  # Isotonic regression model
+        self._calibration_n = 0         # Number of trades used to fit
+        self._calibration_fitted_at = 0  # Timestamp of last fit
+
+    def recalibrate(self, force: bool = False):
+        """
+        Fit an isotonic regression model to map raw model P(YES) to
+        calibrated P(YES) based on realized outcomes.
+
+        Isotonic regression is monotone-preserving: if raw model says
+        trade A is riskier than trade B, calibrated output preserves
+        that ordering. But it corrects systematic overconfidence or
+        underconfidence.
+
+        Only fits if we have 50+ resolved trades (need sufficient data
+        for reliable calibration). Re-fits every 25 new trades.
+        """
+        import time as _time
+        try:
+            all_trades = self.db.get_all_resolved_trades()
+            resolved = [t for t in all_trades
+                        if t.get("resolved_outcome") in ("win", "loss")
+                        and t.get("model_p_yes") is not None]
+
+            if len(resolved) < 50:
+                return  # Not enough data for reliable calibration
+
+            # Only re-fit if we have 25+ new trades since last fit
+            if not force and len(resolved) - self._calibration_n < 25:
+                return
+
+            from sklearn.isotonic import IsotonicRegression
+
+            predicted = np.array([t["model_p_yes"] for t in resolved])
+            # actual = 1 if YES won (our NO bet lost), 0 if NO won (we won)
+            actual = np.array([1.0 if t["resolved_outcome"] == "loss" else 0.0
+                               for t in resolved])
+
+            ir = IsotonicRegression(y_min=0.001, y_max=0.999, out_of_bounds="clip")
+            ir.fit(predicted, actual)
+
+            self._calibration_model = ir
+            self._calibration_n = len(resolved)
+            self._calibration_fitted_at = _time.time()
+
+            # Log calibration quality
+            calibrated = ir.predict(predicted)
+            raw_brier = float(np.mean((predicted - actual) ** 2))
+            cal_brier = float(np.mean((calibrated - actual) ** 2))
+            improvement = (1 - cal_brier / raw_brier) * 100 if raw_brier > 0 else 0
+
+            log.info(f"  RECALIBRATION: Fitted on {len(resolved)} trades. "
+                     f"Brier score: raw={raw_brier:.4f} → calibrated={cal_brier:.4f} "
+                     f"({improvement:+.1f}% improvement)")
+
+        except ImportError:
+            log.debug("  scikit-learn not installed — recalibration disabled")
+        except Exception as e:
+            log.debug(f"  Recalibration failed: {e}")
+
+    def calibrate_probability(self, raw_p_yes: float) -> float:
+        """
+        Apply isotonic recalibration to a raw model P(YES) if available.
+
+        If no calibration model is fitted yet, returns the raw probability
+        unchanged. This ensures zero degradation before sufficient data exists.
+        """
+        if self._calibration_model is None:
+            return raw_p_yes
+        try:
+            calibrated = float(self._calibration_model.predict([raw_p_yes])[0])
+            return calibrated
+        except Exception:
+            return raw_p_yes
 
     @staticmethod
     def dynamic_sigma(base_scale: float, city_code: str, metric: str,
@@ -3198,18 +3272,33 @@ class StatisticalEngine:
     def p_yes_from_forecast(forecast_temp: float, threshold: float,
                             direction: str, scale: float = 3.0,
                             range_low: float = None,
-                            range_high: float = None) -> float:
+                            range_high: float = None,
+                            metric: str = None,
+                            city_code: str = None) -> float:
         """
-        Compute P(YES) from a point forecast using Gaussian uncertainty.
+        Compute P(YES) from a point forecast using GEV distribution.
+
+        Uses Generalized Extreme Value (GEV) instead of Gaussian for
+        temperature extremes. GEV correctly models:
+          - Bounded upper tails for daily highs (can't exceed physical limits)
+          - Heavy cold tails for daily lows (arctic outbreaks)
+          - Asymmetric uncertainty (warm/cold sides differ)
+
+        Falls back to Gaussian (GEV shape=0 = Gumbel ≈ Gaussian) when
+        metric is not specified, maintaining backward compatibility.
 
         Handles three market types:
-          - "above": P(temp >= threshold) = sf(threshold, loc=forecast, scale)
-          - "below": P(temp <= threshold) = cdf(threshold, loc=forecast, scale)
-          - "range": P(range_low <= temp <= range_high) = cdf(high) - cdf(low)
-
-        This centralizes the probability calculation so tail vs bucket logic
-        is consistent everywhere and can't diverge.
+          - "above": P(temp >= threshold)
+          - "below": P(temp <= threshold)
+          - "range": P(range_low <= temp <= range_high)
         """
+        # Use GEV when we know the metric (high/low), else Gaussian fallback
+        if metric is not None:
+            shape = StatisticalEngine.get_gev_shape(metric, city_code or "")
+            return StatisticalEngine.p_yes_from_forecast_gev(
+                forecast_temp, threshold, direction, scale=scale,
+                shape=shape, range_low=range_low, range_high=range_high)
+        # Gaussian fallback (shape=0 GEV = Gumbel ≈ Gaussian for small shape)
         from scipy.stats import norm
         if direction == "range" and range_low is not None and range_high is not None:
             return float(norm.cdf(range_high, loc=forecast_temp, scale=scale)
@@ -3218,6 +3307,92 @@ class StatisticalEngine:
             return float(norm.sf(threshold, loc=forecast_temp, scale=scale))
         else:  # "below"
             return float(norm.cdf(threshold, loc=forecast_temp, scale=scale))
+
+    @staticmethod
+    def p_yes_from_forecast_gev(forecast_temp: float, threshold: float,
+                                 direction: str, scale: float = 3.0,
+                                 shape: float = 0.0,
+                                 range_low: float = None,
+                                 range_high: float = None) -> float:
+        """
+        Compute P(YES) using the Generalized Extreme Value (GEV) distribution.
+
+        Temperature extremes (daily high/low) follow GEV, not Gaussian.
+        GEV properly models:
+          - Bounded support (temps can't go to infinity)
+          - Skewness (warm/cold tails are asymmetric)
+          - Fat tails (extreme events are more likely than Gaussian predicts)
+
+        The shape parameter (xi) controls tail behavior:
+          xi = 0:   Gumbel (light tails, similar to Gaussian)
+          xi > 0:   Frechet (heavy right tail — warm extremes more likely)
+          xi < 0:   Weibull (bounded upper tail — physical temp limit)
+
+        For daily highs:  xi ~ -0.05 to -0.15 (bounded above, warm events limited)
+        For daily lows:   xi ~ 0.05 to 0.15 (heavy cold tail, cold snaps)
+
+        Args:
+            forecast_temp: Central forecast (GEV location parameter).
+            threshold: Strike temperature.
+            direction: "above", "below", or "range".
+            scale: GEV scale parameter (spread).
+            shape: GEV shape parameter xi (default 0 = Gumbel).
+            range_low: Lower bound for bucket markets.
+            range_high: Upper bound for bucket markets.
+
+        Returns:
+            P(YES) as float in [0, 1].
+        """
+        from scipy.stats import genextreme
+        # scipy's genextreme uses c = -xi (negated convention)
+        c = -shape
+        if direction == "range" and range_low is not None and range_high is not None:
+            return float(genextreme.cdf(range_high, c, loc=forecast_temp, scale=scale)
+                         - genextreme.cdf(range_low, c, loc=forecast_temp, scale=scale))
+        elif direction == "above":
+            return float(genextreme.sf(threshold, c, loc=forecast_temp, scale=scale))
+        else:  # "below"
+            return float(genextreme.cdf(threshold, c, loc=forecast_temp, scale=scale))
+
+    @staticmethod
+    def get_gev_shape(metric: str, city_code: str = "",
+                      month: int = None) -> float:
+        """
+        Return the GEV shape parameter (xi) for a city's temperature extremes.
+
+        Derived from published NOAA/NWS climate statistics for US cities.
+        Daily high temps have bounded upper tails (xi < 0, Weibull).
+        Daily low temps have heavier cold tails (xi > 0, Frechet).
+
+        Spring months (Mar-May) have wider variance than summer.
+
+        Returns:
+            GEV shape parameter xi.
+        """
+        if month is None:
+            month = datetime.date.today().month
+
+        if metric == "high":
+            # Daily highs: bounded upper tail (can't exceed ~120°F in US)
+            # Spring has wider swings than summer
+            if month in (12, 1, 2):
+                return -0.12  # Winter: tighter bound, less warm extreme potential
+            elif month in (3, 4, 5):
+                return -0.08  # Spring: moderate, transitional weather
+            elif month in (6, 7, 8):
+                return -0.05  # Summer: closer to Gumbel, heat domes possible
+            else:
+                return -0.10  # Fall: cooling, bounded
+        else:  # "low"
+            # Daily lows: heavier cold tail (arctic outbreaks, inversions)
+            if month in (12, 1, 2):
+                return 0.15   # Winter: heavy cold tail, polar vortex events
+            elif month in (3, 4, 5):
+                return 0.10   # Spring: moderate cold tail, late frosts
+            elif month in (6, 7, 8):
+                return 0.05   # Summer: light cold tail, radiative cooling only
+            else:
+                return 0.12   # Fall: increasing cold tail
 
 
 # ============================================================================
@@ -4951,8 +5126,9 @@ class DeepAnalysisEngine:
                     3.0, city_code, metric, target_date_str, analysis=analysis)
                 nws_p_yes = self.stats.p_yes_from_forecast(
                     corrected_nws, threshold, direction, scale=nws_sigma,
-                    range_low=range_low, range_high=range_high)
-                log.info(f"  NWS forecast: {corrected_nws:.1f}°F (σ={nws_sigma:.1f}°F) → P(YES) = {nws_p_yes:.4%}")
+                    range_low=range_low, range_high=range_high,
+                    metric=metric, city_code=city_code)
+                log.info(f"  NWS forecast: {corrected_nws:.1f}°F (σ={nws_sigma:.1f}°F, GEV) → P(YES) = {nws_p_yes:.4%}")
 
         analysis["nws_p_yes"] = nws_p_yes
 
@@ -4970,7 +5146,8 @@ class DeepAnalysisEngine:
                     2.0, city_code, metric, target_date_str, analysis=analysis)
                 nws_hourly_p_yes = self.stats.p_yes_from_forecast(
                     nws_hourly_max, threshold, direction, scale=hourly_sigma,
-                    range_low=range_low, range_high=range_high)
+                    range_low=range_low, range_high=range_high,
+                    metric=metric, city_code=city_code)
                 log.info(f"  NWS hourly max: {nws_hourly_max}°F (σ={hourly_sigma:.1f}°F) → P(YES) = {nws_hourly_p_yes:.4%}")
 
         analysis["nws_hourly_max"] = nws_hourly_max
@@ -5091,7 +5268,8 @@ class DeepAnalysisEngine:
                     3.0, city_code, metric, target_date_str, analysis=analysis)
                 vc_p_yes = self.stats.p_yes_from_forecast(
                     vc_temp, threshold, direction, scale=vc_sigma,
-                    range_low=range_low, range_high=range_high)
+                    range_low=range_low, range_high=range_high,
+                    metric=metric, city_code=city_code)
                 log.info(f"  Visual Crossing: {vc_temp}°F (σ={vc_sigma:.1f}°F) → P(YES) = {vc_p_yes:.4%}")
 
         analysis["vc_p_yes"] = vc_p_yes
@@ -5155,7 +5333,8 @@ class DeepAnalysisEngine:
                     model_spread=model_spread, analysis=analysis)
                 multi_model_p_yes = self.stats.p_yes_from_forecast(
                     model_mean, threshold, direction, scale=mm_sigma,
-                    range_low=range_low, range_high=range_high)
+                    range_low=range_low, range_high=range_high,
+                    metric=metric, city_code=city_code)
                 analysis["multi_model_p_yes"] = multi_model_p_yes
                 log.info(f"  Multi-model P(YES) = {multi_model_p_yes:.4%} (σ={mm_sigma:.1f}°F)")
 
@@ -5175,11 +5354,22 @@ class DeepAnalysisEngine:
 
         # --- Step 5b: Combined Model P(YES) ---
         # All sources now flow into the weighted combination
-        model_p_yes = self.stats.combined_model_probability(
+        raw_model_p_yes = self.stats.combined_model_probability(
             mc_p_yes, nws_p_yes, vc_p_yes,
             nws_hourly_p_yes=nws_hourly_p_yes,
             multi_model_p_yes=multi_model_p_yes,
         )
+
+        # --- Step 5b1: Isotonic Recalibration ---
+        # Apply learned calibration curve if available (50+ resolved trades).
+        # This corrects systematic overconfidence/underconfidence in the raw
+        # combined probability. Zero degradation if no calibration data exists.
+        model_p_yes = self.stats.calibrate_probability(raw_model_p_yes)
+        if abs(model_p_yes - raw_model_p_yes) > 0.001:
+            log.info(f"  RECALIBRATED: P(YES) {raw_model_p_yes:.4%} → {model_p_yes:.4%} "
+                     f"(Δ={model_p_yes - raw_model_p_yes:+.4%})")
+            analysis["raw_model_p_yes"] = raw_model_p_yes
+
         model_p_no = 1.0 - model_p_yes
 
         analysis["model_p_yes"] = model_p_yes
@@ -5352,6 +5542,46 @@ class DeepAnalysisEngine:
             analysis["market_sentiment_score"] = avg_sentiment
             labels = [s[0] for s in sentiment_signals]
             log.info(f"  MARKET SENTIMENT: {avg_sentiment:.2f} ({', '.join(labels)})")
+
+        # --- Step 5b4: Market Signal Probability Adjustment ---
+        # The market reflects information the weather models may not know:
+        # microclimate effects, station reporting quirks, settlement edge cases.
+        # When the market strongly disagrees with the model, nudge P(YES) toward
+        # the market's implied probability. This prevents the model from being
+        # overconfident when the market is screaming the opposite direction.
+        #
+        # Only applies when: (a) market has real volume (not stale/thin), and
+        # (b) market disagrees with model by >15pp. Small disagreements are
+        # the agent's edge — we don't want to neutralize our advantage.
+        market_p_yes_implied = candidate.get("market_p_yes", model_p_yes)
+        market_disagree = market_p_yes_implied - model_p_yes
+        market_vol = candidate.get("volume_24h", 0) or candidate.get("dollar_volume", 0) or 0
+
+        if abs(market_disagree) > 0.15 and market_vol >= 10:
+            # Market strongly disagrees and has real volume behind it.
+            # Bayesian nudge: blend model and market, weighting model heavier
+            # but giving the market a meaningful voice.
+            # Weight: 80% model / 20% market for moderate disagreement,
+            #         70% model / 30% market for extreme disagreement (>30pp).
+            if abs(market_disagree) > 0.30:
+                market_weight = 0.30
+            else:
+                market_weight = 0.20
+
+            blended_p_yes = model_p_yes * (1 - market_weight) + market_p_yes_implied * market_weight
+            market_adj = blended_p_yes - model_p_yes
+
+            if abs(market_adj) > 0.001:
+                log.info(f"  MARKET SIGNAL: Market implies P(YES)={market_p_yes_implied:.1%}, "
+                         f"model says {model_p_yes:.4%}. Disagreement={market_disagree:+.1%} "
+                         f"on volume={market_vol}.")
+                log.info(f"  Adjusting P(YES): {model_p_yes:.4%} → {blended_p_yes:.4%} "
+                         f"({market_adj:+.4%}, {market_weight:.0%} market weight)")
+                model_p_yes = blended_p_yes
+                model_p_no = 1.0 - model_p_yes
+                analysis["model_p_yes"] = model_p_yes
+                analysis["model_p_no"] = model_p_no
+                analysis["market_signal_adjustment"] = market_adj
 
         # --- Current Projected Winning Percentage ---
         # This is the data-driven probability that our NO bet wins, calculated from
@@ -6110,29 +6340,30 @@ class DeepAnalysisEngine:
             log.error(f"  {analysis['rejection_reason']}")
             return analysis
 
-        # ─── CHECK 2: 5-SIMULATION VERIFICATION (LOCK tiers only) ───
-        # STRONG/CONFIDENT tiers skip simulation verification — they are
-        # probability-based (not physics-based) and the model consensus
-        # IS the signal. Simulations would just re-check the same models.
-        sim_summary = "N/A (probability tier)"
-        if is_lock_tier:
-            sim_result = self._verify_lock_with_simulations(
-                analysis, candidate, threshold, direction, lock_type
+        # ─── CHECK 2: 5-SIMULATION VERIFICATION (ALL tiers) ──────────
+        # ALL tiers must survive the simulation gauntlet. STRONG/CONFIDENT
+        # are NOT physics-proven — they carry real risk. The simulation
+        # gauntlet catches overconfident model output by running 5 independent
+        # checks (physics envelope, NWS hourly, ensemble spread, multi-model,
+        # GEV). If ANY simulation shows a plausible path to the strike, VETO.
+        # This is the single most important safety check after the LA 69-70°
+        # disaster where 98.3% model confidence masked a ~60% real probability.
+        sim_summary = "N/A"
+        sim_result = self._verify_lock_with_simulations(
+            analysis, candidate, threshold, direction, lock_type
+        )
+        if not sim_result["verified"]:
+            analysis["striker_lock_type"] = None
+            analysis["recommendation"] = "REJECT"
+            analysis["projected_win_pct"] = model_p_no * 100.0
+            analysis["rejection_reason"] = (
+                f"SIMULATION VETO: {lock_type} {'lock' if is_lock_tier else 'tier'} "
+                f"failed verification. {sim_result['reason']}"
             )
-            if not sim_result["verified"]:
-                analysis["striker_lock_type"] = None
-                analysis["recommendation"] = "REJECT"
-                analysis["projected_win_pct"] = model_p_no * 100.0
-                analysis["rejection_reason"] = (
-                    f"SIMULATION VETO: {lock_type} lock failed verification. "
-                    f"{sim_result['reason']}"
-                )
-                log.error(f"  {analysis['rejection_reason']}")
-                return analysis
-            sim_summary = sim_result['summary']
-            log.info(f"  SIMULATION VERIFIED: {sim_summary}")
-        else:
-            log.info(f"  SIMULATION SKIP: {lock_type} tier uses model consensus, not physics proof")
+            log.error(f"  {analysis['rejection_reason']}")
+            return analysis
+        sim_summary = sim_result['summary']
+        log.info(f"  SIMULATION VERIFIED ({lock_type}): {sim_summary}")
 
         # ─── CHECK 3: MARKET DIVERGENCE ESCALATION ────────────────────
         # For LOCK tiers: if market strongly disagrees, demand 3+ sources.
@@ -6467,7 +6698,35 @@ class DeepAnalysisEngine:
                     )
                     return {"count": 0, "names": [], "disagreement": max_spread}
 
-        return {"count": len(sources), "names": sources}
+        # ─── GFS-FAMILY INDEPENDENCE CHECK ────────────────────────────
+        # NWS hourly, NWS point forecast, and MC ensemble all derive from
+        # the GFS model. When GFS busts, ALL three bust together. Counting
+        # them as independent sources is the root cause of overconfidence.
+        #
+        # Source families:
+        #   GFS-FAMILY:   NWS_HR, NWS, MC (all GFS-derived)
+        #   INDEPENDENT:  OBS (station), VC (proprietary), CLI (settlement),
+        #                 MULTI (ECMWF/ICON/JMA dominate when GFS-independent
+        #                 models outnumber GFS)
+        #
+        # Rule: GFS-family counts as AT MOST 1 source. Total independent
+        # count = independent_sources + min(gfs_family_count, 1).
+        gfs_family_prefixes = ("NWS_HR", "NWS(", "MC(")
+        gfs_count = sum(1 for s in sources if any(s.startswith(p) for p in gfs_family_prefixes))
+        independent_count = len(sources) - gfs_count
+        # GFS family contributes at most 1 to the count
+        effective_count = independent_count + min(gfs_count, 1)
+
+        if gfs_count > 1:
+            log.info(
+                f"  GFS-FAMILY: {gfs_count} GFS-derived sources detected "
+                f"({[s for s in sources if any(s.startswith(p) for p in gfs_family_prefixes)]}). "
+                f"Counting as 1. Effective sources: {effective_count}/{len(sources)}"
+            )
+
+        return {"count": effective_count, "names": sources,
+                "raw_count": len(sources), "gfs_family_count": gfs_count,
+                "independent_count": independent_count}
 
     def _verify_lock_with_simulations(self, analysis: Dict, candidate: Dict,
                                        threshold: float, direction: str,
@@ -6761,11 +7020,31 @@ class DeepAnalysisEngine:
                 if ev_after_fees > 0:
                     executable.append(fc)
 
-        # Sort by EV (descending), then by model confidence
-        executable.sort(key=lambda x: (
-            -x.get("ev_after_fees", 0),
-            x.get("model_p_yes", 1) if x.get("trade_side") != "yes" else -x.get("nws_accuracy", 0),
-        ))
+        # --- STRIKER: Sort by CAPITAL EFFICIENCY (compounding speed) ---
+        # For compounding, what matters is ROI × deployable volume, not raw EV.
+        # A lock at 85c (15c profit = 17.6% ROI) compounds 3x faster than
+        # a lock at 97c (3c profit = 3.1% ROI). Factor in orderbook depth
+        # to prioritize locks where we can actually deploy meaningful capital.
+        if TRADE_MODE == "striker":
+            for x in executable:
+                no_price = x.get("no_price_cents", 95) or 95
+                profit_per = 100 - no_price
+                roi_pct = profit_per / no_price if no_price > 0 else 0
+                depth = x.get("orderbook_depth_no", 1) or 1
+                # Capital efficiency score: ROI × sqrt(depth)
+                # sqrt(depth) dampens depth's influence so a 50-depth lock
+                # at 85c still beats a 500-depth lock at 98c
+                x["capital_efficiency"] = roi_pct * (depth ** 0.5)
+            executable.sort(key=lambda x: (
+                -x.get("capital_efficiency", 0),
+                -x.get("ev_after_fees", 0),
+            ))
+        else:
+            # Non-striker: sort by EV (descending), then by model confidence
+            executable.sort(key=lambda x: (
+                -x.get("ev_after_fees", 0),
+                x.get("model_p_yes", 1) if x.get("trade_side") != "yes" else -x.get("nws_accuracy", 0),
+            ))
 
         # Cap at trades per cycle (striker uses its own higher limit)
         trade_cap = STRIKER_MAX_TRADES_PER_CYCLE if TRADE_MODE == "striker" else MAX_TRADES_PER_CYCLE
@@ -8057,6 +8336,11 @@ class ResolutionEngine:
         if not all_trades:
             log.info("  No resolved trades yet. Nothing to learn from.")
             return
+
+        # --- Isotonic Recalibration Update ---
+        # Re-fit the calibration model if we have enough new data.
+        # This corrects systematic probability errors discovered from outcomes.
+        self.stats.recalibrate()
 
         recent_trades = self.db.get_recent_trades(30)
         total = len(all_trades)
