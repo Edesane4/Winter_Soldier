@@ -781,6 +781,51 @@ class WinterSoldierDB:
             )
         """)
 
+        # Candidate tracking — logs every top 5 + long shot candidate
+        # from the intelligence brief with full analysis data.
+        # Retroactively graded after Kalshi settles the market.
+        cursor.execute("""
+            CREATE TABLE IF NOT EXISTS candidate_log (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                scan_date TEXT NOT NULL,
+                scan_time TEXT NOT NULL,
+                ticker TEXT NOT NULL,
+                city TEXT,
+                metric TEXT,
+                direction TEXT,
+                threshold REAL,
+                target_date TEXT,
+                no_price_cents INTEGER,
+                projected_win_pct REAL,
+                model_p_yes REAL,
+                model_p_no REAL,
+                mc_p_yes REAL,
+                nws_p_yes REAL,
+                nws_hourly_p_yes REAL,
+                vc_p_yes REAL,
+                multi_model_p_yes REAL,
+                observed_temp REAL,
+                nws_hourly_temp REAL,
+                lock_type TEXT,
+                confidence_tier TEXT,
+                recommendation TEXT,
+                rejection_reason TEXT,
+                brief_section TEXT,
+                settled_result TEXT,
+                settled_revenue INTEGER,
+                graded_outcome TEXT,
+                graded_at TEXT,
+                created_at TEXT DEFAULT CURRENT_TIMESTAMP
+            )
+        """)
+        try:
+            cursor.execute("CREATE INDEX IF NOT EXISTS idx_candidate_log_target "
+                           "ON candidate_log (target_date, ticker)")
+            cursor.execute("CREATE INDEX IF NOT EXISTS idx_candidate_log_graded "
+                           "ON candidate_log (graded_outcome)")
+        except Exception:
+            pass
+
         self.conn.commit()
 
     def record_starting_balance(self, balance_cents: int):
@@ -802,6 +847,193 @@ class WinterSoldierDB:
         cursor.execute("SELECT balance_cents, recorded_date FROM starting_balance WHERE id = 1")
         row = cursor.fetchone()
         return dict(row) if row else None
+
+    def log_candidate(self, candidate: Dict, brief_section: str = "top5"):
+        """
+        Log a candidate from the intelligence brief for retroactive grading.
+
+        Called for every top 5 and long shot candidate displayed in the brief.
+        Records the agent's projected win%, all data source inputs, lock status,
+        and NO price at the time of analysis. After the market settles on Kalshi,
+        grade_candidates() will come back and mark each as win/loss.
+        """
+        now = datetime.datetime.now(datetime.timezone.utc)
+        ticker = candidate.get("ticker", "")
+
+        # Deduplicate: don't log the same ticker+date more than once per day
+        cursor = self.conn.cursor()
+        cursor.execute(
+            "SELECT id FROM candidate_log WHERE ticker=? AND scan_date=? LIMIT 1",
+            (ticker, now.strftime("%Y-%m-%d"))
+        )
+        if cursor.fetchone():
+            return  # Already logged today
+
+        cursor.execute(
+            """INSERT INTO candidate_log (
+                scan_date, scan_time, ticker, city, metric, direction,
+                threshold, target_date, no_price_cents, projected_win_pct,
+                model_p_yes, model_p_no, mc_p_yes, nws_p_yes,
+                nws_hourly_p_yes, vc_p_yes, multi_model_p_yes,
+                observed_temp, nws_hourly_temp, lock_type, confidence_tier,
+                recommendation, rejection_reason, brief_section
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
+            (
+                now.strftime("%Y-%m-%d"),
+                now.strftime("%H:%M:%S"),
+                ticker,
+                candidate.get("city_code"),
+                candidate.get("metric"),
+                candidate.get("direction"),
+                candidate.get("threshold"),
+                candidate.get("target_date"),
+                candidate.get("no_price_cents"),
+                candidate.get("projected_win_pct"),
+                candidate.get("model_p_yes"),
+                candidate.get("model_p_no"),
+                candidate.get("mc_p_yes"),
+                candidate.get("nws_p_yes"),
+                candidate.get("nws_hourly_p_yes"),
+                candidate.get("vc_p_yes"),
+                candidate.get("multi_model_p_yes"),
+                candidate.get("observed_max"),
+                candidate.get("nws_hourly_max"),
+                candidate.get("striker_lock_type"),
+                candidate.get("confidence_tier"),
+                candidate.get("recommendation"),
+                candidate.get("rejection_reason"),
+                brief_section,
+            )
+        )
+        self.conn.commit()
+
+    def grade_candidates(self, kalshi_client) -> Dict:
+        """
+        Retroactively grade ungraded candidates against actual Kalshi settlements.
+
+        Queries candidate_log for entries where graded_outcome IS NULL and
+        target_date is in the past. For each, fetches the market result from
+        Kalshi and marks it as 'correct' (our NO prediction was right) or
+        'wrong' (our NO prediction was wrong).
+
+        Returns:
+            Dict with 'total_graded', 'correct', 'wrong', 'accuracy_pct'.
+        """
+        cursor = self.conn.cursor()
+        today = datetime.date.today().isoformat()
+        cursor.execute(
+            """SELECT id, ticker, target_date, projected_win_pct, recommendation
+               FROM candidate_log
+               WHERE graded_outcome IS NULL AND target_date < ?
+               ORDER BY target_date""",
+            (today,)
+        )
+        ungraded = cursor.fetchall()
+        if not ungraded:
+            return {"total_graded": 0, "correct": 0, "wrong": 0}
+
+        graded = 0
+        correct = 0
+        wrong = 0
+
+        for row in ungraded:
+            cid, ticker, target_date, win_pct, recommendation = row
+            try:
+                market = kalshi_client.get_market(ticker)
+                status = market.get("status", "").lower()
+                result = market.get("result", "")
+
+                if status not in ("settled", "closed") or not result:
+                    continue  # Not settled yet
+
+                # Our prediction was always NO (striker mode).
+                # If market result is NO → we were correct.
+                # If market result is YES → we were wrong.
+                is_no_win = result.lower() in ("no", "false", "0")
+                is_yes_win = result.lower() in ("yes", "true", "1")
+
+                if is_no_win:
+                    outcome = "correct"
+                    correct += 1
+                elif is_yes_win:
+                    outcome = "wrong"
+                    wrong += 1
+                else:
+                    outcome = "void"
+
+                # Fetch revenue if we had a position
+                revenue = None
+                try:
+                    settlements = kalshi_client.get_settlements(limit=200)
+                    for s in settlements:
+                        if s.get("ticker") == ticker:
+                            revenue = s.get("revenue", 0)
+                            break
+                except Exception:
+                    pass
+
+                now = datetime.datetime.now(datetime.timezone.utc).isoformat()
+                cursor.execute(
+                    """UPDATE candidate_log
+                       SET graded_outcome=?, settled_result=?, settled_revenue=?, graded_at=?
+                       WHERE id=?""",
+                    (outcome, result, revenue, now, cid)
+                )
+                graded += 1
+
+            except Exception:
+                continue  # API error — retry next cycle
+
+        self.conn.commit()
+
+        total = correct + wrong
+        accuracy = (correct / total * 100) if total > 0 else 0
+
+        return {
+            "total_graded": graded,
+            "correct": correct,
+            "wrong": wrong,
+            "accuracy_pct": accuracy,
+        }
+
+    def get_candidate_accuracy(self, last_n_days: int = 7) -> Dict:
+        """
+        Get candidate prediction accuracy over the last N days.
+
+        Returns accuracy broken down by: overall, locks only, and by city.
+        This is the key metric for Winter Soldier's analytical quality —
+        not just "did executed trades win?" but "were ALL predictions right?"
+        """
+        cursor = self.conn.cursor()
+        cutoff = (datetime.date.today() - datetime.timedelta(days=last_n_days)).isoformat()
+
+        cursor.execute(
+            """SELECT
+                COUNT(*) as total,
+                SUM(CASE WHEN graded_outcome='correct' THEN 1 ELSE 0 END) as correct,
+                SUM(CASE WHEN graded_outcome='wrong' THEN 1 ELSE 0 END) as wrong,
+                SUM(CASE WHEN graded_outcome='correct' AND lock_type IS NOT NULL THEN 1 ELSE 0 END) as lock_correct,
+                SUM(CASE WHEN graded_outcome='wrong' AND lock_type IS NOT NULL THEN 1 ELSE 0 END) as lock_wrong
+               FROM candidate_log
+               WHERE graded_outcome IS NOT NULL AND scan_date >= ?""",
+            (cutoff,)
+        )
+        row = cursor.fetchone()
+        total = row[0] or 0
+        corr = row[1] or 0
+        wrng = row[2] or 0
+        lock_corr = row[3] or 0
+        lock_wrng = row[4] or 0
+
+        return {
+            "total": total,
+            "correct": corr,
+            "wrong": wrng,
+            "accuracy_pct": (corr / (corr + wrng) * 100) if (corr + wrng) > 0 else 0,
+            "lock_correct": lock_corr,
+            "lock_wrong": lock_wrng,
+            "lock_accuracy_pct": (lock_corr / (lock_corr + lock_wrng) * 100) if (lock_corr + lock_wrng) > 0 else 0,
+        }
 
     def reset_for_fresh_start(self, new_starting_balance_cents: int):
         """
@@ -830,6 +1062,10 @@ class WinterSoldierDB:
         # Clear learning log — contains poisoned metrics from old session
         cursor.execute("DELETE FROM learning_log")
         log.info("  RESET: Learning log cleared")
+
+        # Clear candidate log — old predictions from different session
+        cursor.execute("DELETE FROM candidate_log")
+        log.info("  RESET: Candidate log cleared")
 
         # Reset starting balance to current balance
         cursor.execute("DELETE FROM starting_balance")
@@ -9306,6 +9542,25 @@ class WinterSoldier:
             log.info("\n[PHASE 2] Daily self-improvement...")
             self.resolver.daily_learning()
 
+            # --- Phase 2a: Grade yesterday's candidates ---
+            # Check if any candidates from previous days have settled on Kalshi.
+            # Compares our predicted win% against actual market results.
+            try:
+                grade_result = self.db.grade_candidates(self.kalshi)
+                if grade_result["total_graded"] > 0:
+                    log.info(f"  CANDIDATE GRADING: {grade_result['total_graded']} graded — "
+                             f"{grade_result['correct']} correct, {grade_result['wrong']} wrong "
+                             f"({grade_result['accuracy_pct']:.0f}% accuracy)")
+                # Show rolling 7-day accuracy
+                accuracy = self.db.get_candidate_accuracy(last_n_days=7)
+                if accuracy["total"] > 0:
+                    log.info(f"  7-DAY PREDICTION ACCURACY: {accuracy['correct']}/{accuracy['total']} "
+                             f"({accuracy['accuracy_pct']:.0f}%) | "
+                             f"Locks: {accuracy['lock_correct']}/{accuracy['lock_correct'] + accuracy['lock_wrong']} "
+                             f"({accuracy['lock_accuracy_pct']:.0f}%)")
+            except Exception as e:
+                log.debug(f"  Candidate grading failed: {e}")
+
             # --- Phase 2b: Check position limits (before scanning) ---
             active_positions = self.db.count_active_positions()
             slots_available = 1  # Default for conservative mode
@@ -9702,6 +9957,21 @@ class WinterSoldier:
                             log.info(f"  LONGSHOT→EXECUTE: {ls_ra.get('ticker')} promoted to execution "
                                      f"({ls_ra.get('confidence_tier', 'LOCK')} tier, "
                                      f"win={ls_ra.get('projected_win_pct', 0):.1f}%)")
+
+            # --- LOG ALL CANDIDATES FOR RETROACTIVE GRADING ---
+            # Every top 5 and long shot candidate is saved to candidate_log
+            # with full analysis data. After the market settles, grade_candidates()
+            # compares predictions to actual outcomes — making WS smarter each day.
+            for cand in (top5 or []):
+                try:
+                    self.db.log_candidate(cand, brief_section="top5")
+                except Exception:
+                    pass
+            for cand in (long_shots or []):
+                try:
+                    self.db.log_candidate(cand, brief_section="long_shot")
+                except Exception:
+                    pass
 
             if top5 or long_shots:
                 self._display_intelligence_brief(top5, long_shots)
@@ -10530,6 +10800,17 @@ class WinterSoldier:
             log.info(f"  ├{'─' * AW}┤")
             log.info(A(f"  Trades      {real_trades:>6}  ({wins}W / {losses}L)"))
             log.info(A(f"  Win Rate    {win_rate:>22}"))
+            # Show prediction accuracy from candidate tracking
+            try:
+                acc = self.db.get_candidate_accuracy(last_n_days=7)
+                if acc["total"] > 0:
+                    log.info(f"  ├{'─' * AW}┤")
+                    pred_rate = f"{acc['accuracy_pct']:.0f}%"
+                    log.info(A(f"  Predictions {acc['total']:>6}  "
+                               f"({acc['correct']}R / {acc['wrong']}W)"))
+                    log.info(A(f"  Pred Acc    {pred_rate:>22}"))
+            except Exception:
+                pass
             log.info(f"  └{'─' * AW}┘")
         except Exception as e:
             log.debug(f"Could not fetch account summary: {e}")
