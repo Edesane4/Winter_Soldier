@@ -9304,6 +9304,20 @@ class WinterSoldier:
         if not top5 and not long_shots:
             lines.append("No candidates this cycle.")
 
+        # Add prediction accuracy stats
+        try:
+            acc = self.db.get_candidate_accuracy(last_n_days=7)
+            if acc["total"] > 0:
+                lines.append("")
+                lines.append(f"<b>7-DAY PREDICTIONS</b>")
+                lines.append(f"  {acc['total']} tracked  ({acc['correct']}W / {acc['wrong']}L)")
+                lines.append(f"  Accuracy: <b>{acc['accuracy_pct']:.0f}%</b>")
+                if (acc['lock_correct'] + acc['lock_wrong']) > 0:
+                    lines.append(f"  Locks: {acc['lock_correct']}W / {acc['lock_wrong']}L "
+                                 f"(<b>{acc['lock_accuracy_pct']:.0f}%</b>)")
+        except Exception:
+            pass
+
         return "\n".join(lines)
 
     # === BLACKLIST: Persistent ticker blacklist management ===
