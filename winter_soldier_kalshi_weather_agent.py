@@ -860,14 +860,15 @@ class WinterSoldierDB:
         now = datetime.datetime.now(datetime.timezone.utc)
         ticker = candidate.get("ticker", "")
 
-        # Deduplicate: don't log the same ticker+date more than once per day
+        # Deduplicate: only log a ticker the FIRST time it ever appears.
+        # No repeats — one entry per ticker for tracking and learning.
         cursor = self.conn.cursor()
         cursor.execute(
-            "SELECT id FROM candidate_log WHERE ticker=? AND scan_date=? LIMIT 1",
-            (ticker, now.strftime("%Y-%m-%d"))
+            "SELECT id FROM candidate_log WHERE ticker=? LIMIT 1",
+            (ticker,)
         )
         if cursor.fetchone():
-            return  # Already logged today
+            return  # Already logged — first mention recorded
 
         cursor.execute(
             """INSERT INTO candidate_log (
@@ -10807,7 +10808,7 @@ class WinterSoldier:
                     log.info(f"  ├{'─' * AW}┤")
                     pred_rate = f"{acc['accuracy_pct']:.0f}%"
                     log.info(A(f"  Predictions {acc['total']:>6}  "
-                               f"({acc['correct']}R / {acc['wrong']}W)"))
+                               f"({acc['correct']}W / {acc['wrong']}L)"))
                     log.info(A(f"  Pred Acc    {pred_rate:>22}"))
             except Exception:
                 pass
