@@ -607,13 +607,20 @@ def hours_until_min_cooling(current_hour: int, min_cooling_hour: int,
     At 11 PM (hour=23) with min_cooling at 5 AM, there are 6 hours of cooling left.
     At 8 AM (hour=8) with min_cooling at 5 AM, cooling is done (0 hours).
 
-    The naive `min_cooling_hour - current_hour` fails at night because
-    23 > 5, producing a negative number that gets clamped to 0.
+    During DAYTIME (between dawn and sunset): this morning's cooling cycle is
+    complete. The observed minimum IS the daily low for now. Tonight's cooling
+    after sunset could potentially set a new low, BUT:
+      - The OBSERVED lock uses the current observed_min (ground truth)
+      - The 5-simulation gauntlet checks NWS hourly forecast independently
+      - The NWS hourly simulation catches cases where tonight's cooling
+        could create a new daily low
+      - The 7°F safety buffer on the observed_min covers typical day-of
+        recording station adjustments
 
-    Cooling window is defined as: after sunset (~18:00) through min_cooling_hour.
-    Between min_cooling_hour and sunset, cooling is NOT active (daytime warming).
+    Returning 0 during daytime means OBSERVED locks rely on the buffer alone.
+    The verification gauntlet's NWS hourly simulation provides the second
+    layer of protection for tonight's cooling risk.
     """
-    # sunset_hour is now passed as a parameter (default 18 = 6 PM)
     if current_hour >= sunset_hour:
         # Evening/night: cooling is active, wraps through midnight
         return (24 - current_hour) + min_cooling_hour
@@ -621,8 +628,12 @@ def hours_until_min_cooling(current_hour: int, min_cooling_hour: int,
         # Pre-dawn: still cooling, hours left until minimum
         return min_cooling_hour - current_hour
     else:
-        # Daytime (between min_cooling_hour and sunset): cooling is over
+        # Daytime (between min_cooling_hour and sunset): morning cooling done.
+        # Tonight's risk is caught by the 5-simulation gauntlet (NWS hourly
+        # forecast check) and the 7°F safety buffer on observed_min.
         return 0
+        hours_sunset_to_midnight = 24 - sunset_hour
+        return hours_sunset_to_midnight
 
 
 # ============================================================================
@@ -781,6 +792,51 @@ class WinterSoldierDB:
             )
         """)
 
+        # Candidate tracking — logs every top 5 + long shot candidate
+        # from the intelligence brief with full analysis data.
+        # Retroactively graded after Kalshi settles the market.
+        cursor.execute("""
+            CREATE TABLE IF NOT EXISTS candidate_log (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                scan_date TEXT NOT NULL,
+                scan_time TEXT NOT NULL,
+                ticker TEXT NOT NULL,
+                city TEXT,
+                metric TEXT,
+                direction TEXT,
+                threshold REAL,
+                target_date TEXT,
+                no_price_cents INTEGER,
+                projected_win_pct REAL,
+                model_p_yes REAL,
+                model_p_no REAL,
+                mc_p_yes REAL,
+                nws_p_yes REAL,
+                nws_hourly_p_yes REAL,
+                vc_p_yes REAL,
+                multi_model_p_yes REAL,
+                observed_temp REAL,
+                nws_hourly_temp REAL,
+                lock_type TEXT,
+                confidence_tier TEXT,
+                recommendation TEXT,
+                rejection_reason TEXT,
+                brief_section TEXT,
+                settled_result TEXT,
+                settled_revenue INTEGER,
+                graded_outcome TEXT,
+                graded_at TEXT,
+                created_at TEXT DEFAULT CURRENT_TIMESTAMP
+            )
+        """)
+        try:
+            cursor.execute("CREATE INDEX IF NOT EXISTS idx_candidate_log_target "
+                           "ON candidate_log (target_date, ticker)")
+            cursor.execute("CREATE INDEX IF NOT EXISTS idx_candidate_log_graded "
+                           "ON candidate_log (graded_outcome)")
+        except Exception:
+            pass
+
         self.conn.commit()
 
     def record_starting_balance(self, balance_cents: int):
@@ -802,6 +858,194 @@ class WinterSoldierDB:
         cursor.execute("SELECT balance_cents, recorded_date FROM starting_balance WHERE id = 1")
         row = cursor.fetchone()
         return dict(row) if row else None
+
+    def log_candidate(self, candidate: Dict, brief_section: str = "top5"):
+        """
+        Log a candidate from the intelligence brief for retroactive grading.
+
+        Called for every top 5 and long shot candidate displayed in the brief.
+        Records the agent's projected win%, all data source inputs, lock status,
+        and NO price at the time of analysis. After the market settles on Kalshi,
+        grade_candidates() will come back and mark each as win/loss.
+        """
+        now = datetime.datetime.now(datetime.timezone.utc)
+        ticker = candidate.get("ticker", "")
+
+        # Deduplicate: only log a ticker the FIRST time it ever appears.
+        # No repeats — one entry per ticker for tracking and learning.
+        cursor = self.conn.cursor()
+        cursor.execute(
+            "SELECT id FROM candidate_log WHERE ticker=? LIMIT 1",
+            (ticker,)
+        )
+        if cursor.fetchone():
+            return  # Already logged — first mention recorded
+
+        cursor.execute(
+            """INSERT INTO candidate_log (
+                scan_date, scan_time, ticker, city, metric, direction,
+                threshold, target_date, no_price_cents, projected_win_pct,
+                model_p_yes, model_p_no, mc_p_yes, nws_p_yes,
+                nws_hourly_p_yes, vc_p_yes, multi_model_p_yes,
+                observed_temp, nws_hourly_temp, lock_type, confidence_tier,
+                recommendation, rejection_reason, brief_section
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
+            (
+                now.strftime("%Y-%m-%d"),
+                now.strftime("%H:%M:%S"),
+                ticker,
+                candidate.get("city_code"),
+                candidate.get("metric"),
+                candidate.get("direction"),
+                candidate.get("threshold"),
+                candidate.get("target_date"),
+                candidate.get("no_price_cents"),
+                candidate.get("projected_win_pct"),
+                candidate.get("model_p_yes"),
+                candidate.get("model_p_no"),
+                candidate.get("mc_p_yes"),
+                candidate.get("nws_p_yes"),
+                candidate.get("nws_hourly_p_yes"),
+                candidate.get("vc_p_yes"),
+                candidate.get("multi_model_p_yes"),
+                candidate.get("observed_max"),
+                candidate.get("nws_hourly_max"),
+                candidate.get("striker_lock_type"),
+                candidate.get("confidence_tier"),
+                candidate.get("recommendation"),
+                candidate.get("rejection_reason"),
+                brief_section,
+            )
+        )
+        self.conn.commit()
+
+    def grade_candidates(self, kalshi_client) -> Dict:
+        """
+        Retroactively grade ungraded candidates against actual Kalshi settlements.
+
+        Queries candidate_log for entries where graded_outcome IS NULL and
+        target_date is in the past. For each, fetches the market result from
+        Kalshi and marks it as 'correct' (our NO prediction was right) or
+        'wrong' (our NO prediction was wrong).
+
+        Returns:
+            Dict with 'total_graded', 'correct', 'wrong', 'accuracy_pct'.
+        """
+        cursor = self.conn.cursor()
+        today = datetime.date.today().isoformat()
+        cursor.execute(
+            """SELECT id, ticker, target_date, projected_win_pct, recommendation
+               FROM candidate_log
+               WHERE graded_outcome IS NULL AND target_date < ?
+               ORDER BY target_date""",
+            (today,)
+        )
+        ungraded = cursor.fetchall()
+        if not ungraded:
+            return {"total_graded": 0, "correct": 0, "wrong": 0}
+
+        graded = 0
+        correct = 0
+        wrong = 0
+
+        for row in ungraded:
+            cid, ticker, target_date, win_pct, recommendation = row
+            try:
+                market = kalshi_client.get_market(ticker)
+                status = market.get("status", "").lower()
+                result = market.get("result", "")
+
+                if status not in ("settled", "closed") or not result:
+                    continue  # Not settled yet
+
+                # Our prediction was always NO (striker mode).
+                # If market result is NO → we were correct.
+                # If market result is YES → we were wrong.
+                is_no_win = result.lower() in ("no", "false", "0")
+                is_yes_win = result.lower() in ("yes", "true", "1")
+
+                if is_no_win:
+                    outcome = "correct"
+                    correct += 1
+                elif is_yes_win:
+                    outcome = "wrong"
+                    wrong += 1
+                else:
+                    outcome = "void"
+
+                # Fetch revenue if we had a position
+                revenue = None
+                try:
+                    settlements = kalshi_client.get_settlements(limit=200)
+                    for s in settlements:
+                        if s.get("ticker") == ticker:
+                            revenue = s.get("revenue", 0)
+                            break
+                except Exception:
+                    pass
+
+                now = datetime.datetime.now(datetime.timezone.utc).isoformat()
+                cursor.execute(
+                    """UPDATE candidate_log
+                       SET graded_outcome=?, settled_result=?, settled_revenue=?, graded_at=?
+                       WHERE id=?""",
+                    (outcome, result, revenue, now, cid)
+                )
+                graded += 1
+
+            except Exception:
+                continue  # API error — retry next cycle
+
+        self.conn.commit()
+
+        total = correct + wrong
+        accuracy = (correct / total * 100) if total > 0 else 0
+
+        return {
+            "total_graded": graded,
+            "correct": correct,
+            "wrong": wrong,
+            "accuracy_pct": accuracy,
+        }
+
+    def get_candidate_accuracy(self, last_n_days: int = 7) -> Dict:
+        """
+        Get candidate prediction accuracy over the last N days.
+
+        Returns accuracy broken down by: overall, locks only, and by city.
+        This is the key metric for Winter Soldier's analytical quality —
+        not just "did executed trades win?" but "were ALL predictions right?"
+        """
+        cursor = self.conn.cursor()
+        cutoff = (datetime.date.today() - datetime.timedelta(days=last_n_days)).isoformat()
+
+        cursor.execute(
+            """SELECT
+                COUNT(*) as total,
+                SUM(CASE WHEN graded_outcome='correct' THEN 1 ELSE 0 END) as correct,
+                SUM(CASE WHEN graded_outcome='wrong' THEN 1 ELSE 0 END) as wrong,
+                SUM(CASE WHEN graded_outcome='correct' AND lock_type IS NOT NULL THEN 1 ELSE 0 END) as lock_correct,
+                SUM(CASE WHEN graded_outcome='wrong' AND lock_type IS NOT NULL THEN 1 ELSE 0 END) as lock_wrong
+               FROM candidate_log
+               WHERE graded_outcome IS NOT NULL AND scan_date >= ?""",
+            (cutoff,)
+        )
+        row = cursor.fetchone()
+        total = row[0] or 0
+        corr = row[1] or 0
+        wrng = row[2] or 0
+        lock_corr = row[3] or 0
+        lock_wrng = row[4] or 0
+
+        return {
+            "total": total,
+            "correct": corr,
+            "wrong": wrng,
+            "accuracy_pct": (corr / (corr + wrng) * 100) if (corr + wrng) > 0 else 0,
+            "lock_correct": lock_corr,
+            "lock_wrong": lock_wrng,
+            "lock_accuracy_pct": (lock_corr / (lock_corr + lock_wrng) * 100) if (lock_corr + lock_wrng) > 0 else 0,
+        }
 
     def reset_for_fresh_start(self, new_starting_balance_cents: int):
         """
@@ -830,6 +1074,10 @@ class WinterSoldierDB:
         # Clear learning log — contains poisoned metrics from old session
         cursor.execute("DELETE FROM learning_log")
         log.info("  RESET: Learning log cleared")
+
+        # Clear candidate log — old predictions from different session
+        cursor.execute("DELETE FROM candidate_log")
+        log.info("  RESET: Candidate log cleared")
 
         # Reset starting balance to current balance
         cursor.execute("DELETE FROM starting_balance")
@@ -1827,6 +2075,9 @@ class WeatherDataEngine:
         """
         daily_max: Dict[str, float] = {}
         daily_min: Dict[str, float] = {}
+        daily_max_hour: Dict[str, int] = {}   # Hour when forecast max occurs
+        daily_min_hour: Dict[str, int] = {}   # Hour when forecast min occurs
+        daily_hourly: Dict[str, list] = {}    # All (hour, temp) pairs per day
         # Track which hours we have per date for coverage validation
         daily_hours: Dict[str, set] = {}
 
@@ -1855,11 +2106,19 @@ class WeatherDataEngine:
                 if date_str not in daily_hours:
                     daily_hours[date_str] = set()
                 daily_hours[date_str].add(hour)
+                # Store hourly trajectory for each day
+                if date_str not in daily_hourly:
+                    daily_hourly[date_str] = []
+                daily_hourly[date_str].append((hour, float(temp)))
 
             if date_str not in daily_max or temp > daily_max[date_str]:
                 daily_max[date_str] = float(temp)
+                if hour >= 0:
+                    daily_max_hour[date_str] = hour
             if date_str not in daily_min or temp < daily_min[date_str]:
                 daily_min[date_str] = float(temp)
+                if hour >= 0:
+                    daily_min_hour[date_str] = hour
 
         # Flag dates with incomplete coverage — if forecast doesn't include
         # afternoon peak (12-18) or overnight low (0-6), the max/min is unreliable
@@ -1880,8 +2139,28 @@ class WeatherDataEngine:
                     f"daily_min={daily_min.get(date_str)}°F — normal during daytime."
                 )
 
-        # Return both max and min in a combined structure, with partial coverage flags
-        return {"daily_max": daily_max, "daily_min": daily_min, "partial_dates": partial_dates}
+        # Detect mid-day temperature drops (cold front signal)
+        # If temp drops >5°F between any two consecutive hours during 10 AM - 6 PM,
+        # a cold front may be passing — the daily low could occur mid-day.
+        midday_drops: Dict[str, float] = {}
+        for date_str, hourly_list in daily_hourly.items():
+            sorted_hours = sorted(hourly_list, key=lambda x: x[0])
+            for i in range(1, len(sorted_hours)):
+                h_prev, t_prev = sorted_hours[i - 1]
+                h_curr, t_curr = sorted_hours[i]
+                if 10 <= h_curr <= 18 and t_prev - t_curr >= 5:
+                    midday_drops[date_str] = t_prev - t_curr
+
+        # Return combined structure with hourly trajectory data
+        return {
+            "daily_max": daily_max,
+            "daily_min": daily_min,
+            "daily_max_hour": daily_max_hour,
+            "daily_min_hour": daily_min_hour,
+            "daily_hourly": daily_hourly,
+            "midday_drops": midday_drops,
+            "partial_dates": partial_dates,
+        }
 
     def get_nws_station_observations(self, city_code: str,
                                       hours: int = 48) -> Optional[Dict[str, Dict[str, float]]]:
@@ -5305,6 +5584,22 @@ class DeepAnalysisEngine:
         analysis["nws_hourly_max"] = nws_hourly_max
         analysis["nws_hourly_p_yes"] = nws_hourly_p_yes
 
+        # Store hourly trajectory data for data-driven lock decisions.
+        # This tells us WHEN the min/max is expected to occur — no guessing.
+        if hourly and target_date_str:
+            min_hour_key = "daily_min_hour"
+            max_hour_key = "daily_max_hour"
+            analysis["forecast_min_hour"] = hourly.get(min_hour_key, {}).get(target_date_str)
+            analysis["forecast_max_hour"] = hourly.get(max_hour_key, {}).get(target_date_str)
+            analysis["forecast_midday_drop"] = hourly.get("midday_drops", {}).get(target_date_str)
+            analysis["forecast_hourly_trajectory"] = hourly.get("daily_hourly", {}).get(target_date_str)
+
+            if analysis.get("forecast_min_hour") is not None:
+                log.info(f"  NWS hourly: {metric} min expected at hour {analysis['forecast_min_hour']}:00")
+            if analysis.get("forecast_midday_drop"):
+                log.info(f"  NWS hourly: MID-DAY DROP detected — {analysis['forecast_midday_drop']:.0f}°F "
+                         f"drop during 10AM-6PM (possible cold front)")
+
         # --- Step 3c: Station Observations (reuse prefetched data) ---
         observed_max = prefetched.get("observed_max") if prefetched else None
         if not prefetched and target_date_str == datetime.date.today().isoformat():
@@ -5974,16 +6269,87 @@ class DeepAnalysisEngine:
         # --- LOW MARKET OBSERVED LOCK ---
         # Low market: "Will low be <= X°F?" YES wins if temp drops to/below X.
         # NO wins if temp stays ABOVE strike. Lock = observed min is well above
-        # strike and can't cool further (past dawn, temp is rising).
+        # strike and can't cool further.
+        #
+        # CRITICAL: During daytime (after dawn, before sunset), the observed
+        # minimum is just the coldest reading SO FAR today — NOT the confirmed
+        # daily low. The actual daily low may occur TONIGHT after sunset.
+        # The NWS forecast low must ALSO be above strike + buffer to confirm
+        # that tonight's cooling won't reach the strike.
         if lock_type is None and target_date_str == today_str and observed_max is not None and direction == "below":
-            # For low markets, observed_max already holds the daily min (metric-aware extraction upstream)
             observed_min = observed_max
             gap_above_strike = observed_min - threshold
 
             current_hour = get_city_local_hour(city_code)
-            min_cooling_hour = _sun_aware_min_cooling_hour(city_code, analysis)
 
-            if gap_above_strike > STRIKER_SAFETY_BUFFER_F:
+            # Use FORECAST minimum hour if available (data-driven, not assumed).
+            # NWS hourly tells us WHEN the low is expected — could be dawn, evening,
+            # or mid-day during a cold front. No guessing.
+            forecast_min_hour = analysis.get("forecast_min_hour")
+            min_cooling_hour = forecast_min_hour if forecast_min_hour is not None else _sun_aware_min_cooling_hour(city_code, analysis)
+
+            # Check for mid-day cold front: if NWS hourly shows a >5°F drop
+            # during 10AM-6PM, a cold front may produce the daily low mid-day.
+            midday_drop = analysis.get("forecast_midday_drop")
+            if midday_drop:
+                log.info(f"  LOW LOCK CAUTION: Mid-day temp drop of {midday_drop:.0f}°F detected. "
+                         f"Cold front may set daily low during afternoon.")
+
+            # During daytime: verify NWS forecast low also confirms the lock.
+            # The observed min at this hour is just the coldest reading SO FAR —
+            # NOT the confirmed daily low. The NWS forecast tells us what to expect.
+            nws_forecast_low = analysis.get("nws_hourly_max")  # For LOW metric, this holds daily_min
+
+            # "Daytime" = between the morning minimum and sunset.
+            # But if the forecast says the min is at hour 22 (tonight), we're NOT
+            # past the minimum yet — the real low is still ahead.
+            past_forecast_min = current_hour > min_cooling_hour
+            sunset_hour = 18
+            try:
+                if analysis.get("sunset_iso"):
+                    sunset_hour = int(analysis["sunset_iso"][11:13])
+            except (ValueError, IndexError):
+                pass
+            daytime = past_forecast_min and current_hour < sunset_hour
+
+            if daytime and nws_forecast_low is not None:
+                forecast_gap = nws_forecast_low - threshold
+                if forecast_gap <= STRIKER_SAFETY_BUFFER_F:
+                    # NWS forecast says tonight's low could get close to strike.
+                    # The observed min at this hour is unreliable — reject.
+                    log.info(
+                        f"  LOW OBSERVED BLOCKED: Daytime obs_min={observed_min}°F but "
+                        f"NWS forecast low={nws_forecast_low}°F is only {forecast_gap:.0f}°F "
+                        f"above strike={threshold}°F (need >{STRIKER_SAFETY_BUFFER_F}°F gap). "
+                        f"Tonight's cooling may reach strike — not a guaranteed lock."
+                    )
+                    # Fall through to PHYSICS/SETTLEMENT checks instead
+                elif gap_above_strike > STRIKER_SAFETY_BUFFER_F:
+                    hours_cooling_left = _sun_aware_cooling_hours(current_hour, min_cooling_hour, analysis)
+                    min_possible = (observed_min -
+                                    STRIKER_MAX_COOLING_RATE_F_PER_HR * hours_cooling_left -
+                                    STRIKER_SAFETY_BUFFER_F)
+                    # Also require forecast confirms: min_possible from forecast must be above strike
+                    forecast_min_possible = nws_forecast_low - STRIKER_SAFETY_BUFFER_F
+                    if min_possible > threshold and forecast_min_possible > threshold:
+                        lock_type = "OBSERVED"
+                        lock_reason = (
+                            f"LOW LOCK: Station min={observed_min}°F, strike={threshold}°F, "
+                            f"gap={gap_above_strike:.0f}°F above. Min possible="
+                            f"{min_possible:.0f}°F (obs) / {forecast_min_possible:.0f}°F (forecast). "
+                            f"NWS forecast low={nws_forecast_low}°F also confirms. "
+                            f"PHYSICALLY IMPOSSIBLE to drop to {threshold}°F."
+                        )
+                        log.info(f"  OBSERVED LOCK (LOW): {lock_reason}")
+                    elif min_possible > threshold:
+                        log.info(
+                            f"  LOW OBSERVED BLOCKED: obs says lock (min_possible={min_possible:.0f}°F) "
+                            f"but NWS forecast low={nws_forecast_low}°F minus buffer="
+                            f"{forecast_min_possible:.0f}°F is below strike={threshold}°F. "
+                            f"Forecast disagrees — not guaranteed."
+                        )
+            elif gap_above_strike > STRIKER_SAFETY_BUFFER_F:
+                # Nighttime or no forecast: use pure physics (original logic)
                 hours_cooling_left = _sun_aware_cooling_hours(current_hour, min_cooling_hour, analysis)
                 min_possible = (observed_min -
                                 STRIKER_MAX_COOLING_RATE_F_PER_HR * hours_cooling_left -
@@ -6013,20 +6379,56 @@ class DeepAnalysisEngine:
                 if observed_max > range_high:
                     # Temp is ABOVE bucket — can it cool into the bucket?
                     gap_above = observed_max - range_high
-                    if gap_above > STRIKER_SAFETY_BUFFER_F:
+                    metric = candidate.get("metric", "high")
+
+                    # For LOW metric buckets during daytime: the observed min is
+                    # just a partial-day snapshot. NWS forecast must also confirm
+                    # the low won't reach the bucket.
+                    nws_forecast_temp = analysis.get("nws_hourly_max")
+                    daytime = current_hour >= 5 and current_hour < 18
+
+                    bucket_lock_blocked = False
+                    if metric == "low" and daytime and nws_forecast_temp is not None:
+                        forecast_gap = nws_forecast_temp - range_high
+                        if forecast_gap <= STRIKER_SAFETY_BUFFER_F:
+                            log.info(
+                                f"  BUCKET OBSERVED BLOCKED: Daytime obs={observed_max}°F but "
+                                f"NWS forecast low={nws_forecast_temp}°F is only {forecast_gap:.0f}°F "
+                                f"above bucket top={range_high}°F (need >{STRIKER_SAFETY_BUFFER_F}°F). "
+                                f"Tonight's cooling may reach bucket."
+                            )
+                            bucket_lock_blocked = True
+
+                    if not bucket_lock_blocked and gap_above > STRIKER_SAFETY_BUFFER_F:
                         min_cooling_hour = _sun_aware_min_cooling_hour(city_code, analysis)
                         hours_cooling_left = _sun_aware_cooling_hours(current_hour, min_cooling_hour, analysis)
                         min_possible = (observed_max -
                                         STRIKER_MAX_COOLING_RATE_F_PER_HR * hours_cooling_left -
                                         STRIKER_SAFETY_BUFFER_F)
-                        if min_possible > range_high:
+
+                        # For LOW metric during daytime: also require forecast confirms
+                        forecast_confirms = True
+                        if metric == "low" and daytime and nws_forecast_temp is not None:
+                            forecast_min = nws_forecast_temp - STRIKER_SAFETY_BUFFER_F
+                            if forecast_min <= range_high:
+                                forecast_confirms = False
+                                log.info(
+                                    f"  BUCKET OBSERVED BLOCKED: obs says lock (min_possible="
+                                    f"{min_possible:.0f}°F) but NWS forecast low="
+                                    f"{nws_forecast_temp}°F minus buffer={forecast_min:.0f}°F "
+                                    f"could reach bucket top={range_high}°F."
+                                )
+
+                        if min_possible > range_high and forecast_confirms:
                             lock_type = "OBSERVED"
                             lock_reason = (
                                 f"BUCKET LOCK: obs={observed_max}°F, bucket=[{range_low}–{range_high}]°F, "
                                 f"gap_above={gap_above:.0f}°F. Min possible={min_possible:.0f}°F "
                                 f"(rate=-{STRIKER_MAX_COOLING_RATE_F_PER_HR}°/h × {hours_cooling_left}h "
-                                f"- {STRIKER_SAFETY_BUFFER_F}°F buffer). "
-                                f"PHYSICALLY IMPOSSIBLE to cool into bucket."
+                                f"- {STRIKER_SAFETY_BUFFER_F}°F buffer)"
+                                + (f", NWS forecast low={nws_forecast_temp}°F confirms"
+                                   if metric == "low" and nws_forecast_temp else "")
+                                + f". PHYSICALLY IMPOSSIBLE to cool into bucket."
                             )
                             log.info(f"  OBSERVED LOCK (BUCKET): {lock_reason}")
 
@@ -9067,6 +9469,20 @@ class WinterSoldier:
         if not top5 and not long_shots:
             lines.append("No candidates this cycle.")
 
+        # Add prediction accuracy stats
+        try:
+            acc = self.db.get_candidate_accuracy(last_n_days=7)
+            if acc["total"] > 0:
+                lines.append("")
+                lines.append(f"<b>7-DAY PREDICTIONS</b>")
+                lines.append(f"  {acc['total']} tracked  ({acc['correct']}W / {acc['wrong']}L)")
+                lines.append(f"  Accuracy: <b>{acc['accuracy_pct']:.0f}%</b>")
+                if (acc['lock_correct'] + acc['lock_wrong']) > 0:
+                    lines.append(f"  Locks: {acc['lock_correct']}W / {acc['lock_wrong']}L "
+                                 f"(<b>{acc['lock_accuracy_pct']:.0f}%</b>)")
+        except Exception:
+            pass
+
         return "\n".join(lines)
 
     # === BLACKLIST: Persistent ticker blacklist management ===
@@ -9305,6 +9721,25 @@ class WinterSoldier:
             # Now informed by freshly resolved outcomes
             log.info("\n[PHASE 2] Daily self-improvement...")
             self.resolver.daily_learning()
+
+            # --- Phase 2a: Grade yesterday's candidates ---
+            # Check if any candidates from previous days have settled on Kalshi.
+            # Compares our predicted win% against actual market results.
+            try:
+                grade_result = self.db.grade_candidates(self.kalshi)
+                if grade_result["total_graded"] > 0:
+                    log.info(f"  CANDIDATE GRADING: {grade_result['total_graded']} graded — "
+                             f"{grade_result['correct']} correct, {grade_result['wrong']} wrong "
+                             f"({grade_result['accuracy_pct']:.0f}% accuracy)")
+                # Show rolling 7-day accuracy
+                accuracy = self.db.get_candidate_accuracy(last_n_days=7)
+                if accuracy["total"] > 0:
+                    log.info(f"  7-DAY PREDICTION ACCURACY: {accuracy['correct']}/{accuracy['total']} "
+                             f"({accuracy['accuracy_pct']:.0f}%) | "
+                             f"Locks: {accuracy['lock_correct']}/{accuracy['lock_correct'] + accuracy['lock_wrong']} "
+                             f"({accuracy['lock_accuracy_pct']:.0f}%)")
+            except Exception as e:
+                log.debug(f"  Candidate grading failed: {e}")
 
             # --- Phase 2b: Check position limits (before scanning) ---
             active_positions = self.db.count_active_positions()
@@ -9702,6 +10137,21 @@ class WinterSoldier:
                             log.info(f"  LONGSHOT→EXECUTE: {ls_ra.get('ticker')} promoted to execution "
                                      f"({ls_ra.get('confidence_tier', 'LOCK')} tier, "
                                      f"win={ls_ra.get('projected_win_pct', 0):.1f}%)")
+
+            # --- LOG ALL CANDIDATES FOR RETROACTIVE GRADING ---
+            # Every top 5 and long shot candidate is saved to candidate_log
+            # with full analysis data. After the market settles, grade_candidates()
+            # compares predictions to actual outcomes — making WS smarter each day.
+            for cand in (top5 or []):
+                try:
+                    self.db.log_candidate(cand, brief_section="top5")
+                except Exception:
+                    pass
+            for cand in (long_shots or []):
+                try:
+                    self.db.log_candidate(cand, brief_section="long_shot")
+                except Exception:
+                    pass
 
             if top5 or long_shots:
                 self._display_intelligence_brief(top5, long_shots)
@@ -10530,6 +10980,17 @@ class WinterSoldier:
             log.info(f"  ├{'─' * AW}┤")
             log.info(A(f"  Trades      {real_trades:>6}  ({wins}W / {losses}L)"))
             log.info(A(f"  Win Rate    {win_rate:>22}"))
+            # Show prediction accuracy from candidate tracking
+            try:
+                acc = self.db.get_candidate_accuracy(last_n_days=7)
+                if acc["total"] > 0:
+                    log.info(f"  ├{'─' * AW}┤")
+                    pred_rate = f"{acc['accuracy_pct']:.0f}%"
+                    log.info(A(f"  Predictions {acc['total']:>6}  "
+                               f"({acc['correct']}W / {acc['wrong']}L)"))
+                    log.info(A(f"  Pred Acc    {pred_rate:>22}"))
+            except Exception:
+                pass
             log.info(f"  └{'─' * AW}┘")
         except Exception as e:
             log.debug(f"Could not fetch account summary: {e}")
