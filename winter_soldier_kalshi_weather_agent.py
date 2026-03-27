@@ -607,22 +607,34 @@ def hours_until_min_cooling(current_hour: int, min_cooling_hour: int,
     At 11 PM (hour=23) with min_cooling at 5 AM, there are 6 hours of cooling left.
     At 8 AM (hour=8) with min_cooling at 5 AM, cooling is done (0 hours).
 
-    The naive `min_cooling_hour - current_hour` fails at night because
-    23 > 5, producing a negative number that gets clamped to 0.
+    IMPORTANT: For Kalshi LOW markets, the calendar day runs until midnight.
+    Even during daytime, tonight's post-sunset cooling window must be included
+    because the daily minimum could be set TONIGHT, not just at dawn.
 
-    Cooling window is defined as: after sunset (~18:00) through min_cooling_hour.
-    Between min_cooling_hour and sunset, cooling is NOT active (daytime warming).
+    The cooling window for today's daily low is:
+      - From now until midnight if we're past sunset
+      - From sunset until midnight if we're before sunset (tonight still ahead)
+      - Zero ONLY if current_hour is between dawn and sunset AND the market
+        has already settled (but we never fire on settled markets)
+
+    For LOW market lock safety, we must account for ALL remaining cooling
+    potential through the end of the calendar day (midnight).
     """
-    # sunset_hour is now passed as a parameter (default 18 = 6 PM)
     if current_hour >= sunset_hour:
-        # Evening/night: cooling is active, wraps through midnight
-        return (24 - current_hour) + min_cooling_hour
+        # Evening/night: actively cooling now through dawn tomorrow
+        # But for today's daily low, we only care about cooling until midnight
+        # (tomorrow morning's cooling is tomorrow's daily low, not today's)
+        return 24 - current_hour  # hours until midnight
     elif current_hour < min_cooling_hour:
-        # Pre-dawn: still cooling, hours left until minimum
+        # Pre-dawn: still in this morning's cooling window
         return min_cooling_hour - current_hour
     else:
-        # Daytime (between min_cooling_hour and sunset): cooling is over
-        return 0
+        # Daytime (between dawn and sunset): THIS MORNING'S cooling is done,
+        # but TONIGHT'S cooling hasn't started yet.
+        # For today's Kalshi daily low: tonight the temp will cool again
+        # after sunset. Hours of cooling remaining = sunset→midnight.
+        hours_sunset_to_midnight = 24 - sunset_hour
+        return hours_sunset_to_midnight
 
 
 # ============================================================================
