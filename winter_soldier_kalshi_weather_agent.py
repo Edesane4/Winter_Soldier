@@ -2075,6 +2075,9 @@ class WeatherDataEngine:
         """
         daily_max: Dict[str, float] = {}
         daily_min: Dict[str, float] = {}
+        daily_max_hour: Dict[str, int] = {}   # Hour when forecast max occurs
+        daily_min_hour: Dict[str, int] = {}   # Hour when forecast min occurs
+        daily_hourly: Dict[str, list] = {}    # All (hour, temp) pairs per day
         # Track which hours we have per date for coverage validation
         daily_hours: Dict[str, set] = {}
 
@@ -2103,11 +2106,19 @@ class WeatherDataEngine:
                 if date_str not in daily_hours:
                     daily_hours[date_str] = set()
                 daily_hours[date_str].add(hour)
+                # Store hourly trajectory for each day
+                if date_str not in daily_hourly:
+                    daily_hourly[date_str] = []
+                daily_hourly[date_str].append((hour, float(temp)))
 
             if date_str not in daily_max or temp > daily_max[date_str]:
                 daily_max[date_str] = float(temp)
+                if hour >= 0:
+                    daily_max_hour[date_str] = hour
             if date_str not in daily_min or temp < daily_min[date_str]:
                 daily_min[date_str] = float(temp)
+                if hour >= 0:
+                    daily_min_hour[date_str] = hour
 
         # Flag dates with incomplete coverage — if forecast doesn't include
         # afternoon peak (12-18) or overnight low (0-6), the max/min is unreliable
@@ -2128,8 +2139,28 @@ class WeatherDataEngine:
                     f"daily_min={daily_min.get(date_str)}°F — normal during daytime."
                 )
 
-        # Return both max and min in a combined structure, with partial coverage flags
-        return {"daily_max": daily_max, "daily_min": daily_min, "partial_dates": partial_dates}
+        # Detect mid-day temperature drops (cold front signal)
+        # If temp drops >5°F between any two consecutive hours during 10 AM - 6 PM,
+        # a cold front may be passing — the daily low could occur mid-day.
+        midday_drops: Dict[str, float] = {}
+        for date_str, hourly_list in daily_hourly.items():
+            sorted_hours = sorted(hourly_list, key=lambda x: x[0])
+            for i in range(1, len(sorted_hours)):
+                h_prev, t_prev = sorted_hours[i - 1]
+                h_curr, t_curr = sorted_hours[i]
+                if 10 <= h_curr <= 18 and t_prev - t_curr >= 5:
+                    midday_drops[date_str] = t_prev - t_curr
+
+        # Return combined structure with hourly trajectory data
+        return {
+            "daily_max": daily_max,
+            "daily_min": daily_min,
+            "daily_max_hour": daily_max_hour,
+            "daily_min_hour": daily_min_hour,
+            "daily_hourly": daily_hourly,
+            "midday_drops": midday_drops,
+            "partial_dates": partial_dates,
+        }
 
     def get_nws_station_observations(self, city_code: str,
                                       hours: int = 48) -> Optional[Dict[str, Dict[str, float]]]:
@@ -5553,6 +5584,22 @@ class DeepAnalysisEngine:
         analysis["nws_hourly_max"] = nws_hourly_max
         analysis["nws_hourly_p_yes"] = nws_hourly_p_yes
 
+        # Store hourly trajectory data for data-driven lock decisions.
+        # This tells us WHEN the min/max is expected to occur — no guessing.
+        if hourly and target_date_str:
+            min_hour_key = "daily_min_hour"
+            max_hour_key = "daily_max_hour"
+            analysis["forecast_min_hour"] = hourly.get(min_hour_key, {}).get(target_date_str)
+            analysis["forecast_max_hour"] = hourly.get(max_hour_key, {}).get(target_date_str)
+            analysis["forecast_midday_drop"] = hourly.get("midday_drops", {}).get(target_date_str)
+            analysis["forecast_hourly_trajectory"] = hourly.get("daily_hourly", {}).get(target_date_str)
+
+            if analysis.get("forecast_min_hour") is not None:
+                log.info(f"  NWS hourly: {metric} min expected at hour {analysis['forecast_min_hour']}:00")
+            if analysis.get("forecast_midday_drop"):
+                log.info(f"  NWS hourly: MID-DAY DROP detected — {analysis['forecast_midday_drop']:.0f}°F "
+                         f"drop during 10AM-6PM (possible cold front)")
+
         # --- Step 3c: Station Observations (reuse prefetched data) ---
         observed_max = prefetched.get("observed_max") if prefetched else None
         if not prefetched and target_date_str == datetime.date.today().isoformat():
@@ -6234,13 +6281,36 @@ class DeepAnalysisEngine:
             gap_above_strike = observed_min - threshold
 
             current_hour = get_city_local_hour(city_code)
-            min_cooling_hour = _sun_aware_min_cooling_hour(city_code, analysis)
+
+            # Use FORECAST minimum hour if available (data-driven, not assumed).
+            # NWS hourly tells us WHEN the low is expected — could be dawn, evening,
+            # or mid-day during a cold front. No guessing.
+            forecast_min_hour = analysis.get("forecast_min_hour")
+            min_cooling_hour = forecast_min_hour if forecast_min_hour is not None else _sun_aware_min_cooling_hour(city_code, analysis)
+
+            # Check for mid-day cold front: if NWS hourly shows a >5°F drop
+            # during 10AM-6PM, a cold front may produce the daily low mid-day.
+            midday_drop = analysis.get("forecast_midday_drop")
+            if midday_drop:
+                log.info(f"  LOW LOCK CAUTION: Mid-day temp drop of {midday_drop:.0f}°F detected. "
+                         f"Cold front may set daily low during afternoon.")
 
             # During daytime: verify NWS forecast low also confirms the lock.
-            # If NWS says tonight's low will be much colder than current obs,
-            # the observed min is a meaningless partial-day snapshot.
+            # The observed min at this hour is just the coldest reading SO FAR —
+            # NOT the confirmed daily low. The NWS forecast tells us what to expect.
             nws_forecast_low = analysis.get("nws_hourly_max")  # For LOW metric, this holds daily_min
-            daytime = current_hour >= min_cooling_hour and current_hour < 18
+
+            # "Daytime" = between the morning minimum and sunset.
+            # But if the forecast says the min is at hour 22 (tonight), we're NOT
+            # past the minimum yet — the real low is still ahead.
+            past_forecast_min = current_hour > min_cooling_hour
+            sunset_hour = 18
+            try:
+                if analysis.get("sunset_iso"):
+                    sunset_hour = int(analysis["sunset_iso"][11:13])
+            except (ValueError, IndexError):
+                pass
+            daytime = past_forecast_min and current_hour < sunset_hour
 
             if daytime and nws_forecast_low is not None:
                 forecast_gap = nws_forecast_low - threshold
