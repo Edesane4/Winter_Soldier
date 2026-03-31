@@ -290,112 +290,112 @@ REQUIRE_SAME_DAY_FOR_TIERS = os.getenv("REQUIRE_SAME_DAY_FOR_TIERS", "1") == "1"
 CITY_CONFIG = {
     "NY": {
         "name": "New York City",
-        "nws_station": "KNYC",          # Central Park
-        "lat": 40.7128,
-        "lon": -73.9352,                # Central Park coordinates
+        "nws_station": "KNYC",          # Central Park — Kalshi settlement station
+        "lat": 40.7790,                  # Central Park station coordinates
+        "lon": -73.9692,                 # (NOT downtown Manhattan)
         "noaa_station": "USW00094728",  # Central Park GHCND station
         "series_high": "KXHIGHNY",
         "series_low": "KXLOWTNYC",
-        "nws_gridpoint": "OKX/37,39",   # NWS gridpoint for hourly forecast
+        "nws_gridpoint": "OKX/37,39",
         "timezone": "America/New_York",
     },
     "CHI": {
         "name": "Chicago",
-        "nws_station": "KMDW",          # Midway Airport — KALSHI SETTLEMENT STATION
-        "lat": 41.7868,                  # Midway coordinates (not O'Hare)
+        "nws_station": "KMDW",          # Midway Airport — Kalshi settlement station
+        "lat": 41.7868,                  # Midway Airport coordinates
         "lon": -87.7522,
-        "noaa_station": "USW00094846",  # Midway Airport GHCND station
+        "noaa_station": "USW00094846",
         "series_high": "KXHIGHCHI",
         "series_low": "KXLOWTCHI",
-        "nws_gridpoint": "LOT/61,73",   # NWS gridpoint for Midway hourly forecast
+        "nws_gridpoint": "LOT/61,73",
         "timezone": "America/Chicago",
     },
     "MIA": {
         "name": "Miami",
-        "nws_station": "KMIA",          # Miami International Airport
-        "lat": 25.7617,
-        "lon": -80.1918,
+        "nws_station": "KMIA",          # Miami International Airport — Kalshi settlement station
+        "lat": 25.7953,                  # MIA airport coordinates
+        "lon": -80.2901,                 # (NOT downtown Miami)
         "noaa_station": "USW00012839",
         "series_high": "KXHIGHMIA",
         "series_low": "KXLOWTMIA",
-        "nws_gridpoint": "MFL/75,54",   # NWS gridpoint for hourly forecast
+        "nws_gridpoint": "MFL/75,54",
         "timezone": "America/New_York",
     },
     "LAX": {
         "name": "Los Angeles",
-        "nws_station": "KLAX",          # LAX Airport
-        "lat": 34.0522,
-        "lon": -118.2437,
+        "nws_station": "KLAX",          # LAX Airport — Kalshi settlement station
+        "lat": 33.9425,                  # LAX airport coordinates
+        "lon": -118.4081,                # (NOT downtown LA — 12 miles from downtown)
         "noaa_station": "USW00023174",
         "series_high": "KXHIGHLAX",
         "series_low": "KXLOWTLAX",
-        "nws_gridpoint": "LOX/154,44",  # NWS gridpoint for hourly forecast
+        "nws_gridpoint": "LOX/154,44",
         "timezone": "America/Los_Angeles",
     },
     "DEN": {
         "name": "Denver",
-        "nws_station": "KDEN",          # Denver International Airport
-        "lat": 39.7392,
-        "lon": -104.9903,
+        "nws_station": "KDEN",          # Denver International Airport — Kalshi settlement station
+        "lat": 39.8617,                  # DIA coordinates (16 miles NE of downtown)
+        "lon": -104.6732,                # On open plains — can be 3-5°F colder than downtown
         "noaa_station": "USW00003017",
         "series_high": "KXHIGHDEN",
         "series_low": "KXLOWTDEN",
-        "nws_gridpoint": "BOU/62,60",   # NWS gridpoint for hourly forecast
+        "nws_gridpoint": "BOU/62,60",
         "timezone": "America/Denver",
     },
     "AUS": {
         "name": "Austin",
-        "nws_station": "KAUS",          # Austin-Bergstrom International Airport
-        "lat": 30.2672,
-        "lon": -97.7431,
+        "nws_station": "KAUS",          # Austin-Bergstrom International — Kalshi settlement station
+        "lat": 30.1945,                  # ABIA airport coordinates
+        "lon": -97.6699,                 # (NOT downtown Austin)
         "noaa_station": "USW00013904",
         "series_high": "KXHIGHAUS",
         "series_low": "KXLOWTAUS",
-        "nws_gridpoint": "EWX/156,91",  # NWS gridpoint for hourly forecast
+        "nws_gridpoint": "EWX/156,91",
         "timezone": "America/Chicago",
     },
     "ATL": {
         "name": "Atlanta",
-        "nws_station": "KATL",          # Hartsfield-Jackson
-        "lat": 33.7490,
-        "lon": -84.3880,
+        "nws_station": "KATL",          # Hartsfield-Jackson — Kalshi settlement station
+        "lat": 33.6407,                  # ATL airport coordinates
+        "lon": -84.4277,                 # (NOT downtown Atlanta)
         "noaa_station": "USW00013874",
         "series_high": "KXHIGHTATL",
         "series_low": "KXLOWTATL",
-        "nws_gridpoint": "FFC/52,88",   # NWS gridpoint for hourly forecast
+        "nws_gridpoint": "FFC/52,88",
         "timezone": "America/New_York",
     },
     "PHX": {
         "name": "Phoenix",
-        "nws_station": "KPHX",          # Phoenix Sky Harbor
-        "lat": 33.4484,
-        "lon": -112.0740,
+        "nws_station": "KPHX",          # Phoenix Sky Harbor — Kalshi settlement station
+        "lat": 33.4373,                  # PHX airport coordinates
+        "lon": -112.0078,                # (close to downtown but still airport)
         "noaa_station": "USW00023183",
         "series_high": "KXHIGHTPHX",
         "series_low": "KXLOWTPHX",
-        "nws_gridpoint": "PSR/159,57",  # NWS gridpoint for hourly forecast
+        "nws_gridpoint": "PSR/159,57",
         "timezone": "America/Phoenix",
     },
     "DAL": {
         "name": "Dallas",
-        "nws_station": "KDAL",          # Dallas Love Field
-        "lat": 32.7767,
-        "lon": -96.7970,
+        "nws_station": "KDAL",          # Dallas Love Field — Kalshi settlement station
+        "lat": 32.8471,                  # Love Field coordinates
+        "lon": -96.8518,                 # (NOT downtown Dallas)
         "noaa_station": "USW00013960",
         "series_high": "KXHIGHTDAL",
         "series_low": "KXLOWTDAL",
-        "nws_gridpoint": "FWD/80,103",  # NWS gridpoint for hourly forecast
+        "nws_gridpoint": "FWD/80,103",
         "timezone": "America/Chicago",
     },
     "SEA": {
         "name": "Seattle",
-        "nws_station": "KSEA",          # Seattle-Tacoma International
-        "lat": 47.6062,
-        "lon": -122.3321,
+        "nws_station": "KSEA",          # Seattle-Tacoma International — Kalshi settlement station
+        "lat": 47.4502,                  # SeaTac airport coordinates
+        "lon": -122.3088,                # (NOT downtown Seattle — 11 miles south)
         "noaa_station": "USW00024233",
         "series_high": "KXHIGHTSEA",
         "series_low": "KXLOWTSEA",
-        "nws_gridpoint": "SEW/124,67",  # NWS gridpoint for hourly forecast
+        "nws_gridpoint": "SEW/124,67",
         "timezone": "America/Los_Angeles",
     },
 }
@@ -1046,6 +1046,56 @@ class WinterSoldierDB:
             "lock_wrong": lock_wrng,
             "lock_accuracy_pct": (lock_corr / (lock_corr + lock_wrng) * 100) if (lock_corr + lock_wrng) > 0 else 0,
         }
+
+    def regrade_all_trades(self) -> Dict:
+        """
+        Re-grade ALL resolved trades using P&L-based logic:
+          - Positive P&L (payout > cost) → "win" (includes 99c limit sell exits)
+          - Negative P&L (payout < cost) → "loss"
+          - Zero P&L or no fill → "void"
+
+        This replaces the old grading which only counted market settlement
+        results. Since STRIKER mode sells at 99c before settlement almost
+        every time, the old logic showed 0 wins even when every trade
+        exited profitably.
+
+        Returns:
+            Dict with regraded counts.
+        """
+        cursor = self.conn.cursor()
+        cursor.execute("SELECT id, total_cost_cents, payout_cents, resolved_outcome FROM trades WHERE status = 'resolved'")
+        rows = cursor.fetchall()
+
+        regraded = 0
+        wins = 0
+        losses = 0
+        voids = 0
+
+        for row in rows:
+            tid, cost, payout, old_outcome = row
+            cost = cost or 0
+            payout = payout or 0
+
+            if payout > cost and cost > 0:
+                new_outcome = "win"
+                wins += 1
+            elif payout < cost and cost > 0:
+                new_outcome = "loss"
+                losses += 1
+            else:
+                new_outcome = "void"
+                voids += 1
+
+            if new_outcome != old_outcome:
+                cursor.execute("UPDATE trades SET resolved_outcome = ? WHERE id = ?",
+                               (new_outcome, tid))
+                regraded += 1
+
+        self.conn.commit()
+        log.info(f"  RE-GRADED: {regraded} trades updated. "
+                 f"Total: {wins}W / {losses}L / {voids} void")
+
+        return {"regraded": regraded, "wins": wins, "losses": losses, "voids": voids}
 
     def reset_for_fresh_start(self, new_starting_balance_cents: int):
         """
@@ -6476,19 +6526,56 @@ class DeepAnalysisEngine:
 
                 if physics_base is not None:
                     if physics_base > range_high:
-                        min_cooling_hour = _sun_aware_min_cooling_hour(city_code, analysis)
-                        hours_cooling_left = _sun_aware_cooling_hours(current_hour, min_cooling_hour, analysis)
-                        min_possible = (physics_base -
-                                        STRIKER_MAX_COOLING_RATE_F_PER_HR * hours_cooling_left -
-                                        STRIKER_SAFETY_BUFFER_F)
-                        if min_possible > range_high:
-                            lock_type = "PHYSICS"
-                            lock_reason = (
-                                f"BUCKET: {physics_label}={physics_base}°F, bucket=[{range_low}–{range_high}]°F. "
-                                f"Min possible={min_possible:.0f}°F > bucket_high={range_high}°F. "
-                                f"PHYSICS says temp can't cool into bucket."
-                            )
-                            log.info(f"  PHYSICS LOCK (BUCKET): {lock_reason}")
+                        # Cooling into bucket — same daytime protections as LOW locks
+                        metric = candidate.get("metric", "high")
+                        forecast_min_hour_b = analysis.get("forecast_min_hour")
+                        min_cooling_hour = forecast_min_hour_b if forecast_min_hour_b is not None else _sun_aware_min_cooling_hour(city_code, analysis)
+
+                        past_forecast_min = current_hour > min_cooling_hour
+                        sunset_hour = 18
+                        try:
+                            if analysis.get("sunset_iso"):
+                                sunset_hour = int(analysis["sunset_iso"][11:13])
+                        except (ValueError, IndexError):
+                            pass
+                        daytime = past_forecast_min and current_hour < sunset_hour
+
+                        # For LOW metric during daytime: NWS forecast must confirm
+                        bucket_blocked = False
+                        if metric == "low" and daytime and nws_hourly_temp is not None:
+                            forecast_gap = nws_hourly_temp - range_high
+                            if forecast_gap <= STRIKER_SAFETY_BUFFER_F:
+                                log.info(
+                                    f"  PHYSICS BUCKET BLOCKED: Daytime base={physics_base}°F but "
+                                    f"NWS forecast low={nws_hourly_temp}°F is only {forecast_gap:.0f}°F "
+                                    f"above bucket top={range_high}°F (need >{STRIKER_SAFETY_BUFFER_F}°F). "
+                                    f"Tonight's cooling may reach bucket."
+                                )
+                                bucket_blocked = True
+
+                        if not bucket_blocked:
+                            hours_cooling_left = _sun_aware_cooling_hours(current_hour, min_cooling_hour, analysis)
+                            min_possible = (physics_base -
+                                            STRIKER_MAX_COOLING_RATE_F_PER_HR * hours_cooling_left -
+                                            STRIKER_SAFETY_BUFFER_F)
+
+                            # During daytime for LOW metric: forecast must also confirm
+                            forecast_confirms = True
+                            if metric == "low" and daytime and nws_hourly_temp is not None:
+                                forecast_min = nws_hourly_temp - STRIKER_SAFETY_BUFFER_F
+                                if forecast_min <= range_high:
+                                    forecast_confirms = False
+
+                            if min_possible > range_high and forecast_confirms:
+                                lock_type = "PHYSICS"
+                                lock_reason = (
+                                    f"BUCKET: {physics_label}={physics_base}°F, bucket=[{range_low}–{range_high}]°F. "
+                                    f"Min possible={min_possible:.0f}°F > bucket_high={range_high}°F"
+                                    + (f", NWS forecast={nws_hourly_temp}°F confirms"
+                                       if metric == "low" and daytime and nws_hourly_temp else "")
+                                    + f". PHYSICS says temp can't cool into bucket."
+                                )
+                                log.info(f"  PHYSICS LOCK (BUCKET): {lock_reason}")
                     elif physics_base < range_low:
                         peak_hour = _sun_aware_peak_hour(city_code, analysis)
                         hours_left = max(0, peak_hour - current_hour)
@@ -6539,13 +6626,16 @@ class DeepAnalysisEngine:
                     log.info(f"  PHYSICS LOCK: {lock_reason}")
 
         # --- LOW MARKET PHYSICS LOCK ---
+        # Same daytime protections as OBSERVED LOW lock:
+        # Use forecast_min_hour (data-driven), NWS forecast cross-check,
+        # mid-day cold front detection. Never assume dawn = low.
         if lock_type is None and target_date_str == today_str and direction == "below":
             nws_hourly_min = analysis.get("nws_hourly_max")  # For low markets this is the hourly min
             current_hour = get_city_local_hour(city_code)
-            min_cooling_hour = _sun_aware_min_cooling_hour(city_code, analysis)
 
-            # Use the HIGHER of observed min and hourly forecast as the
-            # starting point — higher value is more conservative (harder to lock)
+            forecast_min_hour = analysis.get("forecast_min_hour")
+            min_cooling_hour = forecast_min_hour if forecast_min_hour is not None else _sun_aware_min_cooling_hour(city_code, analysis)
+
             physics_base = nws_hourly_min
             physics_label = "NWS hourly min"
             if observed_max is not None and nws_hourly_min is not None:
@@ -6557,22 +6647,54 @@ class DeepAnalysisEngine:
                 physics_label = "observed min"
 
             if physics_base is not None:
-                hours_cooling_left = _sun_aware_cooling_hours(current_hour, min_cooling_hour, analysis)
-                min_possible = (physics_base -
-                                STRIKER_MAX_COOLING_RATE_F_PER_HR * hours_cooling_left -
-                                STRIKER_SAFETY_BUFFER_F)
+                past_forecast_min = current_hour > min_cooling_hour
+                sunset_hour = 18
+                try:
+                    if analysis.get("sunset_iso"):
+                        sunset_hour = int(analysis["sunset_iso"][11:13])
+                except (ValueError, IndexError):
+                    pass
+                daytime = past_forecast_min and current_hour < sunset_hour
 
-                if min_possible > threshold:
-                    lock_type = "PHYSICS"
-                    lock_reason = (
-                        f"LOW: {physics_label}={physics_base}°F, strike={threshold}°F. "
-                        f"Min possible={min_possible:.0f}°F "
-                        f"({physics_base} - {STRIKER_MAX_COOLING_RATE_F_PER_HR}°/h × "
-                        f"{hours_cooling_left}h - {STRIKER_SAFETY_BUFFER_F}° buffer). "
-                        f"City local hour={current_hour}, min_hour={min_cooling_hour}. "
-                        f"PHYSICS says temp can't drop to {threshold}°F."
-                    )
-                    log.info(f"  PHYSICS LOCK (LOW): {lock_reason}")
+                # During daytime: NWS forecast low must also confirm the lock.
+                # The current physics_base is a partial-day snapshot if the
+                # forecast minimum hasn't occurred yet.
+                if daytime and nws_hourly_min is not None:
+                    forecast_gap = nws_hourly_min - threshold
+                    if forecast_gap <= STRIKER_SAFETY_BUFFER_F:
+                        log.info(
+                            f"  PHYSICS LOW BLOCKED: Daytime base={physics_base}°F but "
+                            f"NWS forecast low={nws_hourly_min}°F is only {forecast_gap:.0f}°F "
+                            f"above strike={threshold}°F (need >{STRIKER_SAFETY_BUFFER_F}°F). "
+                            f"Tonight's cooling may reach strike."
+                        )
+                        physics_base = None  # Block this lock path
+
+                if physics_base is not None:
+                    hours_cooling_left = _sun_aware_cooling_hours(current_hour, min_cooling_hour, analysis)
+                    min_possible = (physics_base -
+                                    STRIKER_MAX_COOLING_RATE_F_PER_HR * hours_cooling_left -
+                                    STRIKER_SAFETY_BUFFER_F)
+
+                    # During daytime: also require forecast confirms
+                    forecast_confirms = True
+                    if daytime and nws_hourly_min is not None:
+                        forecast_min_possible = nws_hourly_min - STRIKER_SAFETY_BUFFER_F
+                        if forecast_min_possible <= threshold:
+                            forecast_confirms = False
+
+                    if min_possible > threshold and forecast_confirms:
+                        lock_type = "PHYSICS"
+                        lock_reason = (
+                            f"LOW: {physics_label}={physics_base}°F, strike={threshold}°F. "
+                            f"Min possible={min_possible:.0f}°F "
+                            f"({physics_base} - {STRIKER_MAX_COOLING_RATE_F_PER_HR}°/h × "
+                            f"{hours_cooling_left}h - {STRIKER_SAFETY_BUFFER_F}° buffer)"
+                            + (f", NWS forecast low={nws_hourly_min}°F confirms"
+                               if daytime and nws_hourly_min else "")
+                            + f". PHYSICS says temp can't drop to {threshold}°F."
+                        )
+                        log.info(f"  PHYSICS LOCK (LOW): {lock_reason}")
 
         # ═══════════════════════════════════════════════════════════════
         # LOCK TYPE 3: SETTLEMENT LOCK
@@ -6663,9 +6785,24 @@ class DeepAnalysisEngine:
                     source_gaps.append(f"OBS(gap={threshold - observed_max:.0f}°F)")
                     non_gfs_count += 1
             else:
+                # For LOW markets during daytime: observed_max is the partial-day
+                # min, NOT the confirmed daily low. Only count OBS if we're past
+                # the forecast minimum hour AND the NWS forecast also shows 20°F+ gap.
                 if observed_max is not None and (observed_max - threshold) > 20:
-                    source_gaps.append(f"OBS(gap={observed_max - threshold:.0f}°F above)")
-                    non_gfs_count += 1
+                    _low_obs_valid = True
+                    _current_hr = get_city_local_hour(city_code)
+                    _forecast_min_hr = analysis.get("forecast_min_hour")
+                    _nws_min = analysis.get("nws_hourly_max")
+                    if _forecast_min_hr is not None and _current_hr <= _forecast_min_hr:
+                        _low_obs_valid = False  # Haven't passed forecast minimum yet
+                    elif _nws_min is not None and (_nws_min - threshold) < 20:
+                        _low_obs_valid = False  # NWS forecast doesn't confirm 20°F gap
+                    if _low_obs_valid:
+                        source_gaps.append(f"OBS(gap={observed_max - threshold:.0f}°F above)")
+                        non_gfs_count += 1
+                    else:
+                        log.debug(f"  SETTLEMENT: OBS gap={observed_max - threshold:.0f}°F but "
+                                  f"partial-day LOW obs or forecast doesn't confirm — not counting")
 
             # NWS CLI — Kalshi's EXACT settlement source (INDEPENDENT — official record)
             cli_temp = analysis.get("cli_temp")
@@ -6770,6 +6907,20 @@ class DeepAnalysisEngine:
         no_price_cents = candidate.get("no_price_cents", 99)
         profit_per_contract_cents = 100 - no_price_cents
         roi_pct = (profit_per_contract_cents / no_price_cents) * 100.0 if no_price_cents > 0 else 0
+
+        # SAFETY: Verify that real weather probability data was collected.
+        # model_p_yes = 0.5 is the default "no data" value. If it's still 0.5
+        # after the full pipeline, it means ALL weather APIs failed and no real
+        # probability was computed. Don't fire a LOCK on physics alone without
+        # any weather model confirmation.
+        if abs(model_p_yes - 0.5) < 0.001:
+            analysis["rejection_reason"] = (
+                f"DATA QUALITY FAIL: model_p_yes={model_p_yes:.4f} is the default "
+                f"(no weather data). All weather APIs may have failed. "
+                f"Cannot fire a LOCK without weather model confirmation."
+            )
+            log.error(f"  {analysis['rejection_reason']}")
+            return analysis
 
         analysis["striker_lock_type"] = lock_type
         analysis["striker_lock_reason"] = lock_reason
@@ -9358,6 +9509,18 @@ class WinterSoldier:
 
         log.info("All systems initialized. Winter Soldier is ACTIVE.")
 
+        # Re-grade all existing trades using P&L-based logic.
+        # 99c limit sell exit with positive P&L = WIN.
+        # This ensures the learning system and account summary show
+        # correct W/L counts even when trades exit before settlement.
+        try:
+            regrade = self.db.regrade_all_trades()
+            if regrade["regraded"] > 0:
+                log.info(f"  Startup re-grade: {regrade['regraded']} trades updated "
+                         f"({regrade['wins']}W / {regrade['losses']}L / {regrade['voids']} void)")
+        except Exception as e:
+            log.debug(f"  Startup re-grade failed: {e}")
+
         # Log upcoming burst windows on startup
         upcoming = self.burst_scheduler.get_upcoming_windows(lookahead_hours=6)
         if upcoming:
@@ -10317,6 +10480,11 @@ class WinterSoldier:
                     executed_count += 1
                     # Update daily trade count
                     self.db.update_daily_pnl(datetime.date.today().isoformat(), 0, 0.0, 1)
+                    # Log executed trade to candidate_log for retroactive grading
+                    try:
+                        self.db.log_candidate(trade_candidate, brief_section="executed")
+                    except Exception:
+                        pass
 
                     # If this trade deployed full bankroll (100%), stop — no capital
                     # left for remaining candidates. Concentrate on the best opportunity.
@@ -10510,17 +10678,21 @@ class WinterSoldier:
                     hourly = self.weather.get_nws_hourly_forecast(city_code)
                     observations = self.weather.get_nws_station_observations(city_code, hours=24)
 
-                nws_temp = nws.get("high") if nws else None
+                nws_high = nws.get("high") if nws else None
+                nws_low = nws.get("low") if nws else None
 
                 nws_hourly_max = None
+                nws_hourly_min = None
                 if hourly and "daily_max" in hourly:
                     nws_hourly_max = hourly["daily_max"].get(today)
+                if hourly and "daily_min" in hourly:
+                    nws_hourly_min = hourly["daily_min"].get(today)
 
                 today_obs = observations.get(today) if observations else None
-                observed = today_obs["max"] if today_obs else None
+                observed_high = today_obs["max"] if today_obs else None
+                observed_low = today_obs["min"] if today_obs else None
 
                 # Get CLI report for YESTERDAY (CLI is the NWS Daily Climate Report)
-                # This is the EXACT source Kalshi uses for settlement per CFTC filing
                 cli = self.weather.get_nws_cli_report(city_code, target_date=yesterday)
                 cli_high = cli.get("high") if cli else None
                 cli_low = cli.get("low") if cli else None
@@ -10528,32 +10700,48 @@ class WinterSoldier:
                 if cli_high is not None:
                     log.info(f"  CLI settlement data for {city_code} ({yesterday}): "
                              f"High={cli_high}°F, Low={cli_low}°F")
-                    # Cross-check: does station observation match CLI?
                     yesterday_day_obs = observations.get(yesterday) if observations else None
                     yesterday_obs = yesterday_day_obs["max"] if yesterday_day_obs else None
                     if yesterday_obs is not None and cli_high is not None:
                         cli_obs_diff = abs(cli_high - yesterday_obs)
                         if cli_obs_diff > 1:
-                            log.warning(f"    CLI vs station observation discrepancy for "
+                            log.warning(f"    CLI vs station discrepancy for "
                                         f"{city_code}: CLI={cli_high}°F, Obs={yesterday_obs}°F "
                                         f"(diff={cli_obs_diff}°F)")
 
-                if nws_temp is not None or nws_hourly_max is not None:
+                # Log HIGH metric calibration
+                if nws_high is not None or nws_hourly_max is not None:
                     calibration_data = {
                         "date": today,
                         "city_code": city_code,
                         "metric": "high",
-                        "nws_forecast_temp": nws_temp,
+                        "nws_forecast_temp": nws_high,
                         "nws_hourly_max": nws_hourly_max,
-                        "observed_temp": observed,
-                        "nws_error": (nws_temp - observed) if nws_temp and observed else None,
-                        "nws_hourly_error": (nws_hourly_max - observed) if nws_hourly_max and observed else None,
+                        "observed_temp": observed_high,
+                        "nws_error": (nws_high - observed_high) if nws_high and observed_high else None,
+                        "nws_hourly_error": (nws_hourly_max - observed_high) if nws_hourly_max and observed_high else None,
                     }
-                    # Add CLI data if available (for yesterday's settlement)
                     if cli_high is not None:
                         calibration_data["cli_high"] = cli_high
                         calibration_data["cli_low"] = cli_low
                     self.db.log_signal_calibration(calibration_data)
+
+                # Log LOW metric calibration — critical for LOW market bias correction
+                if nws_low is not None or nws_hourly_min is not None:
+                    calibration_data_low = {
+                        "date": today,
+                        "city_code": city_code,
+                        "metric": "low",
+                        "nws_forecast_temp": nws_low,
+                        "nws_hourly_max": nws_hourly_min,  # Column name is "max" but stores min for LOW
+                        "observed_temp": observed_low,
+                        "nws_error": (nws_low - observed_low) if nws_low and observed_low else None,
+                        "nws_hourly_error": (nws_hourly_min - observed_low) if nws_hourly_min and observed_low else None,
+                    }
+                    if cli_high is not None:
+                        calibration_data_low["cli_high"] = cli_high
+                        calibration_data_low["cli_low"] = cli_low
+                    self.db.log_signal_calibration(calibration_data_low)
             except Exception as e:
                 log.debug(f"  Calibration logging failed for {city_code}: {e}")
 
@@ -10951,12 +11139,12 @@ class WinterSoldier:
             total_portfolio_dollars = balance_dollars + positions_dollars
             roi_pct = (total_portfolio_dollars - INITIAL_BALANCE_DOLLARS) / INITIAL_BALANCE_DOLLARS * 100.0
 
-            # W/L from Kalshi settlement P&L (source of truth):
-            # +PnL = Win, -PnL = Loss.  Filtered to current session (post FRESH_START).
-            settlement_data = self._fetch_settlement_analytics()
-
-            wins = settlement_data.get("total_won", 0)
-            losses = settlement_data.get("total_lost", 0)
+            # W/L from DB resolved trades (includes both settlement wins AND
+            # limit sell exits at 99c). Settlement-only counting misses trades
+            # that exit before settlement — which is most STRIKER trades.
+            all_resolved = self.db.get_all_resolved_trades()
+            wins = sum(1 for t in all_resolved if t.get("resolved_outcome") == "win")
+            losses = sum(1 for t in all_resolved if t.get("resolved_outcome") == "loss")
             real_trades = wins + losses
 
             AW = 42  # account summary inner width
