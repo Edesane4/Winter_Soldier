@@ -1047,6 +1047,56 @@ class WinterSoldierDB:
             "lock_accuracy_pct": (lock_corr / (lock_corr + lock_wrng) * 100) if (lock_corr + lock_wrng) > 0 else 0,
         }
 
+    def regrade_all_trades(self) -> Dict:
+        """
+        Re-grade ALL resolved trades using P&L-based logic:
+          - Positive P&L (payout > cost) → "win" (includes 99c limit sell exits)
+          - Negative P&L (payout < cost) → "loss"
+          - Zero P&L or no fill → "void"
+
+        This replaces the old grading which only counted market settlement
+        results. Since STRIKER mode sells at 99c before settlement almost
+        every time, the old logic showed 0 wins even when every trade
+        exited profitably.
+
+        Returns:
+            Dict with regraded counts.
+        """
+        cursor = self.conn.cursor()
+        cursor.execute("SELECT id, total_cost_cents, payout_cents, resolved_outcome FROM trades WHERE status = 'resolved'")
+        rows = cursor.fetchall()
+
+        regraded = 0
+        wins = 0
+        losses = 0
+        voids = 0
+
+        for row in rows:
+            tid, cost, payout, old_outcome = row
+            cost = cost or 0
+            payout = payout or 0
+
+            if payout > cost and cost > 0:
+                new_outcome = "win"
+                wins += 1
+            elif payout < cost and cost > 0:
+                new_outcome = "loss"
+                losses += 1
+            else:
+                new_outcome = "void"
+                voids += 1
+
+            if new_outcome != old_outcome:
+                cursor.execute("UPDATE trades SET resolved_outcome = ? WHERE id = ?",
+                               (new_outcome, tid))
+                regraded += 1
+
+        self.conn.commit()
+        log.info(f"  RE-GRADED: {regraded} trades updated. "
+                 f"Total: {wins}W / {losses}L / {voids} void")
+
+        return {"regraded": regraded, "wins": wins, "losses": losses, "voids": voids}
+
     def reset_for_fresh_start(self, new_starting_balance_cents: int):
         """
         Reset ALL trade history, W/L stats, circuit breaker, and starting balance
@@ -6858,6 +6908,20 @@ class DeepAnalysisEngine:
         profit_per_contract_cents = 100 - no_price_cents
         roi_pct = (profit_per_contract_cents / no_price_cents) * 100.0 if no_price_cents > 0 else 0
 
+        # SAFETY: Verify that real weather probability data was collected.
+        # model_p_yes = 0.5 is the default "no data" value. If it's still 0.5
+        # after the full pipeline, it means ALL weather APIs failed and no real
+        # probability was computed. Don't fire a LOCK on physics alone without
+        # any weather model confirmation.
+        if abs(model_p_yes - 0.5) < 0.001:
+            analysis["rejection_reason"] = (
+                f"DATA QUALITY FAIL: model_p_yes={model_p_yes:.4f} is the default "
+                f"(no weather data). All weather APIs may have failed. "
+                f"Cannot fire a LOCK without weather model confirmation."
+            )
+            log.error(f"  {analysis['rejection_reason']}")
+            return analysis
+
         analysis["striker_lock_type"] = lock_type
         analysis["striker_lock_reason"] = lock_reason
         analysis["striker_profit_per_contract_cents"] = profit_per_contract_cents
@@ -9445,6 +9509,18 @@ class WinterSoldier:
 
         log.info("All systems initialized. Winter Soldier is ACTIVE.")
 
+        # Re-grade all existing trades using P&L-based logic.
+        # 99c limit sell exit with positive P&L = WIN.
+        # This ensures the learning system and account summary show
+        # correct W/L counts even when trades exit before settlement.
+        try:
+            regrade = self.db.regrade_all_trades()
+            if regrade["regraded"] > 0:
+                log.info(f"  Startup re-grade: {regrade['regraded']} trades updated "
+                         f"({regrade['wins']}W / {regrade['losses']}L / {regrade['voids']} void)")
+        except Exception as e:
+            log.debug(f"  Startup re-grade failed: {e}")
+
         # Log upcoming burst windows on startup
         upcoming = self.burst_scheduler.get_upcoming_windows(lookahead_hours=6)
         if upcoming:
@@ -10404,6 +10480,11 @@ class WinterSoldier:
                     executed_count += 1
                     # Update daily trade count
                     self.db.update_daily_pnl(datetime.date.today().isoformat(), 0, 0.0, 1)
+                    # Log executed trade to candidate_log for retroactive grading
+                    try:
+                        self.db.log_candidate(trade_candidate, brief_section="executed")
+                    except Exception:
+                        pass
 
                     # If this trade deployed full bankroll (100%), stop — no capital
                     # left for remaining candidates. Concentrate on the best opportunity.
@@ -10597,17 +10678,21 @@ class WinterSoldier:
                     hourly = self.weather.get_nws_hourly_forecast(city_code)
                     observations = self.weather.get_nws_station_observations(city_code, hours=24)
 
-                nws_temp = nws.get("high") if nws else None
+                nws_high = nws.get("high") if nws else None
+                nws_low = nws.get("low") if nws else None
 
                 nws_hourly_max = None
+                nws_hourly_min = None
                 if hourly and "daily_max" in hourly:
                     nws_hourly_max = hourly["daily_max"].get(today)
+                if hourly and "daily_min" in hourly:
+                    nws_hourly_min = hourly["daily_min"].get(today)
 
                 today_obs = observations.get(today) if observations else None
-                observed = today_obs["max"] if today_obs else None
+                observed_high = today_obs["max"] if today_obs else None
+                observed_low = today_obs["min"] if today_obs else None
 
                 # Get CLI report for YESTERDAY (CLI is the NWS Daily Climate Report)
-                # This is the EXACT source Kalshi uses for settlement per CFTC filing
                 cli = self.weather.get_nws_cli_report(city_code, target_date=yesterday)
                 cli_high = cli.get("high") if cli else None
                 cli_low = cli.get("low") if cli else None
@@ -10615,32 +10700,48 @@ class WinterSoldier:
                 if cli_high is not None:
                     log.info(f"  CLI settlement data for {city_code} ({yesterday}): "
                              f"High={cli_high}°F, Low={cli_low}°F")
-                    # Cross-check: does station observation match CLI?
                     yesterday_day_obs = observations.get(yesterday) if observations else None
                     yesterday_obs = yesterday_day_obs["max"] if yesterday_day_obs else None
                     if yesterday_obs is not None and cli_high is not None:
                         cli_obs_diff = abs(cli_high - yesterday_obs)
                         if cli_obs_diff > 1:
-                            log.warning(f"    CLI vs station observation discrepancy for "
+                            log.warning(f"    CLI vs station discrepancy for "
                                         f"{city_code}: CLI={cli_high}°F, Obs={yesterday_obs}°F "
                                         f"(diff={cli_obs_diff}°F)")
 
-                if nws_temp is not None or nws_hourly_max is not None:
+                # Log HIGH metric calibration
+                if nws_high is not None or nws_hourly_max is not None:
                     calibration_data = {
                         "date": today,
                         "city_code": city_code,
                         "metric": "high",
-                        "nws_forecast_temp": nws_temp,
+                        "nws_forecast_temp": nws_high,
                         "nws_hourly_max": nws_hourly_max,
-                        "observed_temp": observed,
-                        "nws_error": (nws_temp - observed) if nws_temp and observed else None,
-                        "nws_hourly_error": (nws_hourly_max - observed) if nws_hourly_max and observed else None,
+                        "observed_temp": observed_high,
+                        "nws_error": (nws_high - observed_high) if nws_high and observed_high else None,
+                        "nws_hourly_error": (nws_hourly_max - observed_high) if nws_hourly_max and observed_high else None,
                     }
-                    # Add CLI data if available (for yesterday's settlement)
                     if cli_high is not None:
                         calibration_data["cli_high"] = cli_high
                         calibration_data["cli_low"] = cli_low
                     self.db.log_signal_calibration(calibration_data)
+
+                # Log LOW metric calibration — critical for LOW market bias correction
+                if nws_low is not None or nws_hourly_min is not None:
+                    calibration_data_low = {
+                        "date": today,
+                        "city_code": city_code,
+                        "metric": "low",
+                        "nws_forecast_temp": nws_low,
+                        "nws_hourly_max": nws_hourly_min,  # Column name is "max" but stores min for LOW
+                        "observed_temp": observed_low,
+                        "nws_error": (nws_low - observed_low) if nws_low and observed_low else None,
+                        "nws_hourly_error": (nws_hourly_min - observed_low) if nws_hourly_min and observed_low else None,
+                    }
+                    if cli_high is not None:
+                        calibration_data_low["cli_high"] = cli_high
+                        calibration_data_low["cli_low"] = cli_low
+                    self.db.log_signal_calibration(calibration_data_low)
             except Exception as e:
                 log.debug(f"  Calibration logging failed for {city_code}: {e}")
 
@@ -11038,12 +11139,12 @@ class WinterSoldier:
             total_portfolio_dollars = balance_dollars + positions_dollars
             roi_pct = (total_portfolio_dollars - INITIAL_BALANCE_DOLLARS) / INITIAL_BALANCE_DOLLARS * 100.0
 
-            # W/L from Kalshi settlement P&L (source of truth):
-            # +PnL = Win, -PnL = Loss.  Filtered to current session (post FRESH_START).
-            settlement_data = self._fetch_settlement_analytics()
-
-            wins = settlement_data.get("total_won", 0)
-            losses = settlement_data.get("total_lost", 0)
+            # W/L from DB resolved trades (includes both settlement wins AND
+            # limit sell exits at 99c). Settlement-only counting misses trades
+            # that exit before settlement — which is most STRIKER trades.
+            all_resolved = self.db.get_all_resolved_trades()
+            wins = sum(1 for t in all_resolved if t.get("resolved_outcome") == "win")
+            losses = sum(1 for t in all_resolved if t.get("resolved_outcome") == "loss")
             real_trades = wins + losses
 
             AW = 42  # account summary inner width
