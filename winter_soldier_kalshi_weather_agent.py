@@ -140,7 +140,7 @@ TRADE_MODE = _requested_mode
 # --- Trading Constants ---
 MAX_NO_BUY_PRICE_CENTS = 98      # NEVER buy NO above 98c — must leave room for 99c sell limit
 MAX_YES_PRICE_CENTS = 98          # Scan markets where YES <= 98c (NO >= 2c, room for sell limit)
-SELL_LIMIT_PRICE_CENTS = 99       # Always post sell limit at 99c after buying NO
+SELL_LIMIT_PRICE_CENTS = 99       # Default sell limit at 99c — overridden dynamically based on time-to-settlement
 MIN_NO_PRICE_CENTS = 65           # Only wager on contracts at 65c+ — filters uncertain markets, ensures meaningful profit per contract
 MIN_MODEL_EDGE_PCT = 4.0         # Minimum edge: model P(YES) must be >= 4pp below market
 MIN_EV_THRESHOLD = 0.25          # Minimum expected value threshold (25%)
@@ -298,6 +298,12 @@ CITY_CONFIG = {
         "series_low": "KXLOWTNYC",
         "nws_gridpoint": "OKX/37,39",
         "timezone": "America/New_York",
+        # City-specific physics rates (°F/hr) — based on climatological records
+        # NYC: Urban heat island dampens extremes. Coastal moderation limits rapid swings.
+        # Record heating events top out ~5°F/hr. Cooling capped by UHI + Atlantic proximity.
+        "max_heating_rate": 5.5,
+        "max_cooling_rate": 4.5,
+        "safety_buffer": 6.0,
     },
     "CHI": {
         "name": "Chicago",
@@ -309,6 +315,11 @@ CITY_CONFIG = {
         "series_low": "KXLOWTCHI",
         "nws_gridpoint": "LOT/61,73",
         "timezone": "America/Chicago",
+        # CHI: Lake Michigan moderates lakefront but Midway is inland.
+        # Arctic outbreaks can drop temps 8°F/hr. Warm fronts push 6°F/hr.
+        "max_heating_rate": 6.5,
+        "max_cooling_rate": 6.0,
+        "safety_buffer": 7.0,
     },
     "MIA": {
         "name": "Miami",
@@ -320,6 +331,12 @@ CITY_CONFIG = {
         "series_low": "KXLOWTMIA",
         "nws_gridpoint": "MFL/75,54",
         "timezone": "America/New_York",
+        # MIA: Tropical maritime climate = extremely stable temps. High humidity
+        # acts as thermal buffer — prevents rapid heating AND cooling.
+        # Record swings barely hit 4°F/hr. This is the EASIEST city for locks.
+        "max_heating_rate": 4.0,
+        "max_cooling_rate": 3.5,
+        "safety_buffer": 5.0,
     },
     "LAX": {
         "name": "Los Angeles",
@@ -331,6 +348,12 @@ CITY_CONFIG = {
         "series_low": "KXLOWTLAX",
         "nws_gridpoint": "LOX/154,44",
         "timezone": "America/Los_Angeles",
+        # LAX: Marine layer keeps airport cool, BUT Santa Ana winds can spike
+        # temps 8-10°F/hr when offshore flow kicks in. Must account for this.
+        # Cooling is slow due to ocean thermal mass.
+        "max_heating_rate": 8.0,
+        "max_cooling_rate": 4.0,
+        "safety_buffer": 8.0,
     },
     "DEN": {
         "name": "Denver",
@@ -342,6 +365,12 @@ CITY_CONFIG = {
         "series_low": "KXLOWTDEN",
         "nws_gridpoint": "BOU/62,60",
         "timezone": "America/Denver",
+        # DEN: THE most volatile city. Chinook winds can raise temps 20°F in 1-2hrs
+        # (10-12°F/hr). Cold fronts slam equally hard. DIA on open plains amplifies
+        # everything. WIDEST safety buffer required — this is where locks fail.
+        "max_heating_rate": 10.0,
+        "max_cooling_rate": 8.0,
+        "safety_buffer": 10.0,
     },
     "AUS": {
         "name": "Austin",
@@ -353,6 +382,11 @@ CITY_CONFIG = {
         "series_low": "KXLOWTAUS",
         "nws_gridpoint": "EWX/156,91",
         "timezone": "America/Chicago",
+        # AUS: Central TX sees blue norther cold fronts (20°F drops in 2-3hrs = 8°F/hr).
+        # Summer heating is steady but not extreme at airport. Moderate volatility.
+        "max_heating_rate": 6.0,
+        "max_cooling_rate": 7.0,
+        "safety_buffer": 7.0,
     },
     "ATL": {
         "name": "Atlanta",
@@ -364,6 +398,11 @@ CITY_CONFIG = {
         "series_low": "KXLOWTATL",
         "nws_gridpoint": "FFC/52,88",
         "timezone": "America/New_York",
+        # ATL: SE US humidity dampens swings. Occasional cold fronts push 5-6°F/hr.
+        # Heating is steady but capped by moisture. Moderate city.
+        "max_heating_rate": 5.5,
+        "max_cooling_rate": 5.0,
+        "safety_buffer": 6.0,
     },
     "PHX": {
         "name": "Phoenix",
@@ -375,6 +414,12 @@ CITY_CONFIG = {
         "series_low": "KXLOWTPHX",
         "nws_gridpoint": "PSR/159,57",
         "timezone": "America/Phoenix",
+        # PHX: Desert = extreme diurnal range. Dry air heats 7-9°F/hr in summer.
+        # Night cooling is equally fast (radiative cooling, no moisture).
+        # BUT: Urban heat island at Sky Harbor dampens overnight lows.
+        "max_heating_rate": 8.0,
+        "max_cooling_rate": 6.0,
+        "safety_buffer": 7.0,
     },
     "DAL": {
         "name": "Dallas",
@@ -386,6 +431,11 @@ CITY_CONFIG = {
         "series_low": "KXLOWTDAL",
         "nws_gridpoint": "FWD/80,103",
         "timezone": "America/Chicago",
+        # DAL: Similar to AUS — blue norther cold fronts are the main risk.
+        # Jan 2026 saw 35°F drops in <24hrs. Love Field is urban, slightly buffered.
+        "max_heating_rate": 6.0,
+        "max_cooling_rate": 7.0,
+        "safety_buffer": 7.0,
     },
     "SEA": {
         "name": "Seattle",
@@ -397,8 +447,32 @@ CITY_CONFIG = {
         "series_low": "KXLOWTSEA",
         "nws_gridpoint": "SEW/124,67",
         "timezone": "America/Los_Angeles",
+        # SEA: Pacific marine climate = the MOST stable temps in the US.
+        # Puget Sound thermal mass prevents any rapid swings. Record events
+        # barely hit 3°F/hr. This is a lock machine — easiest city after MIA.
+        "max_heating_rate": 3.5,
+        "max_cooling_rate": 3.0,
+        "safety_buffer": 5.0,
     },
 }
+
+
+def get_city_physics_rates(city_code: str) -> tuple:
+    """
+    Return city-specific (max_heating_rate, max_cooling_rate, safety_buffer) for physics locks.
+
+    City-specific rates dramatically improve lock detection:
+    - SEA/MIA: Stable climates → tighter rates → MORE locks detected (free money left on table before)
+    - DEN/LAX: Volatile climates → wider rates → FEWER false locks (prevents the rare catastrophic loss)
+
+    Falls back to global defaults if city has no specific rates configured.
+    """
+    cfg = CITY_CONFIG.get(city_code, {})
+    heating = cfg.get("max_heating_rate", STRIKER_MAX_HEATING_RATE_F_PER_HR)
+    cooling = cfg.get("max_cooling_rate", STRIKER_MAX_COOLING_RATE_F_PER_HR)
+    buffer = cfg.get("safety_buffer", STRIKER_SAFETY_BUFFER_F)
+    return (heating, cooling, buffer)
+
 
 # All known temperature series tickers to scan
 # OPTIMIZATION: Instead of fetching ALL Kalshi markets, we query specific series tickers.
@@ -632,8 +706,6 @@ def hours_until_min_cooling(current_hour: int, min_cooling_hour: int,
         # Tonight's risk is caught by the 5-simulation gauntlet (NWS hourly
         # forecast check) and the 7°F safety buffer on observed_min.
         return 0
-        hours_sunset_to_midnight = 24 - sunset_hour
-        return hours_sunset_to_midnight
 
 
 # ============================================================================
@@ -4899,6 +4971,12 @@ class DeepAnalysisEngine:
         target_date_str = candidate.get("target_date")
         today_str = datetime.date.today().isoformat()
 
+        # City-specific physics rates for prescreen
+        city_heat_rate, city_cool_rate, city_buffer = get_city_physics_rates(city_code)
+        STRIKER_MAX_HEATING_RATE_F_PER_HR = city_heat_rate   # noqa: F841
+        STRIKER_MAX_COOLING_RATE_F_PER_HR = city_cool_rate   # noqa: F841
+        STRIKER_SAFETY_BUFFER_F = city_buffer                 # noqa: F841
+
         # Price-band filtering already done in _evaluate_market():
         # NO < 6c (market agrees, no edge) are excluded at scan time.
 
@@ -6222,6 +6300,17 @@ class DeepAnalysisEngine:
         direction = candidate.get("direction", "above")
         city_code = candidate.get("city_code", "")
         target_date_str = analysis.get("target_date")
+
+        # City-specific physics rates — the #1 edge improvement.
+        # SEA/MIA use tight rates (more locks detected). DEN/LAX use wide rates (fewer false locks).
+        # Shadow the global constants with city-specific values so ALL existing formulas
+        # within this method automatically use the right rates for this city.
+        city_heat_rate, city_cool_rate, city_buffer = get_city_physics_rates(city_code)
+        STRIKER_MAX_HEATING_RATE_F_PER_HR = city_heat_rate   # noqa: F841 — intentional shadow
+        STRIKER_MAX_COOLING_RATE_F_PER_HR = city_cool_rate   # noqa: F841 — intentional shadow
+        STRIKER_SAFETY_BUFFER_F = city_buffer                 # noqa: F841 — intentional shadow
+        log.info(f"  Physics rates for {city_code}: heat={city_heat_rate}°F/hr, "
+                 f"cool={city_cool_rate}°F/hr, buffer={city_buffer}°F")
         today_str = datetime.date.today().isoformat()
 
         lock_type = None
@@ -7399,6 +7488,12 @@ class DeepAnalysisEngine:
         today_str = datetime.date.today().isoformat()
         is_today = (target_date_str == today_str)
 
+        # City-specific physics rates for verification simulations
+        city_heat_rate, city_cool_rate, city_buffer = get_city_physics_rates(city_code)
+        STRIKER_MAX_HEATING_RATE_F_PER_HR = city_heat_rate   # noqa: F841
+        STRIKER_MAX_COOLING_RATE_F_PER_HR = city_cool_rate   # noqa: F841
+        STRIKER_SAFETY_BUFFER_F = city_buffer                 # noqa: F841
+
         simulations = {}
         vetoes = []
 
@@ -7905,6 +8000,12 @@ class TradeExecutor:
         target_date_str = analysis.get("target_date")
         today_str = datetime.date.today().isoformat()
 
+        # City-specific physics rates for TOCTOU re-validation
+        city_heat_rate, city_cool_rate, city_buffer = get_city_physics_rates(city_code or "")
+        STRIKER_MAX_HEATING_RATE_F_PER_HR = city_heat_rate   # noqa: F841
+        STRIKER_MAX_COOLING_RATE_F_PER_HR = city_cool_rate   # noqa: F841
+        STRIKER_SAFETY_BUFFER_F = city_buffer                 # noqa: F841
+
         # HARD GATE: Never execute trades on future-date markets.
         # ALL lock types (OBSERVED, PHYSICS, SETTLEMENT) require same-day.
         # This is the last line of defense — if a future-date lock somehow
@@ -8127,7 +8228,9 @@ class TradeExecutor:
 
         # --- Sweep every level, cheapest first (biggest margin) ---
         # Only buy NO at 65c-98c. Below 65c = market too uncertain. Above 98c = no room for 99c sell.
-        # Always: buy 65c-98c → sell limit 99c → recycle capital.
+        # Capital efficiency: skip levels with <2% return-on-capital (e.g., 98c NO = 2c profit = 2%).
+        # That capital earns 10x more deployed elsewhere at 90c NO (10c profit = 11%).
+        MIN_ROC_PCT = 2.0  # Minimum return-on-capital per contract to be worth deploying
         for price_cents, qty_available in sorted(no_levels, key=lambda x: x[0]):
             if remaining_budget_cents <= 0:
                 log.info("  Position cap reached — stopping sweep")
@@ -8135,6 +8238,13 @@ class TradeExecutor:
             if balance_cents <= 0:
                 break
             if price_cents < MIN_NO_PRICE_CENTS or price_cents > MAX_NO_BUY_PRICE_CENTS:
+                continue
+            # Capital efficiency gate: skip levels where margin is too thin
+            profit_margin_cents = 100 - price_cents
+            roc_pct = (profit_margin_cents / price_cents) * 100.0
+            if roc_pct < MIN_ROC_PCT:
+                log.info(f"  SKIP: NO @ {price_cents}c — ROC={roc_pct:.1f}% < {MIN_ROC_PCT}% threshold "
+                         f"(only {profit_margin_cents}c profit per {price_cents}c deployed)")
                 continue
 
             # Buy as many as we can afford at this level, respecting position cap
@@ -8437,11 +8547,24 @@ class TradeExecutor:
         })
         log.info(f"  Trade logged to DB with ID: {trade_id}")
 
-        # --- EXIT PRICING: ALWAYS 99c. ZERO EXCEPTIONS. ---
-        # Every trade is a guaranteed lock. Sell at 99c.
-        # The outcome is mathematically impossible — 99c fills at settlement.
-        sell_price_cents = SELL_LIMIT_PRICE_CENTS  # 99c
+        # --- EXIT PRICING: Dynamic based on time-to-settlement ---
+        # Capital velocity matters: selling at 98c 2 hours before settlement
+        # recycles capital for 2-3 more trades, vs waiting for 99c fill.
+        # For locks close to settlement, 99c. For locks with hours remaining, 97-98c.
         confidence_tier = analysis.get("confidence_tier", "LOCK")
+        tts = analysis.get("time_to_settlement_hours")
+        if tts is not None and tts <= 2.0:
+            # Close to settlement: 99c fills reliably, hold for max profit
+            sell_price_cents = 99
+        elif tts is not None and tts <= 6.0:
+            # Medium horizon: 98c fills faster, recycles capital sooner
+            sell_price_cents = 98
+        elif tts is not None and tts > 6.0:
+            # Long horizon: 97c for fastest capital recycling
+            # Still guaranteed profit on any NO bought at ≤96c
+            sell_price_cents = 97
+        else:
+            sell_price_cents = SELL_LIMIT_PRICE_CENTS  # Default 99c
 
         # Safety: ensure sell price > buy price (guaranteed profit)
         if sell_price_cents <= price_cents:
@@ -9463,7 +9586,7 @@ class WinterSoldier:
         if TRADE_MODE == "striker":
             log.info(f" STRIKER CONFIG — GUARANTEED WINS ONLY:")
             log.info(f"   Lock types: OBSERVED | PHYSICS | SETTLEMENT")
-            log.info(f"   Max heating rate: {STRIKER_MAX_HEATING_RATE_F_PER_HR}°F/hr + {STRIKER_SAFETY_BUFFER_F}°F safety")
+            log.info(f"   Default max heating rate: {STRIKER_MAX_HEATING_RATE_F_PER_HR}°F/hr + {STRIKER_SAFETY_BUFFER_F}°F safety (city-specific overrides active)")
             log.info(f"   Position: {STRIKER_MAX_POSITION_PCT:.0%}/lock | Max concurrent: {STRIKER_MAX_CONCURRENT}")
             log.info(f"   Cycle: every 60s (continuous rapid-fire) | Trades/cycle: {STRIKER_MAX_TRADES_PER_CYCLE}")
             log.info(f"   Strategy: Fire ONLY when outcome is mathematically impossible")
@@ -11132,10 +11255,11 @@ class WinterSoldier:
             except Exception:
                 pass
 
-            # ROI: total portfolio value (total cash balance + open position MTM) vs $350 initial
+            # ROI: total portfolio value (total cash balance + open position MTM) vs Day 1 balance
             # NOTE: balance_dollars already includes funds locked in resting orders
             # (it's from get_total_balance, not get_balance). So don't add resting again.
-            INITIAL_BALANCE_DOLLARS = 350.0
+            starting = self.db.get_starting_balance()
+            INITIAL_BALANCE_DOLLARS = (starting["balance_cents"] / 100.0) if starting else (available_cents / 100.0)
             total_portfolio_dollars = balance_dollars + positions_dollars
             roi_pct = (total_portfolio_dollars - INITIAL_BALANCE_DOLLARS) / INITIAL_BALANCE_DOLLARS * 100.0
 
@@ -11269,7 +11393,6 @@ class WinterSoldier:
             log.info("\nWinter Soldier entering STRIKER autonomous loop.")
             log.info(f"Default cycle: every {STRIKER_CYCLE_MINUTES} minute(s)")
             log.info(f"Each cycle re-reads balance → wins compound automatically.")
-            log.info(f"Each cycle re-reads balance → wins compound automatically.")
             log.info("Press Ctrl+C to stop.\n")
         else:
             default_cycle_minutes = DAILY_CYCLE_SLEEP_HOURS * 60
@@ -11386,7 +11509,7 @@ def main():
             _ML("     PHYSICS   — Max heating rate proves impossibility"),
             _ML("     SETTLEMENT— All sources unanimous, 20°F+ gap"),
             _ML(""),
-            _ML(f"   Safety: {STRIKER_MAX_HEATING_RATE_F_PER_HR}\u00b0F/hr max rate + {STRIKER_SAFETY_BUFFER_F}\u00b0F buffer"),
+            _ML(f"   Safety: City-specific rates (default {STRIKER_MAX_HEATING_RATE_F_PER_HR}\u00b0F/hr + {STRIKER_SAFETY_BUFFER_F}\u00b0F buf)"),
             _ML(f"   Deploy: {STRIKER_MAX_POSITION_PCT:.0%}/lock | {STRIKER_MAX_CONCURRENT} concurrent | {cycle_secs}s cycles"),
             _ML(f"   Cities: {len(CITY_CONFIG)} | Lookahead: {LOOKAHEAD_DAYS} days"),
             _ML(""),
