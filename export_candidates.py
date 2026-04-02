@@ -29,7 +29,7 @@ load_dotenv()
 
 # --- Database ---
 SCRIPT_DIR = Path(__file__).parent
-DB_PATH = SCRIPT_DIR / "data" / "winter_soldier.db"
+DB_PATH = SCRIPT_DIR / "data" / "ws_export.db"
 CSV_PATH = SCRIPT_DIR / "data" / "candidates_graded.csv"
 
 # Try multiple possible names/locations
