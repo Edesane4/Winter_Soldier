@@ -141,7 +141,7 @@ TRADE_MODE = _requested_mode
 MAX_NO_BUY_PRICE_CENTS = 98      # NEVER buy NO above 98c — must leave room for 99c sell limit
 MAX_YES_PRICE_CENTS = 98          # Scan markets where YES <= 98c (NO >= 2c, room for sell limit)
 SELL_LIMIT_PRICE_CENTS = 99       # Default sell limit at 99c — overridden dynamically based on time-to-settlement
-MIN_NO_PRICE_CENTS = 65           # Only wager on contracts at 65c+ — filters uncertain markets, ensures meaningful profit per contract
+MIN_NO_PRICE_CENTS = 50           # Wager on contracts at 50c+ — allows high-profit central-bin locks while filtering true coin-flips
 MIN_MODEL_EDGE_PCT = 4.0         # Minimum edge: model P(YES) must be >= 4pp below market
 MIN_EV_THRESHOLD = 0.25          # Minimum expected value threshold (25%)
 MIN_VOLUME_DOLLARS = 0           # Striker: no volume minimum — outcome is guaranteed
@@ -256,7 +256,7 @@ API_RATE_LIMIT_CALLS_PER_MINUTE = {
 # the scanning still completes within 90 seconds.
 STRIKER_MAX_HEATING_RATE_F_PER_HR = float(os.getenv("STRIKER_MAX_HEATING_RATE", "7.0"))  # Max °F/hour heating — Chinook/Santa Ana winds can hit 10°F/hr; 7 covers 99.9% of events
 STRIKER_MAX_COOLING_RATE_F_PER_HR = float(os.getenv("STRIKER_MAX_COOLING_RATE", "5.0"))  # Max °F/hour cooling — cold fronts can drop 20°F in 2-3 hours (6-10°F/hr); 5 covers synoptic-scale events
-STRIKER_SAFETY_BUFFER_F = float(os.getenv("STRIKER_SAFETY_BUFFER", "7.0"))  # Extra °F safety margin — NWS forecast errors typically 3-5°F; 7°F covers model busts + microclimate effects
+STRIKER_SAFETY_BUFFER_F = float(os.getenv("STRIKER_SAFETY_BUFFER", "5.0"))  # Base °F safety margin — scales dynamically with hours remaining
 
 # --- Forecast-vs-Market Edge (YES-side) Strategy ---
 # When NWS forecasts a temperature bucket but the market underprices it, buy YES.
@@ -346,7 +346,7 @@ CITY_CONFIG = {
         # Arctic outbreaks can drop temps 8°F/hr. Warm fronts push 6°F/hr.
         "max_heating_rate": 6.5,
         "max_cooling_rate": 6.0,
-        "safety_buffer": 7.0,
+        "safety_buffer": 5.0,
     },
     "MIA": {
         "name": "Miami",
@@ -413,7 +413,7 @@ CITY_CONFIG = {
         # Summer heating is steady but not extreme at airport. Moderate volatility.
         "max_heating_rate": 6.0,
         "max_cooling_rate": 7.0,
-        "safety_buffer": 7.0,
+        "safety_buffer": 5.0,
     },
     "ATL": {
         "name": "Atlanta",
@@ -446,7 +446,7 @@ CITY_CONFIG = {
         # BUT: Urban heat island at Sky Harbor dampens overnight lows.
         "max_heating_rate": 8.0,
         "max_cooling_rate": 6.0,
-        "safety_buffer": 7.0,
+        "safety_buffer": 5.0,
     },
     "DAL": {
         "name": "Dallas",
@@ -462,7 +462,7 @@ CITY_CONFIG = {
         # Jan 2026 saw 35°F drops in <24hrs. Love Field is urban, slightly buffered.
         "max_heating_rate": 6.0,
         "max_cooling_rate": 7.0,
-        "safety_buffer": 7.0,
+        "safety_buffer": 5.0,
     },
     "SEA": {
         "name": "Seattle",
@@ -499,6 +499,25 @@ def get_city_physics_rates(city_code: str) -> tuple:
     cooling = cfg.get("max_cooling_rate", STRIKER_MAX_COOLING_RATE_F_PER_HR)
     buffer = cfg.get("safety_buffer", STRIKER_SAFETY_BUFFER_F)
     return (heating, cooling, buffer)
+
+
+def time_scaled_buffer(base_buffer: float, hours_remaining: float) -> float:
+    """
+    Scale safety buffer by time remaining to the expected extreme.
+
+    More hours = more uncertainty = full buffer.
+    Fewer hours = less uncertainty = reduced buffer.
+    At 0 hours (extreme is happening now): buffer = 40% of base (measurement error only).
+    At 8+ hours: full buffer (forecast uncertainty dominates).
+
+    Formula: buffer = base × (0.4 + 0.6 × min(hours / 8, 1.0))
+      - At 0h: 0.4 × base (e.g., 5°F base → 2.0°F)
+      - At 2h: 0.55 × base (e.g., 5°F → 2.75°F)
+      - At 4h: 0.7 × base (e.g., 5°F → 3.5°F)
+      - At 8h+: 1.0 × base (e.g., 5°F → 5.0°F)
+    """
+    scale = 0.4 + 0.6 * min(max(hours_remaining, 0) / 8.0, 1.0)
+    return base_buffer * scale
 
 
 # All known temperature series tickers to scan
@@ -2123,8 +2142,8 @@ class WeatherDataEngine:
         # Observations (METAR) cached 5 minutes — shorter because SPECI reports
         # can arrive any minute during rapidly changing conditions.
         self._city_forecast_cache = {}     # {city_code: {"data": dict, "fetched_at": float}}
-        self._city_forecast_cache_ttl = 600  # 10 minutes for forecasts
-        self._obs_cache_ttl = 300            # 5 minutes for observations
+        self._city_forecast_cache_ttl = 300  # 5 minutes for forecasts (was 10 — too stale for same-day locks)
+        self._obs_cache_ttl = 120            # 2 minutes for observations (was 5 — need near-real-time for locks)
 
     @property
     def _thread_session(self) -> requests.Session:
@@ -2491,15 +2510,16 @@ class WeatherDataEngine:
             # we need near-real-time data to guarantee lock decisions are correct.
             stale = False
             obs_age_hours = None
+            _obs_stale_threshold_hours = 4.0  # Stations report hourly; 4h tolerates gaps
             if newest_timestamp and len(newest_timestamp) >= 19:
                 try:
                     obs_time = datetime.datetime.fromisoformat(
                         newest_timestamp.replace("Z", "+00:00"))
                     obs_age_hours = (datetime.datetime.now(datetime.timezone.utc) - obs_time).total_seconds() / 3600
-                    if obs_age_hours > 2.0:
+                    if obs_age_hours > _obs_stale_threshold_hours:
                         log.warning(
                             f"  STALE DATA: {station_id} newest observation is {obs_age_hours:.1f}h old "
-                            f"(threshold: 2h). OBSERVED locks will be disabled."
+                            f"(threshold: {_obs_stale_threshold_hours}h). OBSERVED locks will be disabled."
                         )
                         stale = True
                     else:
@@ -4988,9 +5008,9 @@ class DeepAnalysisEngine:
         cached = self.weather._city_forecast_cache.get(city_code)
         if cached:
             forecast_age = now - cached["fetched_at"]
-            # Forecasts are valid for 10 minutes
+            # Forecasts valid for 5 minutes, obs for 2 minutes
             if forecast_age < self.weather._city_forecast_cache_ttl:
-                # But observations need 5-minute refresh for SPECI timeliness
+                # Observations need 2-minute refresh for near-real-time lock detection
                 if forecast_age < self.weather._obs_cache_ttl:
                     return cached["data"]
                 else:
@@ -5180,6 +5200,8 @@ class DeepAnalysisEngine:
         # --- HOURS-TO-PEAK/MIN early rejection ---
         # Don't waste API calls analyzing markets where the expected extreme
         # is 8+ hours away. Physics degrade over long horizons.
+        # EXCEPTION: If observations already show a massive gap (>15°F) from
+        # the strike, the outcome is effectively decided — bypass the time gate.
         if target_date_str == today_str and city_code:
             _cur_hour = get_city_local_hour(city_code)
             if metric == "high" or direction == "above":
@@ -5191,9 +5213,34 @@ class DeepAnalysisEngine:
             else:
                 _h_to_ext = 0
             if _h_to_ext > MAX_HOURS_TO_PEAK_MIN:
-                log.debug(f"  Prescreen reject {candidate.get('ticker')}: "
-                          f"{'high' if metric == 'high' else 'low'} is {_h_to_ext:.0f}h away")
-                return None
+                # Check if observations already prove impossibility despite time horizon.
+                # If gap between observed temp and strike > 15°F, the outcome is
+                # near-decided regardless of how many hours remain.
+                _obs_data = city_forecasts.get("observations", {})
+                _today_obs = _obs_data.get(today_str) if _obs_data else None
+                _obs_temp = None
+                if _today_obs:
+                    _obs_temp = _today_obs["max"] if (metric == "high" or direction == "above") else _today_obs["min"]
+                _obs_gap = 0
+                if _obs_temp is not None:
+                    if direction == "above":
+                        _obs_gap = threshold - _obs_temp  # How far below strike
+                    elif direction == "below":
+                        _obs_gap = _obs_temp - threshold  # How far above strike
+                    elif direction == "range":
+                        range_low_ps = candidate.get("range_low")
+                        range_high_ps = candidate.get("range_high")
+                        if range_low_ps is not None and range_high_ps is not None:
+                            _obs_gap = max(_obs_temp - range_high_ps, range_low_ps - _obs_temp)
+
+                if _obs_gap > 15.0:
+                    log.info(f"  Hours-to-extreme={_h_to_ext:.0f}h > {MAX_HOURS_TO_PEAK_MIN:.0f}h "
+                             f"BUT observed gap={_obs_gap:.0f}°F > 15°F — BYPASSING time gate")
+                else:
+                    log.debug(f"  Prescreen reject {candidate.get('ticker')}: "
+                              f"{'high' if metric == 'high' else 'low'} is {_h_to_ext:.0f}h away"
+                              f"{f', obs_gap={_obs_gap:.0f}°F (< 15°F bypass)' if _obs_temp else ''}")
+                    return None
 
         nws_result = city_forecasts.get("nws")
         hourly_result = city_forecasts.get("hourly")
@@ -6768,15 +6815,36 @@ class DeepAnalysisEngine:
                 hours_to_extreme = 0
 
             if hours_to_extreme > MAX_HOURS_TO_PEAK_MIN:
-                analysis["rejection_reason"] = (
-                    f"HOURS-TO-EXTREME GATE: Expected {_extreme_label} "
-                    f"is {hours_to_extreme:.0f}h away (max {MAX_HOURS_TO_PEAK_MIN:.0f}h). "
-                    f"City={city_code}, local_hour={current_hour}, "
-                    f"{_extreme_label}_hour={_extreme_hour}. "
-                    f"Too much forecast uncertainty — standing down."
-                )
-                log.info(f"  {analysis['rejection_reason']}")
-                return analysis
+                # Bypass: if observations already show massive gap from strike,
+                # the outcome is near-decided regardless of time horizon.
+                _obs_gap_bypass = 0
+                if observed_max is not None:
+                    if direction == "above":
+                        _obs_gap_bypass = threshold - observed_max
+                    elif direction == "below":
+                        _obs_gap_bypass = observed_max - threshold
+                    elif direction == "range":
+                        range_low_g = candidate.get("range_low")
+                        range_high_g = candidate.get("range_high")
+                        if range_low_g is not None and range_high_g is not None:
+                            _obs_gap_bypass = max(observed_max - range_high_g, range_low_g - observed_max)
+
+                if _obs_gap_bypass > 15.0:
+                    log.info(
+                        f"  HOURS-TO-EXTREME BYPASS: {_extreme_label} is {hours_to_extreme:.0f}h away "
+                        f"(>{MAX_HOURS_TO_PEAK_MIN:.0f}h) but observed gap={_obs_gap_bypass:.0f}°F "
+                        f"> 15°F — allowing analysis to proceed"
+                    )
+                else:
+                    analysis["rejection_reason"] = (
+                        f"HOURS-TO-EXTREME GATE: Expected {_extreme_label} "
+                        f"is {hours_to_extreme:.0f}h away (max {MAX_HOURS_TO_PEAK_MIN:.0f}h). "
+                        f"City={city_code}, local_hour={current_hour}, "
+                        f"{_extreme_label}_hour={_extreme_hour}. "
+                        f"Too much forecast uncertainty — standing down."
+                    )
+                    log.info(f"  {analysis['rejection_reason']}")
+                    return analysis
 
             if hours_to_extreme > 0:
                 log.info(f"  Hours to {_extreme_label}: "
@@ -6803,11 +6871,12 @@ class DeepAnalysisEngine:
             current_hour = get_city_local_hour(city_code)
             peak_hour = _sun_aware_peak_hour(city_code, analysis)
 
-            if gap_to_strike > STRIKER_SAFETY_BUFFER_F:
+            _scaled_buf = time_scaled_buffer(STRIKER_SAFETY_BUFFER_F, max(0, peak_hour - current_hour))
+            if gap_to_strike > _scaled_buf:
                 hours_of_heating_left = max(0, peak_hour - current_hour)
                 max_possible = (observed_max +
                                 STRIKER_MAX_HEATING_RATE_F_PER_HR * hours_of_heating_left +
-                                STRIKER_SAFETY_BUFFER_F)
+                                _scaled_buf)
 
                 if max_possible < threshold:
                     lock_type = "OBSERVED"
@@ -6815,7 +6884,7 @@ class DeepAnalysisEngine:
                         f"Station max={observed_max}°F, strike={threshold}°F, "
                         f"gap={gap_to_strike:.0f}°F. Max possible today="
                         f"{max_possible:.0f}°F (rate={STRIKER_MAX_HEATING_RATE_F_PER_HR}°/h × "
-                        f"{hours_of_heating_left}h remaining + {STRIKER_SAFETY_BUFFER_F}°F buffer). "
+                        f"{hours_of_heating_left}h remaining + {_scaled_buf:.1f}°F time-scaled buffer). "
                         f"City local hour={current_hour}, peak={peak_hour}. "
                         f"PHYSICALLY IMPOSSIBLE to reach {threshold}°F."
                     )
@@ -6867,32 +6936,36 @@ class DeepAnalysisEngine:
                 pass
             daytime = past_forecast_min and current_hour < sunset_hour
 
+            _low_hours = _sun_aware_cooling_hours(current_hour, min_cooling_hour, analysis)
+            _low_scaled_buf = time_scaled_buffer(STRIKER_SAFETY_BUFFER_F, _low_hours)
+
             if daytime and nws_forecast_low is not None:
                 forecast_gap = nws_forecast_low - threshold
-                if forecast_gap <= STRIKER_SAFETY_BUFFER_F:
-                    # NWS forecast says tonight's low could get close to strike.
-                    # The observed min at this hour is unreliable — reject.
+                # If observed gap is massive (>15°F), trust the observation even if
+                # the forecast shows a smaller gap. Observations are ground truth.
+                if forecast_gap <= _low_scaled_buf and gap_above_strike <= 15.0:
                     log.info(
                         f"  LOW OBSERVED BLOCKED: Daytime obs_min={observed_min}°F but "
                         f"NWS forecast low={nws_forecast_low}°F is only {forecast_gap:.0f}°F "
-                        f"above strike={threshold}°F (need >{STRIKER_SAFETY_BUFFER_F}°F gap). "
+                        f"above strike={threshold}°F (need >{_low_scaled_buf:.1f}°F gap). "
                         f"Tonight's cooling may reach strike — not a guaranteed lock."
                     )
                     # Fall through to PHYSICS/SETTLEMENT checks instead
-                elif gap_above_strike > STRIKER_SAFETY_BUFFER_F:
-                    hours_cooling_left = _sun_aware_cooling_hours(current_hour, min_cooling_hour, analysis)
+                elif gap_above_strike > _low_scaled_buf:
+                    hours_cooling_left = _low_hours
                     min_possible = (observed_min -
                                     STRIKER_MAX_COOLING_RATE_F_PER_HR * hours_cooling_left -
-                                    STRIKER_SAFETY_BUFFER_F)
-                    # Also require forecast confirms: min_possible from forecast must be above strike
-                    forecast_min_possible = nws_forecast_low - STRIKER_SAFETY_BUFFER_F
-                    if min_possible > threshold and forecast_min_possible > threshold:
+                                    _low_scaled_buf)
+                    # Forecast cross-check: require confirmation unless observed gap > 15°F
+                    forecast_min_possible = nws_forecast_low - _low_scaled_buf
+                    if min_possible > threshold and (forecast_min_possible > threshold or gap_above_strike > 15.0):
                         lock_type = "OBSERVED"
                         lock_reason = (
                             f"LOW LOCK: Station min={observed_min}°F, strike={threshold}°F, "
                             f"gap={gap_above_strike:.0f}°F above. Min possible="
                             f"{min_possible:.0f}°F (obs) / {forecast_min_possible:.0f}°F (forecast). "
-                            f"NWS forecast low={nws_forecast_low}°F also confirms. "
+                            f"NWS forecast low={nws_forecast_low}°F. "
+                            f"Buffer={_low_scaled_buf:.1f}°F (time-scaled). "
                             f"PHYSICALLY IMPOSSIBLE to drop to {threshold}°F."
                         )
                         log.info(f"  OBSERVED LOCK (LOW): {lock_reason}")
@@ -6903,12 +6976,12 @@ class DeepAnalysisEngine:
                             f"{forecast_min_possible:.0f}°F is below strike={threshold}°F. "
                             f"Forecast disagrees — not guaranteed."
                         )
-            elif gap_above_strike > STRIKER_SAFETY_BUFFER_F:
+            elif gap_above_strike > _low_scaled_buf:
                 # Nighttime or no forecast: use pure physics (original logic)
-                hours_cooling_left = _sun_aware_cooling_hours(current_hour, min_cooling_hour, analysis)
+                hours_cooling_left = _low_hours
                 min_possible = (observed_min -
                                 STRIKER_MAX_COOLING_RATE_F_PER_HR * hours_cooling_left -
-                                STRIKER_SAFETY_BUFFER_F)
+                                _low_scaled_buf)
 
                 if min_possible > threshold:
                     lock_type = "OBSERVED"
@@ -6916,7 +6989,7 @@ class DeepAnalysisEngine:
                         f"LOW LOCK: Station min={observed_min}°F, strike={threshold}°F, "
                         f"gap={gap_above_strike:.0f}°F above. Min possible="
                         f"{min_possible:.0f}°F (rate=-{STRIKER_MAX_COOLING_RATE_F_PER_HR}°/h × "
-                        f"{hours_cooling_left}h cooling left - {STRIKER_SAFETY_BUFFER_F}°F buffer). "
+                        f"{hours_cooling_left}h cooling left - {_low_scaled_buf:.1f}°F buffer). "
                         f"City local hour={current_hour}, min_hour={min_cooling_hour}. "
                         f"PHYSICALLY IMPOSSIBLE to drop to {threshold}°F."
                     )
@@ -6943,28 +7016,32 @@ class DeepAnalysisEngine:
                     daytime = current_hour >= 5 and current_hour < 18
 
                     bucket_lock_blocked = False
+                    _bkt_hours = _sun_aware_cooling_hours(current_hour, _sun_aware_min_cooling_hour(city_code, analysis), analysis)
+                    _bkt_buf = time_scaled_buffer(STRIKER_SAFETY_BUFFER_F, _bkt_hours)
                     if metric == "low" and daytime and nws_forecast_temp is not None:
                         forecast_gap = nws_forecast_temp - range_high
-                        if forecast_gap <= STRIKER_SAFETY_BUFFER_F:
+                        # Trust observation when gap > 15°F even if forecast disagrees
+                        if forecast_gap <= _bkt_buf and gap_above <= 15.0:
                             log.info(
                                 f"  BUCKET OBSERVED BLOCKED: Daytime obs={observed_max}°F but "
                                 f"NWS forecast low={nws_forecast_temp}°F is only {forecast_gap:.0f}°F "
-                                f"above bucket top={range_high}°F (need >{STRIKER_SAFETY_BUFFER_F}°F). "
+                                f"above bucket top={range_high}°F (need >{_bkt_buf:.1f}°F). "
                                 f"Tonight's cooling may reach bucket."
                             )
                             bucket_lock_blocked = True
 
-                    if not bucket_lock_blocked and gap_above > STRIKER_SAFETY_BUFFER_F:
+                    if not bucket_lock_blocked and gap_above > _bkt_buf:
                         min_cooling_hour = _sun_aware_min_cooling_hour(city_code, analysis)
                         hours_cooling_left = _sun_aware_cooling_hours(current_hour, min_cooling_hour, analysis)
                         min_possible = (observed_max -
                                         STRIKER_MAX_COOLING_RATE_F_PER_HR * hours_cooling_left -
-                                        STRIKER_SAFETY_BUFFER_F)
+                                        _bkt_buf)
 
-                        # For LOW metric during daytime: also require forecast confirms
+                        # For LOW metric during daytime: require forecast confirms
+                        # UNLESS observed gap > 15°F (observations override forecast)
                         forecast_confirms = True
-                        if metric == "low" and daytime and nws_forecast_temp is not None:
-                            forecast_min = nws_forecast_temp - STRIKER_SAFETY_BUFFER_F
+                        if metric == "low" and daytime and nws_forecast_temp is not None and gap_above <= 15.0:
+                            forecast_min = nws_forecast_temp - _bkt_buf
                             if forecast_min <= range_high:
                                 forecast_confirms = False
                                 log.info(
@@ -7114,9 +7191,10 @@ class DeepAnalysisEngine:
 
             if physics_base is not None:
                 hours_left = max(0, peak_hour - current_hour)
+                _phys_buf = time_scaled_buffer(STRIKER_SAFETY_BUFFER_F, hours_left)
                 max_possible = (physics_base +
                                 STRIKER_MAX_HEATING_RATE_F_PER_HR * hours_left +
-                                STRIKER_SAFETY_BUFFER_F)
+                                _phys_buf)
 
                 if max_possible < threshold:
                     lock_type = "PHYSICS"
@@ -7124,7 +7202,7 @@ class DeepAnalysisEngine:
                         f"{physics_label}={physics_base}°F, strike={threshold}°F. "
                         f"Max possible={max_possible:.0f}°F "
                         f"({physics_base} + {STRIKER_MAX_HEATING_RATE_F_PER_HR}°/h × "
-                        f"{hours_left}h + {STRIKER_SAFETY_BUFFER_F}° buffer). "
+                        f"{hours_left}h + {_phys_buf:.1f}° time-scaled buffer). "
                         f"City local hour={current_hour}, peak={peak_hour}. "
                         f"PHYSICS says NO."
                     )
@@ -7164,27 +7242,32 @@ class DeepAnalysisEngine:
                 # During daytime: NWS forecast low must also confirm the lock.
                 # The current physics_base is a partial-day snapshot if the
                 # forecast minimum hasn't occurred yet.
-                if daytime and nws_hourly_min is not None:
+                # EXCEPTION: If observed gap > 15°F, trust observation over forecast.
+                _phys_low_gap = (physics_base - threshold) if physics_base is not None else 0
+                _phys_low_hours = _sun_aware_cooling_hours(current_hour, min_cooling_hour, analysis)
+                _phys_low_buf = time_scaled_buffer(STRIKER_SAFETY_BUFFER_F, _phys_low_hours)
+                if daytime and nws_hourly_min is not None and _phys_low_gap <= 15.0:
                     forecast_gap = nws_hourly_min - threshold
-                    if forecast_gap <= STRIKER_SAFETY_BUFFER_F:
+                    if forecast_gap <= _phys_low_buf:
                         log.info(
                             f"  PHYSICS LOW BLOCKED: Daytime base={physics_base}°F but "
                             f"NWS forecast low={nws_hourly_min}°F is only {forecast_gap:.0f}°F "
-                            f"above strike={threshold}°F (need >{STRIKER_SAFETY_BUFFER_F}°F). "
+                            f"above strike={threshold}°F (need >{_phys_low_buf:.1f}°F). "
                             f"Tonight's cooling may reach strike."
                         )
                         physics_base = None  # Block this lock path
 
                 if physics_base is not None:
-                    hours_cooling_left = _sun_aware_cooling_hours(current_hour, min_cooling_hour, analysis)
+                    hours_cooling_left = _phys_low_hours
                     min_possible = (physics_base -
                                     STRIKER_MAX_COOLING_RATE_F_PER_HR * hours_cooling_left -
-                                    STRIKER_SAFETY_BUFFER_F)
+                                    _phys_low_buf)
 
                     # During daytime: also require forecast confirms
+                    # UNLESS observed gap > 15°F (observations override)
                     forecast_confirms = True
-                    if daytime and nws_hourly_min is not None:
-                        forecast_min_possible = nws_hourly_min - STRIKER_SAFETY_BUFFER_F
+                    if daytime and nws_hourly_min is not None and _phys_low_gap <= 15.0:
+                        forecast_min_possible = nws_hourly_min - _phys_low_buf
                         if forecast_min_possible <= threshold:
                             forecast_confirms = False
 
@@ -7194,7 +7277,7 @@ class DeepAnalysisEngine:
                             f"LOW: {physics_label}={physics_base}°F, strike={threshold}°F. "
                             f"Min possible={min_possible:.0f}°F "
                             f"({physics_base} - {STRIKER_MAX_COOLING_RATE_F_PER_HR}°/h × "
-                            f"{hours_cooling_left}h - {STRIKER_SAFETY_BUFFER_F}° buffer)"
+                            f"{hours_cooling_left}h - {_phys_low_buf:.1f}° time-scaled buffer)"
                             + (f", NWS forecast low={nws_hourly_min}°F confirms"
                                if daytime and nws_hourly_min else "")
                             + f". PHYSICS says temp can't drop to {threshold}°F."
