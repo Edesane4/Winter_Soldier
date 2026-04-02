@@ -186,7 +186,7 @@ MAX_CONCURRENT_POSITIONS = int(os.getenv("MAX_CONCURRENT_POSITIONS", "3"))  # Ma
 # When triggered: deploy up to STRIKER_MAX_POSITION_PCT of bankroll per trade.
 # Even "impossible" outcomes have tail risk (station errors, data bugs). Never all-in.
 STRIKER_MAX_POSITION_PCT = float(os.getenv("STRIKER_MAX_POSITION_PCT", "0.50"))  # 50% of bankroll — even locks have tail risk
-STRIKER_MAX_CONCURRENT = int(os.getenv("STRIKER_MAX_CONCURRENT", "5"))    # 5 simultaneous positions — concentrate capital
+STRIKER_MAX_CONCURRENT = int(os.getenv("STRIKER_MAX_CONCURRENT", "8"))    # 8 simultaneous positions — more lock coverage, capital shared via position caps
 STRIKER_MAX_TRADES_PER_CYCLE = int(os.getenv("STRIKER_MAX_TRADES_PER_CYCLE", "20"))  # 20 trades per scan
 STRIKER_CYCLE_MINUTES = int(os.getenv("STRIKER_CYCLE_MINUTES", "1"))      # Scan every 1 minute — speed is the edge, rate limiter handles throttling
 
@@ -276,7 +276,7 @@ MAX_TRADES_PER_CYCLE = int(os.getenv("MAX_TRADES_PER_CYCLE", "5"))        # Max 
 # NOT independent — they're all determined by a single temperature reading.
 # If the agent bets "No" on 4 brackets and the temp lands in one of them, the loss
 # on that bracket dwarfs the combined profit from the other three.
-MAX_BRACKETS_PER_SERIES = int(os.getenv("MAX_BRACKETS_PER_SERIES", "1"))           # Max 1 bracket per series — never double up on same temp event
+MAX_BRACKETS_PER_SERIES = int(os.getenv("MAX_BRACKETS_PER_SERIES", "3"))           # Max 3 brackets per series — allow multiple 99%+ bets in same city (each ticker still limited to 1 wager)
 MAX_SERIES_EXPOSURE_PCT = float(os.getenv("MAX_SERIES_EXPOSURE_PCT", "0.20"))      # Max 20% of bankroll in one series
 
 # --- Stop-Loss for Non-Lock Trades ---
@@ -2067,9 +2067,10 @@ class WeatherDataEngine:
         # Thread-local sessions for concurrent API calls (requests.Session is NOT thread-safe)
         self._thread_local = threading.local()
         # Cross-cycle ensemble cache: {city_code: {"data": ..., "fetched_at": timestamp}}
-        # GFS ensemble updates every 6h, so cache for 2h to avoid burning rate limit.
+        # GFS ensemble updates every 6h, but same-day markets need fresher data.
+        # 30 minutes balances freshness vs rate limit (ensemble API is strict: 10/min).
         self._ensemble_cache = {}
-        self._ensemble_cache_ttl = 7200  # 2 hours in seconds
+        self._ensemble_cache_ttl = 1800  # 30 minutes in seconds (was 2h — too stale for same-day)
 
         # Cross-cycle city forecast cache: avoids redundant NWS/VC/multi-model calls.
         # NWS forecasts update every 1-2 hours. Cache for 10 minutes to reduce
@@ -8292,9 +8293,11 @@ class TradeExecutor:
 
         # --- Sweep every level, cheapest first (biggest margin) ---
         # Only buy NO at 65c-98c. Below 65c = market too uncertain. Above 98c = no room for 99c sell.
-        # Capital efficiency: skip levels with <2% return-on-capital (e.g., 98c NO = 2c profit = 2%).
-        # That capital earns 10x more deployed elsewhere at 90c NO (10c profit = 11%).
-        MIN_ROC_PCT = 2.0  # Minimum return-on-capital per contract to be worth deploying
+        # Capital efficiency: skip levels where margin is too thin to justify capital lockup.
+        # LOCKs use lower threshold (1.5%) since outcome is guaranteed.
+        # ELITE uses higher threshold (2.5%) since outcome is probabilistic.
+        confidence_tier = analysis.get("confidence_tier", "LOCK")
+        MIN_ROC_PCT = 1.5 if confidence_tier == "LOCK" else 2.5
         for price_cents, qty_available in sorted(no_levels, key=lambda x: x[0]):
             if remaining_budget_cents <= 0:
                 log.info("  Position cap reached — stopping sweep")
@@ -9355,7 +9358,7 @@ class BurstScanScheduler:
     """
 
     # Burst window configuration: 5 min before to 10 min after each update
-    BURST_LEAD_MINUTES = 5
+    BURST_LEAD_MINUTES = 7  # 7min lead catches early data releases before other traders
     BURST_TRAIL_MINUTES = 10
 
     # All known update times in Eastern Time (hour, minute)
@@ -9450,6 +9453,8 @@ class BurstScanScheduler:
         (2, 30, "Overnight Low-Temp Pre-Position (PST cities)", "critical"),
         (3, 0, "Overnight Low-Temp Pre-Position (PST cities)", "critical"),
         (3, 30, "Overnight Low-Temp Pre-Position (PST cities)", "critical"),
+        (4, 0, "Overnight Low-Temp Pre-Position (late PST cities)", "critical"),
+        (4, 30, "Overnight Low-Temp Pre-Position (late PST cities)", "high"),
     ]
 
     # Burst scan interval during active windows (seconds)
