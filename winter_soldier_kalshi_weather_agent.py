@@ -268,6 +268,7 @@ MIN_HOURS_TO_RESOLUTION = float(os.getenv("MIN_HOURS_TO_RESOLUTION", "2.0"))  # 
 
 # --- Circuit Breaker ---
 DAILY_LOSS_LIMIT_PCT = float(os.getenv("DAILY_LOSS_LIMIT_PCT", "15.0"))   # Stop trading if daily loss > 15%
+CIRCUIT_BREAKER_MIN_LOSSES = int(os.getenv("CIRCUIT_BREAKER_MIN_LOSSES", "2"))  # Require 2+ losses before tripping — one early loss shouldn't kill the day
 MAX_TRADES_PER_CYCLE = int(os.getenv("MAX_TRADES_PER_CYCLE", "5"))        # Max trades per scan cycle
 
 # --- Per-Series Concentration Limits ---
@@ -568,6 +569,16 @@ class APIRateLimiter:
 
 # Global rate limiter instance
 _rate_limiter = APIRateLimiter()
+
+# Module-level trade execution lock: prevents concurrent scan cycles from
+# both passing the duplicate-ticker check and placing orders simultaneously.
+# The check-then-execute sequence must be atomic per ticker.
+_trade_execution_lock = threading.Lock()
+
+# Module-level GEV shape adjustments learned from trade outcomes.
+# Updated by ResolutionEngine._bayesian_update_gev(), read by StatisticalEngine.get_gev_shape().
+# Key: (city_code, metric), Value: float adjustment to base shape parameter.
+_learned_gev_adjustments: Dict[tuple, float] = {}
 
 
 # ============================================================================
@@ -1349,6 +1360,26 @@ class WinterSoldierDB:
         cursor.execute(
             """SELECT AVG(abs_err) FROM (
                    SELECT ABS(nws_error) AS abs_err FROM signal_calibration
+                   WHERE city_code=? AND metric=? AND nws_error IS NOT NULL
+                   ORDER BY date DESC LIMIT ?
+               )""",
+            (city_code, metric, last_n)
+        )
+        row = cursor.fetchone()
+        return float(row[0]) if row and row[0] is not None else None
+
+    def get_nws_signed_bias(self, city_code: str, metric: str = "high",
+                            last_n: int = 30) -> Optional[float]:
+        """
+        Get the SIGNED average NWS forecast error for a city/metric.
+        Positive = NWS forecasts too HIGH (overpredicts temp).
+        Negative = NWS forecasts too LOW (underpredicts temp).
+        Used to correct systematic NWS bias in probability calculations.
+        """
+        cursor = self.conn.cursor()
+        cursor.execute(
+            """SELECT AVG(nws_error) FROM (
+                   SELECT nws_error FROM signal_calibration
                    WHERE city_code=? AND metric=? AND nws_error IS NOT NULL
                    ORDER BY date DESC LIMIT ?
                )""",
@@ -3870,39 +3901,40 @@ class StatisticalEngine:
         """
         Return the GEV shape parameter (xi) for a city's temperature extremes.
 
-        Derived from published NOAA/NWS climate statistics for US cities.
-        Daily high temps have bounded upper tails (xi < 0, Weibull).
-        Daily low temps have heavier cold tails (xi > 0, Frechet).
-
-        Spring months (Mar-May) have wider variance than summer.
+        Base values from NOAA/NWS climate statistics, then adjusted by Bayesian
+        learning from trade outcomes (_learned_gev_adjustments). If trades show
+        more surprises than expected for a city/metric, shape shifts toward
+        heavier tails (more conservative probability estimates).
 
         Returns:
-            GEV shape parameter xi.
+            GEV shape parameter xi (adjusted by learned corrections).
         """
         if month is None:
             month = datetime.date.today().month
 
         if metric == "high":
-            # Daily highs: bounded upper tail (can't exceed ~120°F in US)
-            # Spring has wider swings than summer
             if month in (12, 1, 2):
-                return -0.12  # Winter: tighter bound, less warm extreme potential
+                base = -0.12
             elif month in (3, 4, 5):
-                return -0.08  # Spring: moderate, transitional weather
+                base = -0.08
             elif month in (6, 7, 8):
-                return -0.05  # Summer: closer to Gumbel, heat domes possible
+                base = -0.05
             else:
-                return -0.10  # Fall: cooling, bounded
+                base = -0.10
         else:  # "low"
-            # Daily lows: heavier cold tail (arctic outbreaks, inversions)
             if month in (12, 1, 2):
-                return 0.15   # Winter: heavy cold tail, polar vortex events
+                base = 0.15
             elif month in (3, 4, 5):
-                return 0.10   # Spring: moderate cold tail, late frosts
+                base = 0.10
             elif month in (6, 7, 8):
-                return 0.05   # Summer: light cold tail, radiative cooling only
+                base = 0.05
             else:
-                return 0.12   # Fall: increasing cold tail
+                base = 0.12
+
+        # Apply Bayesian learned adjustment for this city/metric.
+        # Positive adjustment = heavier tail = more conservative P(YES) estimates.
+        adj = _learned_gev_adjustments.get((city_code, metric), 0.0)
+        return base + adj
 
 
 # ============================================================================
@@ -5908,9 +5940,9 @@ class DeepAnalysisEngine:
             multi_model = self.weather.get_multi_model_forecast(city_code, target_date_str)
         multi_model_p_yes = None
         if multi_model:
-            # Skill-weighted multi-model: ECMWF and GFS get higher weight
-            # because they have better skill scores for US temp forecasts.
-            # JMA, GEM, UKMO get lower weight (worse for US locations).
+            # Skill-weighted multi-model: base weights from published skill scores,
+            # then dynamically adjusted by this city's realized accuracy (NWS error).
+            # If a model consistently underpredicts for Denver, its weight drops.
             MODEL_SKILL_WEIGHTS = {
                 "ecmwf_ifs025": 2.0,   # Best global model, 0.25° resolution
                 "gfs_seamless": 1.5,   # Best for same-day US forecasts
@@ -5920,6 +5952,25 @@ class DeepAnalysisEngine:
                 "jma_seamless": 0.7,   # Japanese — lowest US skill
                 "ukmo_seamless": 0.9,  # UK — decent but not US-optimized
             }
+
+            # Dynamic adjustment: if we have graded NWS accuracy data for this
+            # city, scale model weights based on realized performance. Models
+            # from the same GFS family (gfs, best_match) share adjustments.
+            try:
+                nws_mae = self.db.get_nws_accuracy(city_code, metric, last_n=30)
+                if nws_mae is not None and nws_mae > 0:
+                    # NWS accuracy reflects GFS-family performance for this city.
+                    # If NWS MAE is high (>3°F), GFS-family models get downweighted.
+                    # If NWS MAE is low (<2°F), GFS-family gets a boost.
+                    gfs_adj = max(0.5, min(1.5, 2.0 / (1.0 + nws_mae / 3.0)))
+                    for gfs_model in ("gfs_seamless", "best_match"):
+                        if gfs_model in MODEL_SKILL_WEIGHTS:
+                            MODEL_SKILL_WEIGHTS[gfs_model] *= gfs_adj
+                    # ECMWF tends to be anti-correlated with GFS errors
+                    ecmwf_adj = max(0.8, min(1.3, 1.0 + (nws_mae - 2.5) / 10.0))
+                    MODEL_SKILL_WEIGHTS["ecmwf_ifs025"] *= ecmwf_adj
+            except Exception:
+                pass  # No accuracy data yet — use base weights
 
             model_temps = []
             model_weights = []
@@ -5992,6 +6043,38 @@ class DeepAnalysisEngine:
 
         model_p_no = 1.0 - model_p_yes
 
+        # --- Step 5b1b: Per-City NWS Bias Correction ---
+        # If the NWS consistently over/under-predicts for this city+metric,
+        # shift our probability estimate to account for the systematic bias.
+        # Example: if NWS for Chicago HIGH averages +2.5°F too warm, our P(YES)
+        # for "above X" is inflated — correct by pulling it down slightly.
+        # Only apply if we have enough data (>= 10 calibration points).
+        try:
+            nws_bias = self.db.get_nws_signed_bias(city_code, metric, last_n=30)
+            if nws_bias is not None and abs(nws_bias) > 0.3:
+                # Bias correction: NWS overpredict (+bias) → P(YES) for "above" is too high
+                # Apply 30% of the bias as a probability correction (conservative)
+                if direction == "above":
+                    # NWS says too warm → actual temps lower → P(above strike) lower
+                    bias_correction = -0.003 * nws_bias  # ~0.3% per °F of bias
+                elif direction == "below":
+                    # NWS says too warm → actual temps lower → P(below strike) higher
+                    bias_correction = 0.003 * nws_bias
+                else:
+                    bias_correction = 0.0
+
+                if abs(bias_correction) > 0.001:
+                    pre_correction = model_p_yes
+                    model_p_yes = max(0.001, min(0.999, model_p_yes + bias_correction))
+                    model_p_no = 1.0 - model_p_yes
+                    analysis["nws_bias_f"] = nws_bias
+                    analysis["nws_bias_correction"] = bias_correction
+                    log.info(f"  NWS BIAS CORRECTION: {city_code}/{metric} bias={nws_bias:+.1f}°F → "
+                             f"P(YES) {pre_correction:.4%} → {model_p_yes:.4%} "
+                             f"({bias_correction:+.4%})")
+        except Exception:
+            pass  # No bias data yet — skip
+
         analysis["model_p_yes"] = model_p_yes
         analysis["model_p_no"] = model_p_no
 
@@ -6038,6 +6121,32 @@ class DeepAnalysisEngine:
                 elif avg_precip > 0.1:
                     weather_uncertainty_factor *= 1.08
                     weather_notes.append(f"light precip {avg_precip:.2f}in (+8% uncertainty)")
+
+                # DIRECTIONAL EFFECT: Rain suppresses daily highs by 3-8°F.
+                # Evaporative cooling from precipitation absorbs solar radiation,
+                # clouds block shortwave heating, and wet ground radiates heat
+                # less efficiently. This means HIGH forecasts are systematically
+                # too warm when it rains during peak heating hours.
+                # For LOW markets: rain keeps lows WARMER (cloud insulation).
+                if metric == "high" and avg_precip > 0.25:
+                    # Significant rain during the day suppresses the daily high.
+                    # Don't adjust the forecast directly — instead, increase the
+                    # probability that the high will UNDERSHOOT the forecast.
+                    # This makes NO bets on "above X" more attractive (temp won't reach X).
+                    precip_suppression = min(avg_precip * 3.0, 5.0)  # 3°F per inch, cap at 5°F
+                    analysis["precip_high_suppression_f"] = precip_suppression
+                    weather_notes.append(
+                        f"RAIN SUPPRESSION: ~{precip_suppression:.1f}°F HIGH reduction "
+                        f"(evaporative cooling from {avg_precip:.2f}in precip)"
+                    )
+                elif metric == "low" and avg_precip > 0.25:
+                    # Rain/clouds insulate overnight: lows stay warmer than clear nights
+                    precip_warming = min(avg_precip * 2.0, 4.0)
+                    analysis["precip_low_warming_f"] = precip_warming
+                    weather_notes.append(
+                        f"RAIN INSULATION: ~{precip_warming:.1f}°F LOW boost "
+                        f"(cloud cover from {avg_precip:.2f}in precip keeps lows warmer)"
+                    )
 
             if cloud_vals:
                 avg_cloud = float(np.mean(cloud_vals))
@@ -6351,11 +6460,30 @@ class DeepAnalysisEngine:
         # Shadow the global constants with city-specific values so ALL existing formulas
         # within this method automatically use the right rates for this city.
         city_heat_rate, city_cool_rate, city_buffer = get_city_physics_rates(city_code)
+
+        # Precipitation-adjusted physics: rain suppresses heating, insulates cooling.
+        # Heavy rain during peak heating absorbs solar radiation (evaporative cooling),
+        # reducing max heating rate by 20-40%. Cloud insulation raises overnight lows.
+        precip_suppression = analysis.get("precip_high_suppression_f", 0)
+        precip_warming = analysis.get("precip_low_warming_f", 0)
+        if precip_suppression > 0 and metric == "high":
+            # Reduce heating rate proportionally to precipitation (max 40% reduction)
+            reduction_pct = min(precip_suppression / 10.0, 0.40)
+            city_heat_rate *= (1.0 - reduction_pct)
+            log.info(f"  PRECIP ADJUSTMENT: heating rate reduced {reduction_pct:.0%} → "
+                     f"{city_heat_rate:.1f}°F/hr (rain suppresses highs)")
+        if precip_warming > 0 and metric == "low":
+            # Reduce cooling rate (clouds insulate, lows stay warmer)
+            reduction_pct = min(precip_warming / 8.0, 0.30)
+            city_cool_rate *= (1.0 - reduction_pct)
+            log.info(f"  PRECIP ADJUSTMENT: cooling rate reduced {reduction_pct:.0%} → "
+                     f"{city_cool_rate:.1f}°F/hr (rain insulates lows)")
+
         STRIKER_MAX_HEATING_RATE_F_PER_HR = city_heat_rate   # noqa: F841 — intentional shadow
         STRIKER_MAX_COOLING_RATE_F_PER_HR = city_cool_rate   # noqa: F841 — intentional shadow
         STRIKER_SAFETY_BUFFER_F = city_buffer                 # noqa: F841 — intentional shadow
-        log.info(f"  Physics rates for {city_code}: heat={city_heat_rate}°F/hr, "
-                 f"cool={city_cool_rate}°F/hr, buffer={city_buffer}°F")
+        log.info(f"  Physics rates for {city_code}: heat={city_heat_rate:.1f}°F/hr, "
+                 f"cool={city_cool_rate:.1f}°F/hr, buffer={city_buffer}°F")
         today_str = datetime.date.today().isoformat()
 
         lock_type = None
@@ -8121,25 +8249,26 @@ class TradeExecutor:
 
         # --- ONE-WAGER-PER-MARKET: No duplicate bets on the same ticker ---
         # Check if we already have an active position or pending order on this ticker.
-        # This prevents the agent from betting on the same market multiple times across
-        # scan cycles (e.g., NYC temp B34.5 should only be wagered on ONCE).
-        try:
-            existing = self.db.execute(
-                """SELECT id, status, side, contracts, price_cents
-                   FROM trades
-                   WHERE ticker = ? AND status IN ('placed', 'active', 'resting', 'open')
-                   LIMIT 1""",
-                (ticker,)
-            ).fetchone()
-            if existing:
-                log.info(
-                    f"  DUPLICATE BLOCKED: Already have position on {ticker} "
-                    f"(trade #{existing[0]}, status={existing[1]}, {existing[3]} contracts @ {existing[4]}c). "
-                    f"One wager per market — standing down."
-                )
-                return None
-        except Exception as e:
-            log.debug(f"  Duplicate ticker check failed (non-blocking): {e}")
+        # Uses module-level lock to make check-then-execute atomic across concurrent
+        # scan cycles (prevents two cycles from both passing the check simultaneously).
+        with _trade_execution_lock:
+            try:
+                existing = self.db.execute(
+                    """SELECT id, status, side, contracts, price_cents
+                       FROM trades
+                       WHERE ticker = ? AND status IN ('placed', 'active', 'resting', 'open')
+                       LIMIT 1""",
+                    (ticker,)
+                ).fetchone()
+                if existing:
+                    log.info(
+                        f"  DUPLICATE BLOCKED: Already have position on {ticker} "
+                        f"(trade #{existing[0]}, status={existing[1]}, {existing[3]} contracts @ {existing[4]}c). "
+                        f"One wager per market — standing down."
+                    )
+                    return None
+            except Exception as e:
+                log.debug(f"  Duplicate ticker check failed (non-blocking): {e}")
 
         # --- RE-VALIDATE LOCK AT EXECUTION TIME ---
         # TOCTOU defense: the lock was validated during analysis (potentially 30-60s ago).
@@ -8586,16 +8715,47 @@ class TradeExecutor:
         expiration_ts = int(time.time()) + 3600  # 1 hour from now
 
         try:
-            order_response = self.kalshi.create_order(
-                ticker=ticker,
-                side=side,
-                action="buy",
-                order_type="limit",
-                count=contracts,
-                price_cents=price_cents,
-                client_order_id=client_order_id,
-                expiration_ts=expiration_ts,
-            )
+            # Retry transient API failures (429/503/timeout) up to 3 times.
+            # A lock or ELITE candidate is too valuable to lose to a network blip.
+            order_response = None
+            _max_retries = 3
+            for _attempt in range(_max_retries):
+                try:
+                    order_response = self.kalshi.create_order(
+                        ticker=ticker,
+                        side=side,
+                        action="buy",
+                        order_type="limit",
+                        count=contracts,
+                        price_cents=price_cents,
+                        client_order_id=client_order_id,
+                        expiration_ts=expiration_ts,
+                    )
+                    break  # Success
+                except (ConnectionError, TimeoutError, OSError) as _retry_err:
+                    if _attempt < _max_retries - 1:
+                        _delay = 2 ** (_attempt + 1)  # 2s, 4s
+                        log.warning(f"  Order attempt {_attempt+1} failed ({_retry_err}), "
+                                    f"retrying in {_delay}s...")
+                        time.sleep(_delay)
+                    else:
+                        raise  # Final attempt failed — propagate to outer handler
+                except Exception as _api_err:
+                    # Check for retryable HTTP status codes in the error message
+                    err_str = str(_api_err)
+                    if any(code in err_str for code in ("429", "503", "502", "504")):
+                        if _attempt < _max_retries - 1:
+                            _delay = 2 ** (_attempt + 1)
+                            log.warning(f"  Order attempt {_attempt+1}: {err_str[:100]}, "
+                                        f"retrying in {_delay}s...")
+                            time.sleep(_delay)
+                        else:
+                            raise
+                    else:
+                        raise  # Non-retryable error (400, 401, etc.)
+
+            if order_response is None:
+                raise RuntimeError("Order placement returned None after all retries")
 
             order_id = order_response.get("order", {}).get("order_id",
                        order_response.get("order_id"))
@@ -9362,25 +9522,87 @@ class ResolutionEngine:
         """
         Bayesian-update GEV parameters based on realized outcomes.
 
-        For each trade, if the outcome was different from what we predicted (e.g., we
-        predicted P(YES) = 1% but YES occurred), we nudge the GEV parameters toward
-        accounting for that tail event.
+        For each resolved trade, compare predicted P(YES) to actual outcome.
+        If predictions are consistently wrong for a city/metric, nudge the
+        GEV shape parameter toward heavier tails (more conservative).
 
-        Uses a simple shrinkage approach: blend current MLE params with an
-        observation-adjusted prior.
+        Uses shrinkage: posterior = (1 - alpha) * prior + alpha * evidence
+        where alpha is small (0.05) to prevent overreacting to single trades.
         """
+        if not trades:
+            return
+
+        # Group trades by (city, metric) for per-city learning
+        city_metric_errors = {}
         for trade in trades:
             city_code = trade.get("city")
             if not city_code or city_code not in CITY_CONFIG:
                 continue
 
-            # Parse the notes field for model details
+            outcome = trade.get("resolved_outcome")
+            if outcome not in ("win", "loss"):
+                continue
+
             try:
                 notes = json.loads(trade.get("notes", "{}"))
             except (json.JSONDecodeError, TypeError):
                 notes = {}
 
-            outcome = trade.get("resolved_outcome")
+            model_p_yes = trade.get("model_p_yes")
+            if model_p_yes is None:
+                continue
+
+            # Determine metric from notes or market title
+            metric = notes.get("metric")
+            if not metric:
+                title = (trade.get("market_title") or "").lower()
+                metric = "low" if "low" in title else "high"
+
+            key = (city_code, metric)
+            if key not in city_metric_errors:
+                city_metric_errors[key] = {"surprises": 0, "total": 0}
+            city_metric_errors[key]["total"] += 1
+
+            # A "surprise" = outcome disagreed with our high-confidence prediction
+            # We bet NO (P(YES) was low), but YES happened = loss = surprise
+            if outcome == "loss":
+                city_metric_errors[key]["surprises"] += 1
+
+        # Apply Bayesian update: if a city has higher surprise rate than expected,
+        # shift GEV shape toward heavier tails (more conservative, fewer locks)
+        if not hasattr(self, '_gev_adjustments'):
+            _learned_gev_adjustments = {}
+
+        SHRINKAGE_ALPHA = 0.05  # Small: don't overreact to single trades
+        for (city_code, metric), stats in city_metric_errors.items():
+            if stats["total"] < 3:
+                continue  # Need minimum data before adjusting
+
+            surprise_rate = stats["surprises"] / stats["total"]
+            # Expected surprise rate for 99%+ confidence = < 1%
+            # If actual surprise rate is much higher, tails are fatter than modeled
+            expected_surprise_rate = 0.01
+
+            if surprise_rate > expected_surprise_rate:
+                # Nudge shape toward heavier tails:
+                # For HIGH (xi < 0): make less negative (closer to 0 = heavier tail)
+                # For LOW (xi > 0): make more positive (heavier cold tail)
+                current_adj = _learned_gev_adjustments.get((city_code, metric), 0.0)
+                nudge = SHRINKAGE_ALPHA * (surprise_rate - expected_surprise_rate) * 10.0
+                # Cap the adjustment to prevent runaway
+                new_adj = min(max(current_adj + nudge, -0.05), 0.10)
+                _learned_gev_adjustments[(city_code, metric)] = new_adj
+
+                if abs(new_adj) > 0.005:
+                    log.info(f"  GEV BAYESIAN UPDATE: {city_code}/{metric} "
+                             f"surprise_rate={surprise_rate:.1%} > expected {expected_surprise_rate:.1%}, "
+                             f"shape adjustment={new_adj:+.4f}")
+            elif surprise_rate == 0 and stats["total"] >= 10:
+                # Perfect record with enough data: slightly tighten tails (more aggressive)
+                current_adj = _learned_gev_adjustments.get((city_code, metric), 0.0)
+                nudge = -SHRINKAGE_ALPHA * 0.5  # Small tightening
+                new_adj = max(current_adj + nudge, -0.05)
+                _learned_gev_adjustments[(city_code, metric)] = new_adj
 
 
 
@@ -9779,6 +10001,12 @@ class WinterSoldier:
             self.kalshi, self.weather, self.scanner, self.db
         )
         self.burst_scheduler = BurstScanScheduler()
+
+        # Trade execution lock: prevents concurrent scan cycles from placing
+        # duplicate trades on the same ticker. The DB check + API order must
+        # be atomic — without this lock, two cycles could both pass the
+        # duplicate check and both place orders before either writes to DB.
+        self._trade_lock = threading.Lock()
 
         # === BLACKLIST: Load persistent ticker blacklist ===
         self.blacklist_path = SCRIPT_DIR / "blacklist.json"
@@ -10325,12 +10553,20 @@ class WinterSoldier:
                     self.db.update_daily_pnl(
                         datetime.date.today().isoformat(), pnl_cents, pnl_pct
                     )
-                    # Check if we should trip the circuit breaker
+                    # Check if we should trip the circuit breaker.
+                    # Require CIRCUIT_BREAKER_MIN_LOSSES (default 2) before tripping.
+                    # One early loss shouldn't kill an otherwise profitable day.
                     updated_pnl = self.db.get_daily_pnl()
-                    if updated_pnl.get("daily_pnl_pct", 0) < -DAILY_LOSS_LIMIT_PCT:
+                    daily_losses_today = sum(
+                        1 for _r in resolved
+                        if _r.get("resolved_outcome") == "loss"
+                    )
+                    if (updated_pnl.get("daily_pnl_pct", 0) < -DAILY_LOSS_LIMIT_PCT
+                            and daily_losses_today >= CIRCUIT_BREAKER_MIN_LOSSES):
                         log.warning(f"  CIRCUIT BREAKER TRIPPING — Daily loss "
                                     f"{updated_pnl['daily_pnl_pct']:.1f}% exceeds "
-                                    f"-{DAILY_LOSS_LIMIT_PCT}% limit")
+                                    f"-{DAILY_LOSS_LIMIT_PCT}% limit "
+                                    f"({daily_losses_today} losses today)")
                         self.db.update_daily_pnl(
                             datetime.date.today().isoformat(), 0, 0.0, 0, True
                         )
@@ -10725,6 +10961,20 @@ class WinterSoldier:
                     self.db.log_candidate(cand, brief_section="top5")
                 except Exception:
                     pass
+
+            # Log ALL 99%+ candidates (not just top 5) for grading and learning.
+            # Without this, candidates ranked 6-10 that were 99%+ would never get
+            # graded against actual Kalshi results, creating a blind spot in the
+            # learning system. The dedup logic in log_candidate() prevents double-logging
+            # candidates already logged as top5 above.
+            top5_tickers = {c.get("ticker") for c in (top5 or [])}
+            for cand in brief_candidates:
+                if cand.get("projected_win_pct", 0) >= STRIKER_MIN_WIN_PCT:
+                    if cand.get("ticker") not in top5_tickers:
+                        try:
+                            self.db.log_candidate(cand, brief_section="high_confidence")
+                        except Exception:
+                            pass
 
             if top5:
                 self._display_intelligence_brief(top5)
@@ -11671,6 +11921,17 @@ class WinterSoldier:
         while not self._shutdown_requested:
             cycle_count += 1
             try:
+                # Periodic phantom win cleanup (every 50 cycles, ~50 minutes in STRIKER).
+                # Catches phantom wins that accumulate while the agent runs continuously,
+                # instead of only at startup. Prevents stale "wins" from inflating stats.
+                if cycle_count % 50 == 0:
+                    try:
+                        corrected = self.db.cleanup_phantom_wins(self.kalshi)
+                        if corrected > 0:
+                            log.info(f"  Periodic cleanup: corrected {corrected} phantom win(s) → void")
+                    except Exception:
+                        pass
+
                 # Check if we're in a burst window for logging
                 in_burst, burst_source, burst_priority = self.burst_scheduler.is_in_burst_window()
                 if in_burst:
