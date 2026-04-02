@@ -103,13 +103,18 @@ if ungraded > 0:
                 status = (market.get("status") or "").lower()
                 result = market.get("result", "")
 
-                if status not in ("settled", "closed") or not result:
-                    print(f"  {ticker}: not settled yet (status={status})")
+                if status not in ("settled", "closed", "finalized") or not result:
+                    print(f"  {ticker}: not settled yet (status={status}, result={result})")
                     continue
 
+                # Debug: show raw market data for first few
+                if graded_count < 3:
+                    print(f"  DEBUG {ticker}: status={status}, result='{result}', "
+                          f"keys={[k for k in market.keys() if 'result' in k.lower() or 'settle' in k.lower()]}")
+
                 # Striker always predicts NO
-                is_no_win = result.lower() in ("no", "false", "0")
-                is_yes_win = result.lower() in ("yes", "true", "1")
+                is_no_win = result.lower() in ("no", "false", "0", "n")
+                is_yes_win = result.lower() in ("yes", "true", "1", "y")
 
                 if is_no_win:
                     outcome = "correct"
