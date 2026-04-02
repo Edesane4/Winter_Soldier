@@ -2145,6 +2145,12 @@ class WeatherDataEngine:
         self._city_forecast_cache_ttl = 300  # 5 minutes for forecasts (was 10 — too stale for same-day locks)
         self._obs_cache_ttl = 120            # 2 minutes for observations (was 5 — need near-real-time for locks)
 
+        # Multi-model cache: {city_code: {"data": dict_or_None, "fetched_at": float}}
+        # GFS/ECMWF/ICON etc update every 6h. Cache for 30 min to avoid 429s from
+        # Open-Meteo free tier while still catching model update cycles.
+        self._multi_model_cache = {}
+        self._multi_model_cache_ttl = 1800  # 30 minutes
+
     @property
     def _thread_session(self) -> requests.Session:
         """Thread-local session for safe concurrent API calls."""
@@ -2957,6 +2963,15 @@ class WeatherDataEngine:
         if target_date is None:
             target_date = datetime.date.today().isoformat()
 
+        # Check multi-model cache (30-min TTL — models only update every 6h)
+        import time as _mm_time
+        cache_key = f"{city_code}:{target_date}"
+        cached = self._multi_model_cache.get(cache_key)
+        if cached:
+            age = _mm_time.time() - cached["fetched_at"]
+            if age < self._multi_model_cache_ttl:
+                return cached["data"]
+
         results = {}
 
         # Use the city's actual timezone — hardcoding "America/New_York" caused
@@ -2991,7 +3006,6 @@ class WeatherDataEngine:
             "precipitation_unit": "inch",
             "timezone": city_tz,
             "forecast_days": LOOKAHEAD_DAYS,
-            "past_days": 2,
             "models": ",".join(models),
             "cell_selection": "land",
         }
@@ -3142,7 +3156,6 @@ class WeatherDataEngine:
             def _fetch_model(model_name):
                 fallback_params = dict(params)
                 fallback_params["models"] = model_name
-                del fallback_params["past_days"]  # Simplify fallback
                 for attempt in range(2):
                     try:
                         r = self._thread_session.get(url, params=fallback_params, timeout=30)
@@ -3179,8 +3192,11 @@ class WeatherDataEngine:
 
         if results:
             log.info(f"  Multi-model: {len(results)}/7 models OK for {city_code} on {target_date}")
+            self._multi_model_cache[cache_key] = {"data": results, "fetched_at": _mm_time.time()}
             return results
-        log.info(f"  Multi-model: no data for {city_code} on {target_date} (see DIAG above if first occurrence)")
+        # Cache None for 5 minutes only (not full 30 min) so we retry sooner
+        self._multi_model_cache[cache_key] = {"data": None, "fetched_at": _mm_time.time() - self._multi_model_cache_ttl + 300}
+        log.info(f"  Multi-model: no data for {city_code} on {target_date} — will retry in ~5 min")
         return None
 
     def select_best_forecast(self, multi_model: Dict, market_fair_value: float,
