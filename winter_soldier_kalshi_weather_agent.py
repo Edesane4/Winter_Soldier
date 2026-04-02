@@ -944,6 +944,7 @@ class WinterSoldierDB:
                 vc_p_yes REAL,
                 multi_model_p_yes REAL,
                 mos_p_yes REAL,
+                hrrr_p_yes REAL,
                 observed_temp REAL,
                 nws_hourly_temp REAL,
                 lock_type TEXT,
@@ -969,6 +970,12 @@ class WinterSoldierDB:
         # Migrate existing candidate_log tables: add mos_p_yes column if missing
         try:
             cursor.execute("ALTER TABLE candidate_log ADD COLUMN mos_p_yes REAL")
+        except Exception:
+            pass  # Column already exists
+
+        # Migrate existing candidate_log tables: add hrrr_p_yes column if missing
+        try:
+            cursor.execute("ALTER TABLE candidate_log ADD COLUMN hrrr_p_yes REAL")
         except Exception:
             pass  # Column already exists
 
@@ -1022,9 +1029,10 @@ class WinterSoldierDB:
                 threshold, target_date, no_price_cents, projected_win_pct,
                 model_p_yes, model_p_no, mc_p_yes, nws_p_yes,
                 nws_hourly_p_yes, vc_p_yes, multi_model_p_yes, mos_p_yes,
+                hrrr_p_yes,
                 observed_temp, nws_hourly_temp, lock_type, confidence_tier,
                 recommendation, rejection_reason, brief_section
-            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
             (
                 now.strftime("%Y-%m-%d"),
                 now.strftime("%H:%M:%S"),
@@ -1044,6 +1052,7 @@ class WinterSoldierDB:
                 candidate.get("vc_p_yes"),
                 candidate.get("multi_model_p_yes"),
                 candidate.get("mos_p_yes"),
+                candidate.get("hrrr_p_yes"),
                 candidate.get("observed_max"),
                 candidate.get("nws_hourly_max"),
                 candidate.get("striker_lock_type"),
@@ -2150,6 +2159,10 @@ class WeatherDataEngine:
         # Open-Meteo free tier while still catching model update cycles.
         self._multi_model_cache = {}
         self._multi_model_cache_ttl = 1800  # 30 minutes
+
+        # HRRR cache: updates hourly at 3km resolution — cache 20 min for freshness
+        self._hrrr_cache = {}
+        self._hrrr_cache_ttl = 1200  # 20 minutes
 
     @property
     def _thread_session(self) -> requests.Session:
@@ -3649,6 +3662,101 @@ class WeatherDataEngine:
             log.debug(f"  MOS forecast failed for {city_code}: {e}")
         return None
 
+    def get_hrrr_forecast(self, city_code: str,
+                          target_date: str = None) -> Optional[Dict]:
+        """
+        Fetch HRRR (High-Resolution Rapid Refresh) forecast via Open-Meteo.
+
+        HRRR is NOAA's highest-resolution (3km) hourly-updating model for
+        the continental US. It provides the most accurate same-day temperature
+        forecasts available — significantly better than GFS (25km) or ECMWF (9km)
+        for point-specific predictions at airport weather stations.
+
+        Key advantages for WS:
+          - 3km resolution captures local terrain/urban effects at station level
+          - Updates HOURLY (vs 6h for GFS/ECMWF) — freshest model data available
+          - Optimized for 0-18h lead time — exactly the STRIKER sweet spot
+          - Initialized with radar + surface obs — better than global models for same-day
+
+        Returns:
+            Dict with 'high' and 'low' keys (°F), or None if unavailable.
+        """
+        cfg = CITY_CONFIG.get(city_code)
+        if not cfg:
+            return None
+
+        if target_date is None:
+            target_date = datetime.date.today().isoformat()
+
+        # HRRR has its own cache — updates hourly, so cache for 20 minutes
+        import time as _hrrr_time
+        cache_key = f"{city_code}:{target_date}"
+        cached = self._hrrr_cache.get(cache_key)
+        if cached:
+            age = _hrrr_time.time() - cached["fetched_at"]
+            if age < self._hrrr_cache_ttl:
+                return cached["data"]
+
+        city_tz = cfg.get("timezone", "America/New_York")
+        _rate_limiter.wait_if_needed("open_meteo")
+
+        url = "https://api.open-meteo.com/v1/forecast"
+        params = {
+            "latitude": cfg["lat"],
+            "longitude": cfg["lon"],
+            "daily": "temperature_2m_max,temperature_2m_min",
+            "temperature_unit": "fahrenheit",
+            "timezone": city_tz,
+            "forecast_days": 2,  # HRRR only reliable for 0-18h
+            "models": "hrrr_conus",
+            "cell_selection": "land",
+        }
+
+        for attempt in range(3):
+            try:
+                resp = self._thread_session.get(url, params=params, timeout=20)
+                if resp.status_code == 200:
+                    data = resp.json()
+                    daily = data.get("daily", {})
+                    dates = daily.get("time", [])
+                    highs = daily.get("temperature_2m_max", [])
+                    lows = daily.get("temperature_2m_min", [])
+
+                    for i, d in enumerate(dates):
+                        if d == target_date and i < len(highs):
+                            result = {
+                                "high": highs[i],
+                                "low": lows[i] if i < len(lows) else None,
+                            }
+                            log.info(f"  HRRR ({city_code}): high={result['high']}°F, "
+                                     f"low={result['low']}°F (3km hourly-updated)")
+                            self._hrrr_cache[cache_key] = {
+                                "data": result, "fetched_at": _hrrr_time.time()
+                            }
+                            return result
+
+                    log.debug(f"  HRRR: dates={dates[:3]}, target={target_date} — no match")
+                    break
+                elif resp.status_code == 429:
+                    if attempt < 2:
+                        import time as _t
+                        _t.sleep(2 ** (attempt + 1))
+                        continue
+                    log.warning(f"  HRRR: rate-limited (429) for {city_code}")
+                    break
+                else:
+                    log.debug(f"  HRRR: HTTP {resp.status_code} for {city_code}")
+                    break
+            except Exception as e:
+                log.debug(f"  HRRR fetch failed for {city_code}: {e}")
+                break
+
+        # Cache failure for 5 min to avoid hammering
+        self._hrrr_cache[cache_key] = {
+            "data": None, "fetched_at": _hrrr_time.time() - self._hrrr_cache_ttl + 300
+        }
+        return None
+
 
 
 # ============================================================================
@@ -3908,6 +4016,7 @@ class StatisticalEngine:
         nws_hourly_p_yes: Optional[float] = None,
         multi_model_p_yes: Optional[float] = None,
         mos_p_yes: Optional[float] = None,
+        hrrr_p_yes: Optional[float] = None,
     ) -> float:
         """
         Combine multiple live probability estimates into a single model P(YES).
@@ -3921,6 +4030,7 @@ class StatisticalEngine:
             nws_hourly_p_yes: Estimated P(YES) from NWS hourly gridpoint forecast (can be None).
             multi_model_p_yes: Estimated P(YES) from multi-model consensus (can be None).
             mos_p_yes: Estimated P(YES) from NOAA MOS bias-corrected forecast (can be None).
+            hrrr_p_yes: Estimated P(YES) from HRRR 3km hourly-updating model (can be None).
 
         Returns:
             Weighted combined P(YES) from live sources.
@@ -3964,6 +4074,16 @@ class StatisticalEngine:
         if mos_p_yes is not None:
             estimates.append(mos_p_yes)
             weights.append(2.5)
+
+        # HRRR — 3km hourly-updating model (INDEPENDENT, non-GFS-ensemble)
+        # HRRR runs on GFS initial conditions but at 3km resolution with hourly
+        # updates and radar/surface data assimilation. This makes it fundamentally
+        # different from raw GFS — it captures local terrain, urban heat island,
+        # and coastal effects that 25km GFS misses entirely. Weight 3.0 for same-day
+        # (highest resolution + freshest initialization = most accurate).
+        if hrrr_p_yes is not None:
+            estimates.append(hrrr_p_yes)
+            weights.append(3.0)
 
         estimates = np.array(estimates, dtype=float)
         weights = np.array(weights, dtype=float)
@@ -5018,6 +5138,7 @@ class DeepAnalysisEngine:
           - AWC METAR/SPECI (Aviation Weather Center, last 6h)
           - Visual Crossing forecast (independent cross-check)
           - Open-Meteo 7 models (GFS, ECMWF, ICON, GEM, JMA, UKMO)
+          - HRRR (3km hourly-updating, best same-day US model)
           - NWS CLI reports (Kalshi settlement source) for today + yesterday
         """
         import time as _cache_time
@@ -5111,7 +5232,10 @@ class DeepAnalysisEngine:
         def fetch_mos():
             return self.weather.get_mos_forecast(city_code, target_date=today_str)
 
-        with concurrent.futures.ThreadPoolExecutor(max_workers=11) as pool:
+        def fetch_hrrr():
+            return self.weather.get_hrrr_forecast(city_code, target_date=today_str)
+
+        with concurrent.futures.ThreadPoolExecutor(max_workers=12) as pool:
             f_nws = pool.submit(fetch_nws)
             f_hourly = pool.submit(fetch_hourly)
             f_obs = pool.submit(fetch_obs)
@@ -5122,6 +5246,7 @@ class DeepAnalysisEngine:
             f_cli_today = pool.submit(fetch_cli_today)
             f_cli_yesterday = pool.submit(fetch_cli_yesterday)
             f_mos = pool.submit(fetch_mos)
+            f_hrrr = pool.submit(fetch_hrrr)
 
             obs_result = f_obs.result()
             latest_result = f_latest.result()
@@ -5178,6 +5303,7 @@ class DeepAnalysisEngine:
                 "cli_today": f_cli_today.result(),
                 "cli_yesterday": f_cli_yesterday.result(),
                 "mos": f_mos.result(),
+                "hrrr": f_hrrr.result(),
             }
 
             # Cache for cross-cycle reuse.
@@ -6177,6 +6303,30 @@ class DeepAnalysisEngine:
                 log.info(f"  MOS (bias-corrected): {mos_temp}°F (σ={mos_sigma:.1f}°F) → P(YES) = {mos_p_yes:.4%}")
         analysis["mos_p_yes"] = mos_p_yes
 
+        # --- Step 4c: HRRR Cross-Check (3km hourly-updating, best same-day model) ---
+        # HRRR (High-Resolution Rapid Refresh) is NOAA's highest-resolution model
+        # for the continental US. At 3km resolution with hourly updates, it captures
+        # local terrain, urban heat island, and coastal effects at station level.
+        # HRRR is the gold standard for 0-18h temperature forecasts in the US.
+        hrrr = prefetched.get("hrrr") if prefetched else self.weather.get_hrrr_forecast(city_code, target_date_str)
+        hrrr_p_yes = None
+
+        if hrrr:
+            hrrr_temp = hrrr.get("high") if metric == "high" else hrrr.get("low")
+            if hrrr_temp is not None:
+                # HRRR is 3km resolution with hourly updates — tightest sigma (2.0°F)
+                # for same-day, slightly wider for next-day since HRRR skill drops at 18h+
+                hrrr_base_sigma = 2.0 if target_date_str == datetime.date.today().isoformat() else 3.5
+                hrrr_sigma = self.stats.dynamic_sigma(
+                    hrrr_base_sigma, city_code, metric, target_date_str, analysis=analysis)
+                hrrr_p_yes = self.stats.p_yes_from_forecast(
+                    hrrr_temp, threshold, direction, scale=hrrr_sigma,
+                    range_low=range_low, range_high=range_high,
+                    metric=metric, city_code=city_code)
+                analysis["hrrr_temp"] = hrrr_temp
+                log.info(f"  HRRR (3km): {hrrr_temp}°F (σ={hrrr_sigma:.1f}°F) → P(YES) = {hrrr_p_yes:.4%}")
+        analysis["hrrr_p_yes"] = hrrr_p_yes
+
         # --- Step 5a: Multi-Model Forecast (compute BEFORE combined probability) ---
         # Use prefetched multi_model when available. Only re-fetch for future dates
         # that weren't in the original prefetch (which was keyed to today).
@@ -6281,6 +6431,7 @@ class DeepAnalysisEngine:
             nws_hourly_p_yes=nws_hourly_p_yes,
             multi_model_p_yes=multi_model_p_yes,
             mos_p_yes=mos_p_yes,
+            hrrr_p_yes=hrrr_p_yes,
         )
 
         # --- Step 5b1: Isotonic Recalibration ---
@@ -7438,6 +7589,26 @@ class DeepAnalysisEngine:
                 else:  # below
                     if (mos_temp - threshold) > 20 and mos_p < 0.001:
                         source_gaps.append(f"MOS(gap={mos_temp - threshold:.0f}°F above)")
+                        non_gfs_count += 1
+
+            # HRRR — 3km hourly-updating model (INDEPENDENT, non-GFS-ensemble)
+            # HRRR runs its own data assimilation at 3km resolution with radar/surface obs.
+            # Best same-day US temperature model. Count as non-GFS independent source.
+            hrrr_temp = analysis.get("hrrr_temp")
+            hrrr_p = analysis.get("hrrr_p_yes")
+            if hrrr_temp is not None and hrrr_p is not None:
+                if direction == "range" and range_low is not None and range_high is not None:
+                    gap_from_bucket = max(hrrr_temp - range_high, range_low - hrrr_temp)
+                    if gap_from_bucket > 20 and hrrr_p < 0.001:
+                        source_gaps.append(f"HRRR(gap={gap_from_bucket:.0f}°F,p={hrrr_p:.6f})")
+                        non_gfs_count += 1
+                elif direction == "above":
+                    if (threshold - hrrr_temp) > 20 and hrrr_p < 0.001:
+                        source_gaps.append(f"HRRR(gap={threshold - hrrr_temp:.0f}°F)")
+                        non_gfs_count += 1
+                else:  # below
+                    if (hrrr_temp - threshold) > 20 and hrrr_p < 0.001:
+                        source_gaps.append(f"HRRR(gap={hrrr_temp - threshold:.0f}°F above)")
                         non_gfs_count += 1
 
             # NWS CLI — Kalshi's EXACT settlement source (INDEPENDENT — official record)
