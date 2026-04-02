@@ -9701,9 +9701,18 @@ class ResolutionEngine:
         log.info("WINTER SOLDIER — DAILY LEARNING CYCLE")
         log.info(f"{'='*60}")
 
-        all_trades = self.db.get_all_resolved_trades()
-        if not all_trades:
+        all_resolved = self.db.get_all_resolved_trades()
+        if not all_resolved:
             log.info("  No resolved trades yet. Nothing to learn from.")
+            return
+
+        # Filter out void/cancelled trades — they never filled, no real outcome
+        all_trades = [t for t in all_resolved if t.get("resolved_outcome") in ("win", "loss")]
+        voids = len(all_resolved) - len(all_trades)
+        if voids > 0:
+            log.info(f"  Excluded {voids} void/unfilled trades from learning metrics")
+        if not all_trades:
+            log.info("  No filled trades with outcomes yet. Nothing to learn from.")
             return
 
         # --- Isotonic Recalibration Update ---
@@ -9711,7 +9720,8 @@ class ResolutionEngine:
         # This corrects systematic probability errors discovered from outcomes.
         self.stats.recalibrate()
 
-        recent_trades = self.db.get_recent_trades(30)
+        recent_all = self.db.get_recent_trades(30)
+        recent_trades = [t for t in recent_all if t.get("resolved_outcome") in ("win", "loss")]
         total = len(all_trades)
         wins = sum(1 for t in all_trades if t.get("resolved_outcome") == "win")
         losses = sum(1 for t in all_trades if t.get("resolved_outcome") == "loss")
