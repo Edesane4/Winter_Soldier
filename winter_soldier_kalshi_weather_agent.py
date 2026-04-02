@@ -2142,8 +2142,8 @@ class WeatherDataEngine:
         # Observations (METAR) cached 5 minutes — shorter because SPECI reports
         # can arrive any minute during rapidly changing conditions.
         self._city_forecast_cache = {}     # {city_code: {"data": dict, "fetched_at": float}}
-        self._city_forecast_cache_ttl = 600  # 10 minutes for forecasts
-        self._obs_cache_ttl = 300            # 5 minutes for observations
+        self._city_forecast_cache_ttl = 300  # 5 minutes for forecasts (was 10 — too stale for same-day locks)
+        self._obs_cache_ttl = 120            # 2 minutes for observations (was 5 — need near-real-time for locks)
 
     @property
     def _thread_session(self) -> requests.Session:
@@ -5008,9 +5008,9 @@ class DeepAnalysisEngine:
         cached = self.weather._city_forecast_cache.get(city_code)
         if cached:
             forecast_age = now - cached["fetched_at"]
-            # Forecasts are valid for 10 minutes
+            # Forecasts valid for 5 minutes, obs for 2 minutes
             if forecast_age < self.weather._city_forecast_cache_ttl:
-                # But observations need 5-minute refresh for SPECI timeliness
+                # Observations need 2-minute refresh for near-real-time lock detection
                 if forecast_age < self.weather._obs_cache_ttl:
                     return cached["data"]
                 else:
