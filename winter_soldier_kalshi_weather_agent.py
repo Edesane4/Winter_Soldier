@@ -864,7 +864,7 @@ class WinterSoldierDB:
             )
         """)
 
-        # Candidate tracking — logs every top 5 + long shot candidate
+        # Candidate tracking — logs every top 5 candidate
         # from the intelligence brief with full analysis data.
         # Retroactively graded after Kalshi settles the market.
         cursor.execute("""
@@ -935,7 +935,7 @@ class WinterSoldierDB:
         """
         Log a candidate from the intelligence brief for retroactive grading.
 
-        Called for every top 5 and long shot candidate displayed in the brief.
+        Called for every top 5 candidate displayed in the brief.
         Records the agent's projected win%, all data source inputs, lock status,
         and NO price at the time of analysis. After the market settles on Kalshi,
         grade_candidates() will come back and mark each as win/loss.
@@ -9708,7 +9708,7 @@ class WinterSoldier:
         except Exception as e:
             log.debug(f"Telegram send failed: {e}")
 
-    def _build_telegram_brief(self, top5: list, long_shots: list = None) -> str:
+    def _build_telegram_brief(self, top5: list) -> str:
         """Build a clean text summary of the intelligence brief for Telegram."""
         now_str = datetime.datetime.now(datetime.timezone.utc).strftime("%Y-%m-%d %H:%M UTC")
         lines = [f"<b>🎯 WINTER SOLDIER — {now_str}</b>", ""]
@@ -9735,24 +9735,7 @@ class WinterSoldier:
                 lines.append(f"     Win: <b>{wp:.1f}%</b>{d}  |  NO: {no_p}c  {status}")
             lines.append("")
 
-        if long_shots:
-            lines.append("<b>LONG SHOTS (65c–80c)</b>")
-            for i, c in enumerate(long_shots):
-                ticker = c.get("ticker", "???")
-                wp = c.get("projected_win_pct", 0)
-                no_p = c.get("no_price_cents", 0)
-
-                prev = self._prev_scan_results.get(ticker)
-                if prev is not None:
-                    delta = wp - prev
-                    d = f" ({'+' if delta >= 0 else ''}{delta:.1f}%)" if abs(delta) >= 0.01 else ""
-                else:
-                    d = " (NEW)"
-
-                lines.append(f"  {i+1}. <code>{ticker}</code>")
-                lines.append(f"     Win: <b>{wp:.1f}%</b>{d}  |  NO: {no_p}c")
-
-        if not top5 and not long_shots:
+        if not top5:
             lines.append("No candidates this cycle.")
 
         # Add prediction accuracy stats
@@ -10238,8 +10221,6 @@ class WinterSoldier:
             # intelligence brief always has content. These are display-only
             # (recommendation=REJECT) and won't be traded.
             # IMPORTANT: Estimate ALL fast-rejected candidates, not just top 10.
-            # Long shots (NO 65-80c) are never lockable but need weather-based
-            # win% to appear in the intelligence brief's long shot section.
             if TRADE_MODE == "striker" and fast_rejected_candidates:
                 from scipy.stats import norm as _norm
                 fast_rejected_candidates.sort(
@@ -10323,7 +10304,7 @@ class WinterSoldier:
             # We analyze 10, then take the top 5 after full analysis reranking.
 
             # Helper to re-analyze a quick-estimated candidate through full pipeline.
-            # Defined here so both top-5 brief and long shot sections can use it.
+            # Defined here so top-5 brief can use it.
             def _reanalyze_one(cand):
                 try:
                     clean_candidate = {k: v for k, v in cand.items()
@@ -10383,49 +10364,9 @@ class WinterSoldier:
             top5 = top10[:5]
 
             # --- INTELLIGENCE BRIEF: Top 5 Candidates by Agent Analysis ---
-            # Build long shot list: NO >= 65c candidates, sorted by win %
-            long_shot_pool = [a for a in analyses
-                              if a.get("projected_win_pct") is not None
-                              and 65 <= (a.get("no_price_cents", 0) or 0) <= 80]
-            long_shot_pool.sort(key=lambda x: -x.get("projected_win_pct", 0))
-            long_shots = long_shot_pool[:5]
-
-            # Deep-analyze long shot candidates that only have quick estimates
-            # so their win% reflects full weather/math analysis, not just
-            # a simplified normal distribution approximation.
-            if TRADE_MODE == "striker" and long_shots:
-                ls_quick = [ls for ls in long_shots if ls.get("quick_estimate", False)]
-                if ls_quick:
-                    log.info(f"\n  Deep-analyzing {len(ls_quick)} long shot candidates "
-                             f"for accurate win% display...")
-                    with concurrent.futures.ThreadPoolExecutor(max_workers=6) as pool:
-                        ls_futures = {pool.submit(_reanalyze_one, c): i
-                                      for i, c in enumerate(ls_quick)}
-                        ls_reanalyzed = [None] * len(ls_quick)
-                        for f in concurrent.futures.as_completed(ls_futures):
-                            idx = ls_futures[f]
-                            ls_reanalyzed[idx] = f.result()
-                    # Replace quick-estimated long shots with full analysis
-                    ls_quick_tickers = {c.get("ticker") for c in ls_quick}
-                    ls_full = [r for r in ls_reanalyzed if r is not None]
-                    long_shots = ([ls for ls in long_shots
-                                   if ls.get("ticker") not in ls_quick_tickers]
-                                  + ls_full)
-                    long_shots.sort(key=lambda x: -x.get("projected_win_pct", 0))
-                    long_shots = long_shots[:5]
-
-                    # Promote any long shots that qualified for execution during re-analysis
-                    for ls_ra in ls_full:
-                        if (ls_ra.get("recommendation") == "EXECUTE"
-                                and ls_ra.get("ticker") not in {a.get("ticker") for a in analyses
-                                                                  if a.get("recommendation") == "EXECUTE"}):
-                            analyses.append(ls_ra)
-                            log.info(f"  LONGSHOT→EXECUTE: {ls_ra.get('ticker')} promoted to execution "
-                                     f"({ls_ra.get('confidence_tier', 'LOCK')} tier, "
-                                     f"win={ls_ra.get('projected_win_pct', 0):.1f}%)")
 
             # --- LOG ALL CANDIDATES FOR RETROACTIVE GRADING ---
-            # Every top 5 and long shot candidate is saved to candidate_log
+            # Every top 5 candidate is saved to candidate_log
             # with full analysis data. After the market settles, grade_candidates()
             # compares predictions to actual outcomes — making WS smarter each day.
             for cand in (top5 or []):
@@ -10433,19 +10374,14 @@ class WinterSoldier:
                     self.db.log_candidate(cand, brief_section="top5")
                 except Exception:
                     pass
-            for cand in (long_shots or []):
-                try:
-                    self.db.log_candidate(cand, brief_section="long_shot")
-                except Exception:
-                    pass
 
-            if top5 or long_shots:
-                self._display_intelligence_brief(top5, long_shots)
+            if top5:
+                self._display_intelligence_brief(top5)
                 # Send Telegram alert with intelligence brief (throttled to every 15 minutes)
                 _now_tg = time.time()
                 if _now_tg - self._last_telegram_brief_time >= 900:  # 15 minutes
                     try:
-                        tg_msg = self._build_telegram_brief(top5, long_shots)
+                        tg_msg = self._build_telegram_brief(top5)
                         self._send_telegram(tg_msg)
                         self._last_telegram_brief_time = _now_tg
                     except Exception as e:
@@ -10868,8 +10804,8 @@ class WinterSoldier:
             except Exception as e:
                 log.debug(f"  Calibration logging failed for {city_code}: {e}")
 
-    def _display_intelligence_brief(self, top5: list, long_shots: list = None):
-        """Display the top 5 candidates + long shots in a clean terminal UI."""
+    def _display_intelligence_brief(self, top5: list):
+        """Display the top 5 candidates in a clean terminal UI."""
         IW = 68  # inner width between the two ║ characters
 
         # ANSI color codes for terminal delta display
@@ -10938,31 +10874,10 @@ class WinterSoldier:
                 log.info(L(f"  {i+1:<3} {ticker:<22} {win_pct:>7.1f}% {d}  {no_price:>4}c  {status:<12}"))
                 log.info(L(f"      {bar}"))
 
-        # ── LONG SHOTS — High NO price candidates (NO >= 65c) ──
-        if long_shots:
-            log.info(f"  ╠{'═' * IW}╣")
-            log.info(L(f"{'LONG SHOTS (NO 65c–80c)':^{IW}}"))
-            log.info(sep("─"))
-            log.info(L(f"  {'#':<3} {'Ticker':<22} {'Win %':>8} {'Δ':>6}  {'NO':>4}c"))
-            log.info(sep("─"))
-
-            for i, cand in enumerate(long_shots):
-                ticker = cand.get("ticker", "???")[:21]
-                win_pct = cand.get("projected_win_pct", 0)
-                no_price = cand.get("no_price_cents", 0)
-
-                d = delta_str(cand.get("ticker", ""), win_pct)
-
-                bar_len = int(min(win_pct, 100) / 100 * 10)
-                bar = "█" * bar_len + "░" * (10 - bar_len)
-
-                log.info(L(f"  {i+1:<3} {ticker:<22} {win_pct:>7.1f}% {d}  {no_price:>4}c"))
-                log.info(L(f"      {bar}"))
-
         log.info(f"  ╠{'═' * IW}╣")
 
-        # ── Detailed Cards (top5 + long shots) ──
-        all_cards = list(top5 or []) + list(long_shots or [])
+        # ── Detailed Cards (top5 only) ──
+        all_cards = list(top5 or [])
         # Deduplicate by ticker (a candidate could appear in both lists)
         seen_card_tickers = set()
         deduped_cards = []
