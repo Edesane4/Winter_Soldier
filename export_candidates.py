@@ -69,8 +69,15 @@ if ungraded > 0:
 
     try:
         from winter_soldier_kalshi_weather_agent import KalshiAPIClient
-        kalshi = KalshiAPIClient()
-        print("Kalshi API connected.")
+        api_key = os.getenv("KALSHI_API_KEY_ID")
+        pem_path = os.getenv("KALSHI_PRIVATE_KEY_PEM_PATH")
+        kalshi_env = os.getenv("KALSHI_ENV", "prod")
+        if not api_key or not pem_path:
+            raise ValueError(
+                "Missing KALSHI_API_KEY_ID or KALSHI_PRIVATE_KEY_PEM_PATH in .env"
+            )
+        kalshi = KalshiAPIClient(api_key, pem_path, kalshi_env)
+        print(f"Kalshi API connected (env={kalshi_env}).")
 
         today = datetime.date.today().isoformat()
         cursor.execute(
