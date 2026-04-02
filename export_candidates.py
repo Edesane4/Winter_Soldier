@@ -29,17 +29,22 @@ load_dotenv()
 
 # --- Database ---
 SCRIPT_DIR = Path(__file__).parent
-DB_PATH = SCRIPT_DIR / "data" / "winter_soldier.db"
+DB_PATH = SCRIPT_DIR / "data" / "ws_export.db"
 CSV_PATH = SCRIPT_DIR / "data" / "candidates_graded.csv"
 
-if not DB_PATH.exists():
-    # Try alternate name
-    alt = SCRIPT_DIR / "data" / "Winter_Soldier.db"
-    if alt.exists():
-        DB_PATH = alt
+# Try multiple possible names/locations
+if not DB_PATH.exists() or DB_PATH.stat().st_size < 10000:
+    candidates = [
+        SCRIPT_DIR / "data" / "Winter_Soldier.db",
+        SCRIPT_DIR / "data" / "winter_soldier_backup.db.zip",  # User's renamed original
+    ]
+    for alt in candidates:
+        if alt.exists() and alt.stat().st_size > 10000:
+            DB_PATH = alt
+            break
     else:
-        print(f"ERROR: Database not found at {DB_PATH}")
-        print(f"  Also checked: {alt}")
+        print(f"ERROR: No database with data found in {SCRIPT_DIR / 'data'}")
+        print(f"  Checked: winter_soldier.db, Winter_Soldier.db, winter_soldier_backup.db.zip")
         sys.exit(1)
 
 print(f"Database: {DB_PATH}")
@@ -64,8 +69,15 @@ if ungraded > 0:
 
     try:
         from winter_soldier_kalshi_weather_agent import KalshiAPIClient
-        kalshi = KalshiAPIClient()
-        print("Kalshi API connected.")
+        api_key = os.getenv("KALSHI_API_KEY_ID")
+        pem_path = os.getenv("KALSHI_PRIVATE_KEY_PEM_PATH")
+        kalshi_env = os.getenv("KALSHI_ENV", "prod")
+        if not api_key or not pem_path:
+            raise ValueError(
+                "Missing KALSHI_API_KEY_ID or KALSHI_PRIVATE_KEY_PEM_PATH in .env"
+            )
+        kalshi = KalshiAPIClient(api_key, pem_path, kalshi_env)
+        print(f"Kalshi API connected (env={kalshi_env}).")
 
         today = datetime.date.today().isoformat()
         cursor.execute(
@@ -91,13 +103,18 @@ if ungraded > 0:
                 status = (market.get("status") or "").lower()
                 result = market.get("result", "")
 
-                if status not in ("settled", "closed") or not result:
-                    print(f"  {ticker}: not settled yet (status={status})")
+                if status not in ("settled", "closed", "finalized") or not result:
+                    print(f"  {ticker}: not settled yet (status={status}, result={result})")
                     continue
 
+                # Debug: show raw market data for first few
+                if graded_count < 3:
+                    print(f"  DEBUG {ticker}: status={status}, result='{result}', "
+                          f"keys={[k for k in market.keys() if 'result' in k.lower() or 'settle' in k.lower()]}")
+
                 # Striker always predicts NO
-                is_no_win = result.lower() in ("no", "false", "0")
-                is_yes_win = result.lower() in ("yes", "true", "1")
+                is_no_win = result.lower() in ("no", "false", "0", "n")
+                is_yes_win = result.lower() in ("yes", "true", "1", "y")
 
                 if is_no_win:
                     outcome = "correct"

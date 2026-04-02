@@ -184,27 +184,47 @@ MAX_CONCURRENT_POSITIONS = int(os.getenv("MAX_CONCURRENT_POSITIONS", "3"))  # Ma
 #      and every forecast source confirms it won't get there.
 #
 # When triggered: deploy up to STRIKER_MAX_POSITION_PCT of bankroll per trade.
-# Since outcome is guaranteed, Kelly = irrelevant. Just size for liquidity.
-STRIKER_MAX_POSITION_PCT = float(os.getenv("STRIKER_MAX_POSITION_PCT", "1.00"))  # 100% of bankroll — outcome is guaranteed
-STRIKER_MAX_CONCURRENT = int(os.getenv("STRIKER_MAX_CONCURRENT", "10"))   # 10 simultaneous guaranteed positions
+# Even "impossible" outcomes have tail risk (station errors, data bugs). Never all-in.
+STRIKER_MAX_POSITION_PCT = float(os.getenv("STRIKER_MAX_POSITION_PCT", "0.50"))  # 50% of bankroll — even locks have tail risk
+STRIKER_MAX_CONCURRENT = int(os.getenv("STRIKER_MAX_CONCURRENT", "8"))    # 8 simultaneous positions — more lock coverage, capital shared via position caps
 STRIKER_MAX_TRADES_PER_CYCLE = int(os.getenv("STRIKER_MAX_TRADES_PER_CYCLE", "20"))  # 20 trades per scan
 STRIKER_CYCLE_MINUTES = int(os.getenv("STRIKER_CYCLE_MINUTES", "1"))      # Scan every 1 minute — speed is the edge, rate limiter handles throttling
 
+# --- MINIMUM FIRING THRESHOLD ---
+# The agent will NOT fire on any candidate below this projected win%.
+# Backtested: 99%+ went 10/10. Below 99% the losses outweigh the 1-3c wins.
+STRIKER_MIN_WIN_PCT = float(os.getenv("STRIKER_MIN_WIN_PCT", "99.0"))     # Only fire on 99%+ candidates
+
 # --- GRADUATED CONFIDENCE TIERS ---
-# Three tiers of trade confidence, each with specific position sizing and exit strategy.
-# LOCK:      Physics-proven impossible. Sweep ALL NO contracts, full balance. Sell limit 99c.
-# STRONG:    P(NO) >= 97% from 3+ corroborating sources, no contradictions. 60% balance.
-#            Sell limit = avg buy price + 10c minimum (take profit, recycle capital fast).
-# CONFIDENT: P(NO) >= 94% from 2+ corroborating sources, no contradictions. 30% balance.
-#            Sell limit = avg buy price + 8c minimum (take profit, recycle capital fast).
+# Two tiers of trade confidence. STRONG/CONFIDENT tiers DISABLED — data shows
+# 92-97% confidence loses money because 1-3c wins can't absorb 65-98c losses.
+#
+# LOCK:      Physics-proven impossible. 50% of bankroll. Sell limit 99c.
+#            Stop-loss at 60% (catastrophic backstop for station errors).
+# ELITE:     P(NO) >= 99% from 3+ corroborating sources. NOT a lock, but
+#            extremely high confidence. 15% of bankroll. Kelly-sized.
+#            Sell limit 99c. Confidence-decay stop-loss if win% drops < 95%.
+CONFIDENCE_TIER_ELITE_P_NO = float(os.getenv("CONFIDENCE_TIER_ELITE_P_NO", "0.99"))     # P(NO) >= 99%
+CONFIDENCE_TIER_ELITE_POSITION_PCT = float(os.getenv("CONFIDENCE_TIER_ELITE_PCT", "0.15"))  # 15% of bankroll
+CONFIDENCE_TIER_ELITE_MIN_SOURCES = 3   # Minimum corroborating sources for ELITE
+
+# STRONG/CONFIDENT tiers — DISABLED. Kept as config for potential future re-enablement
+# after the agent builds a longer track record proving edge at these levels.
 CONFIDENCE_TIER_STRONG_P_NO = float(os.getenv("CONFIDENCE_TIER_STRONG_P_NO", "0.97"))     # P(NO) >= 97%
 CONFIDENCE_TIER_CONFIDENT_P_NO = float(os.getenv("CONFIDENCE_TIER_CONFIDENT_P_NO", "0.94"))  # P(NO) >= 94%
-CONFIDENCE_TIER_STRONG_POSITION_PCT = float(os.getenv("CONFIDENCE_TIER_STRONG_PCT", "0.60"))  # 60% of bankroll
-CONFIDENCE_TIER_CONFIDENT_POSITION_PCT = float(os.getenv("CONFIDENCE_TIER_CONFIDENT_PCT", "0.30"))  # 30% of bankroll
-CONFIDENCE_TIER_STRONG_MIN_MARKUP_CENTS = int(os.getenv("CONFIDENCE_TIER_STRONG_MARKUP", "10"))  # Min 10c above avg buy
-CONFIDENCE_TIER_CONFIDENT_MIN_MARKUP_CENTS = int(os.getenv("CONFIDENCE_TIER_CONFIDENT_MARKUP", "8"))  # Min 8c above avg buy
-CONFIDENCE_TIER_STRONG_MIN_SOURCES = 3   # Minimum corroborating sources for STRONG
-CONFIDENCE_TIER_CONFIDENT_MIN_SOURCES = 2  # Minimum corroborating sources for CONFIDENT
+CONFIDENCE_TIER_STRONG_POSITION_PCT = float(os.getenv("CONFIDENCE_TIER_STRONG_PCT", "0.00"))  # DISABLED: 0%
+CONFIDENCE_TIER_CONFIDENT_POSITION_PCT = float(os.getenv("CONFIDENCE_TIER_CONFIDENT_PCT", "0.00"))  # DISABLED: 0%
+CONFIDENCE_TIER_STRONG_MIN_MARKUP_CENTS = int(os.getenv("CONFIDENCE_TIER_STRONG_MARKUP", "10"))
+CONFIDENCE_TIER_CONFIDENT_MIN_MARKUP_CENTS = int(os.getenv("CONFIDENCE_TIER_CONFIDENT_MARKUP", "8"))
+CONFIDENCE_TIER_STRONG_MIN_SOURCES = 3
+CONFIDENCE_TIER_CONFIDENT_MIN_SOURCES = 2
+
+# --- CONFIDENCE DECAY STOP-LOSS ---
+# When the agent holds a position and re-evaluates on the next scan cycle,
+# if the projected win% has DROPPED below these thresholds, exit the position.
+# This catches weather shifting toward the strike before a full loss occurs.
+CONFIDENCE_DECAY_SOFT_STOP_PCT = float(os.getenv("CONFIDENCE_DECAY_SOFT_PCT", "95.0"))   # Below 95%: cancel 99c sell, market-sell to exit
+CONFIDENCE_DECAY_HARD_STOP_PCT = float(os.getenv("CONFIDENCE_DECAY_HARD_PCT", "90.0"))   # Below 90%: emergency exit at any price
 
 # --- Dynamic Kelly Fraction ---
 # After building a track record, automatically scale up Kelly fraction based on win rate.
@@ -256,8 +276,8 @@ MAX_TRADES_PER_CYCLE = int(os.getenv("MAX_TRADES_PER_CYCLE", "5"))        # Max 
 # NOT independent — they're all determined by a single temperature reading.
 # If the agent bets "No" on 4 brackets and the temp lands in one of them, the loss
 # on that bracket dwarfs the combined profit from the other three.
-MAX_BRACKETS_PER_SERIES = int(os.getenv("MAX_BRACKETS_PER_SERIES", "2"))           # Max 2 brackets per series/event
-MAX_SERIES_EXPOSURE_PCT = float(os.getenv("MAX_SERIES_EXPOSURE_PCT", "0.35"))      # Max 35% of bankroll in one series
+MAX_BRACKETS_PER_SERIES = int(os.getenv("MAX_BRACKETS_PER_SERIES", "3"))           # Max 3 brackets per series — allow multiple 99%+ bets in same city (each ticker still limited to 1 wager)
+MAX_SERIES_EXPOSURE_PCT = float(os.getenv("MAX_SERIES_EXPOSURE_PCT", "0.20"))      # Max 20% of bankroll in one series
 
 # --- Stop-Loss for Non-Lock Trades ---
 # LOCK trades are mathematically guaranteed — no stop needed.
@@ -266,8 +286,8 @@ MAX_SERIES_EXPOSURE_PCT = float(os.getenv("MAX_SERIES_EXPOSURE_PCT", "0.35"))   
 # losses before a small edge trade turns into a portfolio-damaging loss.
 # Stop-loss triggers when our NO position has lost X% of its cost basis.
 STOP_LOSS_ENABLED = os.getenv("STOP_LOSS_ENABLED", "1") == "1"                     # Enable stop-loss (default ON)
-STOP_LOSS_PCT = float(os.getenv("STOP_LOSS_PCT", "25.0"))                          # Sell if position down 25%+
-STOP_LOSS_LOCK_EXEMPT = os.getenv("STOP_LOSS_LOCK_EXEMPT", "1") == "1"             # Exempt LOCK tier (default YES)
+STOP_LOSS_PCT = float(os.getenv("STOP_LOSS_PCT", "40.0"))                          # Sell if position down 40%+ (ELITE tier)
+STOP_LOSS_LOCK_EXEMPT = os.getenv("STOP_LOSS_LOCK_EXEMPT", "0") == "1"             # LOCKs now have stop-loss too (60% catastrophic stop)
 
 # --- Time-Gated Confidence (Forecast Uncertainty Decay) ---
 # NWS forecast error at different horizons for 2°F temperature buckets:
@@ -280,6 +300,12 @@ STOP_LOSS_LOCK_EXEMPT = os.getenv("STOP_LOSS_LOCK_EXEMPT", "1") == "1"          
 # Only LOCK tiers (physics-proven) can fire at any time horizon.
 STRONG_MAX_HOURS_TO_SETTLEMENT = float(os.getenv("STRONG_MAX_HOURS", "8.0"))       # STRONG: max 8hrs to settlement
 CONFIDENT_MAX_HOURS_TO_SETTLEMENT = float(os.getenv("CONFIDENT_MAX_HOURS", "6.0")) # CONFIDENT: max 6hrs to settlement
+# Hours-to-peak/min gate: reject ANY trade (including LOCKs) if the expected
+# high/low won't occur for this many hours. E.g., betting on Denver's low at
+# 9am EST when the low won't hit until midnight MDT = 15 hours of error room.
+# Physics calculations degrade over longer horizons (heating/cooling rates are
+# averages, not guarantees). 8 hours is the maximum where physics stay reliable.
+MAX_HOURS_TO_PEAK_MIN = float(os.getenv("MAX_HOURS_TO_PEAK_MIN", "8.0"))          # Don't bet if peak/min is 8+ hours away
 # Same-day requirement: STRONG/CONFIDENT only fire on same-day markets
 # where observed temperatures exist to anchor the forecast.
 REQUIRE_SAME_DAY_FOR_TIERS = os.getenv("REQUIRE_SAME_DAY_FOR_TIERS", "1") == "1"  # Default ON
@@ -2047,9 +2073,10 @@ class WeatherDataEngine:
         # Thread-local sessions for concurrent API calls (requests.Session is NOT thread-safe)
         self._thread_local = threading.local()
         # Cross-cycle ensemble cache: {city_code: {"data": ..., "fetched_at": timestamp}}
-        # GFS ensemble updates every 6h, so cache for 2h to avoid burning rate limit.
+        # GFS ensemble updates every 6h, but same-day markets need fresher data.
+        # 30 minutes balances freshness vs rate limit (ensemble API is strict: 10/min).
         self._ensemble_cache = {}
-        self._ensemble_cache_ttl = 7200  # 2 hours in seconds
+        self._ensemble_cache_ttl = 1800  # 30 minutes in seconds (was 2h — too stale for same-day)
 
         # Cross-cycle city forecast cache: avoids redundant NWS/VC/multi-model calls.
         # NWS forecasts update every 1-2 hours. Cache for 10 minutes to reduce
@@ -4980,6 +5007,24 @@ class DeepAnalysisEngine:
         # Price-band filtering already done in _evaluate_market():
         # NO < 6c (market agrees, no edge) are excluded at scan time.
 
+        # --- HOURS-TO-PEAK/MIN early rejection ---
+        # Don't waste API calls analyzing markets where the expected extreme
+        # is 8+ hours away. Physics degrade over long horizons.
+        if target_date_str == today_str and city_code:
+            _cur_hour = get_city_local_hour(city_code)
+            if metric == "high" or direction == "above":
+                _peak = _sun_aware_peak_hour(city_code, {})
+                _h_to_ext = max(0, _peak - _cur_hour)
+            elif metric == "low" or direction == "below":
+                _min_h = _sun_aware_min_cooling_hour(city_code, {})
+                _h_to_ext = _sun_aware_cooling_hours(_cur_hour, _min_h, {})
+            else:
+                _h_to_ext = 0
+            if _h_to_ext > MAX_HOURS_TO_PEAK_MIN:
+                log.debug(f"  Prescreen reject {candidate.get('ticker')}: "
+                          f"{'high' if metric == 'high' else 'low'} is {_h_to_ext:.0f}h away")
+                return None
+
         nws_result = city_forecasts.get("nws")
         hourly_result = city_forecasts.get("hourly")
         obs_result = city_forecasts.get("observations")
@@ -6367,6 +6412,69 @@ class DeepAnalysisEngine:
             return analysis
 
         # ═══════════════════════════════════════════════════════════════
+        # HOURS-TO-PEAK/MIN GATE
+        #
+        # Reject ANY trade if the expected temperature extreme is too far
+        # away. Physics calculations degrade over longer horizons:
+        #   - Heating/cooling rates are averages, not guarantees
+        #   - Cold fronts, storms, and wind shifts can arrive unexpectedly
+        #   - Forecasts 8+ hours out have 3-6°F error margins
+        #
+        # Example: Denver low bet at 9am EST → low won't hit until ~midnight
+        # MDT (15 hours away). Way too much room for a cold front to arrive,
+        # cloud cover to change, or wind patterns to shift.
+        #
+        # OBSERVED locks with hours_left=0 (event already happened) pass
+        # through since they're based on recorded data, not projection.
+        # ═══════════════════════════════════════════════════════════════
+        if target_date_str == today_str and city_code:
+            current_hour = get_city_local_hour(city_code)
+            _extreme_label = "peak"
+            _extreme_hour = 0
+
+            if metric == "high" or direction == "above":
+                _extreme_hour = _sun_aware_peak_hour(city_code, analysis)
+                hours_to_extreme = max(0, _extreme_hour - current_hour)
+                _extreme_label = "peak"
+            elif metric == "low" or direction == "below":
+                _extreme_hour = _sun_aware_min_cooling_hour(city_code, analysis)
+                hours_to_extreme = _sun_aware_cooling_hours(current_hour, _extreme_hour, analysis)
+                _extreme_label = "min"
+            elif direction == "range":
+                # Bucket markets: check whichever extreme matters
+                # HIGH-side bucket: depends on peak; LOW-side: depends on min
+                # Use the LONGER of the two — if either is too far, reject
+                peak_h = _sun_aware_peak_hour(city_code, analysis)
+                min_h = _sun_aware_min_cooling_hour(city_code, analysis)
+                h_to_peak = max(0, peak_h - current_hour)
+                h_to_min = _sun_aware_cooling_hours(current_hour, min_h, analysis)
+                if h_to_peak >= h_to_min:
+                    hours_to_extreme = h_to_peak
+                    _extreme_label = "peak"
+                    _extreme_hour = peak_h
+                else:
+                    hours_to_extreme = h_to_min
+                    _extreme_label = "min"
+                    _extreme_hour = min_h
+            else:
+                hours_to_extreme = 0
+
+            if hours_to_extreme > MAX_HOURS_TO_PEAK_MIN:
+                analysis["rejection_reason"] = (
+                    f"HOURS-TO-EXTREME GATE: Expected {_extreme_label} "
+                    f"is {hours_to_extreme:.0f}h away (max {MAX_HOURS_TO_PEAK_MIN:.0f}h). "
+                    f"City={city_code}, local_hour={current_hour}, "
+                    f"{_extreme_label}_hour={_extreme_hour}. "
+                    f"Too much forecast uncertainty — standing down."
+                )
+                log.info(f"  {analysis['rejection_reason']}")
+                return analysis
+
+            if hours_to_extreme > 0:
+                log.info(f"  Hours to {_extreme_label}: "
+                         f"{hours_to_extreme:.0f}h (within {MAX_HOURS_TO_PEAK_MIN:.0f}h gate)")
+
+        # ═══════════════════════════════════════════════════════════════
         # LOCK TYPE 1: OBSERVED LOCK
         # HIGH: Station recorded today's max far below strike. Temp dropping.
         # LOW:  Station recorded today's min far above strike. Temp rising.
@@ -6973,16 +7081,31 @@ class DeepAnalysisEngine:
         # If no lock was detected, the trade is rejected. Period.
         # ═══════════════════════════════════════════════════════════════
         if lock_type is None:
-            # No physics lock detected. STRIKER mode ONLY fires on guaranteed
-            # locks (OBSERVED, PHYSICS, SETTLEMENT). No probability bets.
+            # No physics lock detected. Check if candidate qualifies for ELITE tier:
+            # P(NO) >= 99% from 3+ corroborating sources. NOT guaranteed, but
+            # backtested at 100% accuracy over 10 trades. Sized conservatively (15%).
             model_p_no = 1.0 - model_p_yes
-            analysis["rejection_reason"] = (
-                f"STRIKER: No lock detected. "
-                f"P(YES)={model_p_yes:.2%}, P(NO)={model_p_no:.2%}, "
-                f"observed_max={observed_max}, "
-                f"threshold={threshold}°F. Only LOCKS fire — standing down."
-            )
-            return analysis
+            projected_win_pct = model_p_no * 100.0
+
+            if (projected_win_pct >= STRIKER_MIN_WIN_PCT
+                    and model_p_no >= CONFIDENCE_TIER_ELITE_P_NO):
+                # ELITE tier candidate — high confidence, not a lock
+                lock_type = "ELITE"
+                lock_reason = (
+                    f"ELITE TIER: P(NO)={model_p_no:.4%}, projected win={projected_win_pct:.1f}%. "
+                    f"No physics lock, but 99%+ confidence from model consensus. "
+                    f"Sized at {CONFIDENCE_TIER_ELITE_POSITION_PCT:.0%} of bankroll with confidence-decay stop."
+                )
+                log.info(f"  ELITE TIER: {lock_reason}")
+            else:
+                analysis["rejection_reason"] = (
+                    f"STRIKER: No lock detected, win%={projected_win_pct:.1f}% below "
+                    f"{STRIKER_MIN_WIN_PCT}% threshold. "
+                    f"P(YES)={model_p_yes:.2%}, P(NO)={model_p_no:.2%}, "
+                    f"observed_max={observed_max}, "
+                    f"threshold={threshold}°F. Standing down."
+                )
+                return analysis
 
         # ═══════════════════════════════════════════════════════════════
         # LOCK CANDIDATE DETECTED — Run verification gauntlet before
@@ -7018,18 +7141,25 @@ class DeepAnalysisEngine:
         analysis["recommendation"] = "EXECUTE"
         analysis["trade_side"] = "no"
 
-        # Position sizing by lock type:
-        #   OBSERVED/PHYSICS: 75% of balance — physically impossible, time has passed
+        # Position sizing by lock/tier type:
+        #   OBSERVED/PHYSICS: 50% of balance — physically impossible, time has passed
         #   SETTLEMENT:       25% of balance — all sources unanimous but no physics proof
-        # All locks are 100% projected win. All sell at 99c. No exceptions.
+        #   ELITE:            15% of balance — 99%+ model consensus, NOT a lock
+        # LOCKs are 100% projected win. ELITE uses actual projected win%.
         if lock_type in ("OBSERVED", "PHYSICS"):
-            analysis["striker_max_pct"] = 0.75
+            analysis["striker_max_pct"] = STRIKER_MAX_POSITION_PCT  # 0.50
             analysis["projected_win_pct"] = 100.0
             analysis["confidence_tier"] = "LOCK"
         elif lock_type == "SETTLEMENT":
             analysis["striker_max_pct"] = 0.25
             analysis["projected_win_pct"] = 100.0
             analysis["confidence_tier"] = "LOCK"
+        elif lock_type == "ELITE":
+            analysis["striker_max_pct"] = CONFIDENCE_TIER_ELITE_POSITION_PCT  # 0.15
+            # Keep the actual projected win% (set earlier), don't override to 100
+            if "projected_win_pct" not in analysis or analysis.get("projected_win_pct", 0) < STRIKER_MIN_WIN_PCT:
+                analysis["projected_win_pct"] = (1.0 - model_p_yes) * 100.0
+            analysis["confidence_tier"] = "ELITE"
         else:
             # Should never reach here — all lock types covered above
             analysis["striker_max_pct"] = 0.25
@@ -7989,6 +8119,28 @@ class TradeExecutor:
             log.error("  ABORT: Account balance is zero!")
             return None
 
+        # --- ONE-WAGER-PER-MARKET: No duplicate bets on the same ticker ---
+        # Check if we already have an active position or pending order on this ticker.
+        # This prevents the agent from betting on the same market multiple times across
+        # scan cycles (e.g., NYC temp B34.5 should only be wagered on ONCE).
+        try:
+            existing = self.db.execute(
+                """SELECT id, status, side, contracts, price_cents
+                   FROM trades
+                   WHERE ticker = ? AND status IN ('placed', 'active', 'resting', 'open')
+                   LIMIT 1""",
+                (ticker,)
+            ).fetchone()
+            if existing:
+                log.info(
+                    f"  DUPLICATE BLOCKED: Already have position on {ticker} "
+                    f"(trade #{existing[0]}, status={existing[1]}, {existing[3]} contracts @ {existing[4]}c). "
+                    f"One wager per market — standing down."
+                )
+                return None
+        except Exception as e:
+            log.debug(f"  Duplicate ticker check failed (non-blocking): {e}")
+
         # --- RE-VALIDATE LOCK AT EXECUTION TIME ---
         # TOCTOU defense: the lock was validated during analysis (potentially 30-60s ago).
         # Weather can change between analysis and execution. Re-check the critical data
@@ -8228,9 +8380,11 @@ class TradeExecutor:
 
         # --- Sweep every level, cheapest first (biggest margin) ---
         # Only buy NO at 65c-98c. Below 65c = market too uncertain. Above 98c = no room for 99c sell.
-        # Capital efficiency: skip levels with <2% return-on-capital (e.g., 98c NO = 2c profit = 2%).
-        # That capital earns 10x more deployed elsewhere at 90c NO (10c profit = 11%).
-        MIN_ROC_PCT = 2.0  # Minimum return-on-capital per contract to be worth deploying
+        # Capital efficiency: skip levels where margin is too thin to justify capital lockup.
+        # LOCKs use lower threshold (1.5%) since outcome is guaranteed.
+        # ELITE uses higher threshold (2.5%) since outcome is probabilistic.
+        confidence_tier = analysis.get("confidence_tier", "LOCK")
+        MIN_ROC_PCT = 1.5 if confidence_tier == "LOCK" else 2.5
         for price_cents, qty_available in sorted(no_levels, key=lambda x: x[0]):
             if remaining_budget_cents <= 0:
                 log.info("  Position cap reached — stopping sweep")
@@ -8543,6 +8697,11 @@ class TradeExecutor:
                 "striker_lock_type": analysis.get("striker_lock_type"),
                 "striker_lock_reason": analysis.get("striker_lock_reason"),
                 "projected_win_pct": analysis.get("projected_win_pct"),
+                "metric": analysis.get("metric"),
+                "direction": analysis.get("direction"),
+                "threshold": analysis.get("threshold"),
+                "target_date": analysis.get("target_date"),
+                "entry_model_p_yes": analysis.get("model_p_yes"),
             }),
         })
         log.info(f"  Trade logged to DB with ID: {trade_id}")
@@ -9286,7 +9445,7 @@ class BurstScanScheduler:
     """
 
     # Burst window configuration: 5 min before to 10 min after each update
-    BURST_LEAD_MINUTES = 5
+    BURST_LEAD_MINUTES = 7  # 7min lead catches early data releases before other traders
     BURST_TRAIL_MINUTES = 10
 
     # All known update times in Eastern Time (hour, minute)
@@ -9381,6 +9540,8 @@ class BurstScanScheduler:
         (2, 30, "Overnight Low-Temp Pre-Position (PST cities)", "critical"),
         (3, 0, "Overnight Low-Temp Pre-Position (PST cities)", "critical"),
         (3, 30, "Overnight Low-Temp Pre-Position (PST cities)", "critical"),
+        (4, 0, "Overnight Low-Temp Pre-Position (late PST cities)", "critical"),
+        (4, 30, "Overnight Low-Temp Pre-Position (late PST cities)", "high"),
     ]
 
     # Burst scan interval during active windows (seconds)
@@ -9917,6 +10078,187 @@ class WinterSoldier:
 
         return fast_track
 
+    def _check_confidence_decay(self) -> List[Dict]:
+        """
+        Re-evaluate held ELITE positions with fresh weather data.
+
+        ELITE tier trades are NOT physics locks — they're high-confidence
+        model consensus bets. If fresh weather data shows the model's
+        P(NO) has decayed below thresholds, exit the position:
+
+          >= 95%: HOLD — still strong
+          < 95%: SOFT STOP — cancel limit sell, market-sell to exit
+          < 90%: HARD STOP — emergency exit at any price
+
+        LOCK trades (OBSERVED/PHYSICS/SETTLEMENT) are exempt — they are
+        physically guaranteed and don't decay.
+
+        Returns:
+            List of trades that were exited due to confidence decay.
+        """
+        pending = self.db.get_pending_trades()
+        if not pending:
+            return []
+
+        exited = []
+
+        for trade in pending:
+            ticker = trade["ticker"]
+            city_code = trade.get("city")
+
+            # Parse notes to get confidence tier and market parameters
+            try:
+                notes = json.loads(trade.get("notes", "{}"))
+            except (json.JSONDecodeError, TypeError):
+                notes = {}
+
+            confidence_tier = notes.get("confidence_tier", "LOCK")
+
+            # Only check ELITE positions — LOCKs are guaranteed
+            if confidence_tier != "ELITE":
+                continue
+
+            metric = notes.get("metric")
+            direction = notes.get("direction")
+            threshold = notes.get("threshold")
+            target_date = notes.get("target_date")
+
+            if not all([city_code, metric, direction, threshold, target_date]):
+                log.debug(f"  Confidence decay skip {ticker}: missing trade metadata")
+                continue
+
+            # Only check same-day positions
+            today_str = datetime.date.today().isoformat()
+            if target_date != today_str:
+                continue
+
+            # Re-fetch weather data and compute fresh P(NO)
+            try:
+                # Get fresh forecasts for this city
+                city_forecasts = self.weather.get_all_forecasts(city_code)
+                if not city_forecasts:
+                    log.debug(f"  Confidence decay skip {ticker}: no fresh forecasts")
+                    continue
+
+                # Re-compute multi-model P(YES) with fresh data
+                fresh_p_yes = self.stats.p_yes_from_forecast(
+                    city_forecasts, metric, direction, float(threshold)
+                )
+                if fresh_p_yes is None:
+                    continue
+
+                fresh_p_no = 1.0 - fresh_p_yes
+                fresh_win_pct = fresh_p_no * 100.0
+                entry_win_pct = notes.get("projected_win_pct", 99.0)
+
+                log.info(f"  CONFIDENCE CHECK {ticker}: entry={entry_win_pct:.1f}% → "
+                         f"current={fresh_win_pct:.1f}%")
+
+                # Still above soft threshold — hold
+                if fresh_win_pct >= CONFIDENCE_DECAY_SOFT_STOP_PCT:
+                    continue
+
+                # Below threshold — exit
+                is_hard = fresh_win_pct < CONFIDENCE_DECAY_HARD_STOP_PCT
+                stop_type = "HARD" if is_hard else "SOFT"
+
+                log.warning(f"\n{'!'*60}")
+                log.warning(f"CONFIDENCE DECAY {stop_type} STOP: {ticker}")
+                log.warning(f"  Entry win%: {entry_win_pct:.1f}% → Current: {fresh_win_pct:.1f}%")
+                log.warning(f"  Threshold: {'<90% HARD' if is_hard else '<95% SOFT'}")
+                log.warning(f"  Fresh P(YES)={fresh_p_yes:.4%}, P(NO)={fresh_p_no:.4%}")
+
+                contracts = trade.get("contracts") or 0
+                cost_cents = trade.get("total_cost_cents") or 0
+
+                if contracts <= 0:
+                    continue
+
+                # Cancel existing limit sell
+                try:
+                    limit_sell_id = notes.get("limit_sell_order_id")
+                    if limit_sell_id:
+                        self.kalshi.cancel_order(limit_sell_id)
+                        log.info(f"  Cancelled limit sell order {limit_sell_id}")
+                except Exception as e:
+                    log.debug(f"  Could not cancel limit sell: {e}")
+
+                # Get current NO price for market sell
+                market = self.kalshi.get_market(ticker)
+                status = market.get("status", "").lower()
+                if status in ("settled", "closed", "finalized"):
+                    continue  # Will be resolved by check_pending_trades
+
+                current_no_price = market.get("no_bid", 0) or 0
+                if current_no_price <= 0:
+                    yes_ask = market.get("yes_ask", 0)
+                    if yes_ask and yes_ask > 0:
+                        current_no_price = 100 - yes_ask
+                if current_no_price <= 0:
+                    current_no_price = 50  # Fallback — aggressive exit
+
+                # For HARD stop, sell more aggressively (5c below bid vs 2c)
+                price_discount = 5 if is_hard else 2
+                sell_price = max(current_no_price - price_discount, 1)
+
+                try:
+                    sell_response = self.kalshi.create_order(
+                        ticker=ticker,
+                        side=trade.get("side", "no"),
+                        action="sell",
+                        order_type="limit",
+                        count=contracts,
+                        price_cents=sell_price,
+                        client_order_id=str(uuid.uuid4()),
+                    )
+
+                    est_payout = sell_price * contracts
+                    est_return = ((est_payout - cost_cents) / cost_cents * 100) if cost_cents > 0 else -100
+
+                    self.db.update_trade(trade["id"], {
+                        "status": "resolved",
+                        "resolved_outcome": "loss" if est_return < 0 else "win",
+                        "payout_cents": est_payout,
+                        "realized_return_pct": est_return,
+                    })
+
+                    exited.append({
+                        **trade,
+                        "resolved_outcome": "loss" if est_return < 0 else "win",
+                        "payout_cents": est_payout,
+                        "realized_return_pct": est_return,
+                        "stop_loss_reason": (
+                            f"CONFIDENCE DECAY {stop_type}: win% dropped from "
+                            f"{entry_win_pct:.1f}% to {fresh_win_pct:.1f}%"
+                        ),
+                    })
+
+                    log.warning(f"  EXIT EXECUTED: Sold {contracts}x @ {sell_price}c "
+                                f"(est return: {est_return:+.1f}%)")
+                    log.warning(f"{'!'*60}")
+
+                    # Telegram alert
+                    try:
+                        _send_telegram_alert(
+                            f"<b>\u26a0\ufe0f CONFIDENCE DECAY EXIT</b>\n\n"
+                            f"<b>Ticker:</b> <code>{ticker}</code>\n"
+                            f"<b>Type:</b> {stop_type} STOP\n"
+                            f"<b>Entry Win%:</b> {entry_win_pct:.1f}%\n"
+                            f"<b>Current Win%:</b> {fresh_win_pct:.1f}%\n"
+                            f"<b>Sell Price:</b> {sell_price}c\n"
+                            f"<b>Est Return:</b> {est_return:+.1f}%"
+                        )
+                    except Exception:
+                        pass
+
+                except Exception as e:
+                    log.error(f"  CONFIDENCE DECAY SELL FAILED for {ticker}: {e}")
+
+            except Exception as e:
+                log.debug(f"  Confidence decay check failed for {ticker}: {e}")
+
+        return exited
+
     def run_daily_cycle(self):
         """
         Execute one complete daily trading cycle.
@@ -9959,10 +10301,19 @@ class WinterSoldier:
 
             # --- Phase 1b: Stop-Loss Check ---
             # After resolution, check remaining open positions for stop-loss triggers.
-            # Only applies to STRONG/CONFIDENT tiers — LOCK trades are exempt.
             stopped = self.resolver.check_stop_losses()
             if stopped:
                 resolved.extend(stopped)
+
+            # --- Phase 1c: Confidence Decay Check ---
+            # Re-evaluate ELITE tier positions with fresh weather data.
+            # If model consensus drops below 95%, exit the position.
+            try:
+                decayed = self._check_confidence_decay()
+                if decayed:
+                    resolved.extend(decayed)
+            except Exception as e:
+                log.debug(f"  Confidence decay check failed: {e}")
 
             if resolved:
                 for r in resolved:
