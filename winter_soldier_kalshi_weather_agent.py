@@ -268,6 +268,7 @@ MIN_HOURS_TO_RESOLUTION = float(os.getenv("MIN_HOURS_TO_RESOLUTION", "2.0"))  # 
 
 # --- Circuit Breaker ---
 DAILY_LOSS_LIMIT_PCT = float(os.getenv("DAILY_LOSS_LIMIT_PCT", "15.0"))   # Stop trading if daily loss > 15%
+CIRCUIT_BREAKER_MIN_LOSSES = int(os.getenv("CIRCUIT_BREAKER_MIN_LOSSES", "2"))  # Require 2+ losses before tripping — one early loss shouldn't kill the day
 MAX_TRADES_PER_CYCLE = int(os.getenv("MAX_TRADES_PER_CYCLE", "5"))        # Max trades per scan cycle
 
 # --- Per-Series Concentration Limits ---
@@ -568,6 +569,11 @@ class APIRateLimiter:
 
 # Global rate limiter instance
 _rate_limiter = APIRateLimiter()
+
+# Module-level trade execution lock: prevents concurrent scan cycles from
+# both passing the duplicate-ticker check and placing orders simultaneously.
+# The check-then-execute sequence must be atomic per ticker.
+_trade_execution_lock = threading.Lock()
 
 
 # ============================================================================
@@ -8121,25 +8127,26 @@ class TradeExecutor:
 
         # --- ONE-WAGER-PER-MARKET: No duplicate bets on the same ticker ---
         # Check if we already have an active position or pending order on this ticker.
-        # This prevents the agent from betting on the same market multiple times across
-        # scan cycles (e.g., NYC temp B34.5 should only be wagered on ONCE).
-        try:
-            existing = self.db.execute(
-                """SELECT id, status, side, contracts, price_cents
-                   FROM trades
-                   WHERE ticker = ? AND status IN ('placed', 'active', 'resting', 'open')
-                   LIMIT 1""",
-                (ticker,)
-            ).fetchone()
-            if existing:
-                log.info(
-                    f"  DUPLICATE BLOCKED: Already have position on {ticker} "
-                    f"(trade #{existing[0]}, status={existing[1]}, {existing[3]} contracts @ {existing[4]}c). "
-                    f"One wager per market — standing down."
-                )
-                return None
-        except Exception as e:
-            log.debug(f"  Duplicate ticker check failed (non-blocking): {e}")
+        # Uses module-level lock to make check-then-execute atomic across concurrent
+        # scan cycles (prevents two cycles from both passing the check simultaneously).
+        with _trade_execution_lock:
+            try:
+                existing = self.db.execute(
+                    """SELECT id, status, side, contracts, price_cents
+                       FROM trades
+                       WHERE ticker = ? AND status IN ('placed', 'active', 'resting', 'open')
+                       LIMIT 1""",
+                    (ticker,)
+                ).fetchone()
+                if existing:
+                    log.info(
+                        f"  DUPLICATE BLOCKED: Already have position on {ticker} "
+                        f"(trade #{existing[0]}, status={existing[1]}, {existing[3]} contracts @ {existing[4]}c). "
+                        f"One wager per market — standing down."
+                    )
+                    return None
+            except Exception as e:
+                log.debug(f"  Duplicate ticker check failed (non-blocking): {e}")
 
         # --- RE-VALIDATE LOCK AT EXECUTION TIME ---
         # TOCTOU defense: the lock was validated during analysis (potentially 30-60s ago).
@@ -8586,16 +8593,47 @@ class TradeExecutor:
         expiration_ts = int(time.time()) + 3600  # 1 hour from now
 
         try:
-            order_response = self.kalshi.create_order(
-                ticker=ticker,
-                side=side,
-                action="buy",
-                order_type="limit",
-                count=contracts,
-                price_cents=price_cents,
-                client_order_id=client_order_id,
-                expiration_ts=expiration_ts,
-            )
+            # Retry transient API failures (429/503/timeout) up to 3 times.
+            # A lock or ELITE candidate is too valuable to lose to a network blip.
+            order_response = None
+            _max_retries = 3
+            for _attempt in range(_max_retries):
+                try:
+                    order_response = self.kalshi.create_order(
+                        ticker=ticker,
+                        side=side,
+                        action="buy",
+                        order_type="limit",
+                        count=contracts,
+                        price_cents=price_cents,
+                        client_order_id=client_order_id,
+                        expiration_ts=expiration_ts,
+                    )
+                    break  # Success
+                except (ConnectionError, TimeoutError, OSError) as _retry_err:
+                    if _attempt < _max_retries - 1:
+                        _delay = 2 ** (_attempt + 1)  # 2s, 4s
+                        log.warning(f"  Order attempt {_attempt+1} failed ({_retry_err}), "
+                                    f"retrying in {_delay}s...")
+                        time.sleep(_delay)
+                    else:
+                        raise  # Final attempt failed — propagate to outer handler
+                except Exception as _api_err:
+                    # Check for retryable HTTP status codes in the error message
+                    err_str = str(_api_err)
+                    if any(code in err_str for code in ("429", "503", "502", "504")):
+                        if _attempt < _max_retries - 1:
+                            _delay = 2 ** (_attempt + 1)
+                            log.warning(f"  Order attempt {_attempt+1}: {err_str[:100]}, "
+                                        f"retrying in {_delay}s...")
+                            time.sleep(_delay)
+                        else:
+                            raise
+                    else:
+                        raise  # Non-retryable error (400, 401, etc.)
+
+            if order_response is None:
+                raise RuntimeError("Order placement returned None after all retries")
 
             order_id = order_response.get("order", {}).get("order_id",
                        order_response.get("order_id"))
@@ -9780,6 +9818,12 @@ class WinterSoldier:
         )
         self.burst_scheduler = BurstScanScheduler()
 
+        # Trade execution lock: prevents concurrent scan cycles from placing
+        # duplicate trades on the same ticker. The DB check + API order must
+        # be atomic — without this lock, two cycles could both pass the
+        # duplicate check and both place orders before either writes to DB.
+        self._trade_lock = threading.Lock()
+
         # === BLACKLIST: Load persistent ticker blacklist ===
         self.blacklist_path = SCRIPT_DIR / "blacklist.json"
         self.blacklist = self._load_blacklist()
@@ -10325,12 +10369,20 @@ class WinterSoldier:
                     self.db.update_daily_pnl(
                         datetime.date.today().isoformat(), pnl_cents, pnl_pct
                     )
-                    # Check if we should trip the circuit breaker
+                    # Check if we should trip the circuit breaker.
+                    # Require CIRCUIT_BREAKER_MIN_LOSSES (default 2) before tripping.
+                    # One early loss shouldn't kill an otherwise profitable day.
                     updated_pnl = self.db.get_daily_pnl()
-                    if updated_pnl.get("daily_pnl_pct", 0) < -DAILY_LOSS_LIMIT_PCT:
+                    daily_losses_today = sum(
+                        1 for _r in resolved
+                        if _r.get("resolved_outcome") == "loss"
+                    )
+                    if (updated_pnl.get("daily_pnl_pct", 0) < -DAILY_LOSS_LIMIT_PCT
+                            and daily_losses_today >= CIRCUIT_BREAKER_MIN_LOSSES):
                         log.warning(f"  CIRCUIT BREAKER TRIPPING — Daily loss "
                                     f"{updated_pnl['daily_pnl_pct']:.1f}% exceeds "
-                                    f"-{DAILY_LOSS_LIMIT_PCT}% limit")
+                                    f"-{DAILY_LOSS_LIMIT_PCT}% limit "
+                                    f"({daily_losses_today} losses today)")
                         self.db.update_daily_pnl(
                             datetime.date.today().isoformat(), 0, 0.0, 0, True
                         )
@@ -10725,6 +10777,20 @@ class WinterSoldier:
                     self.db.log_candidate(cand, brief_section="top5")
                 except Exception:
                     pass
+
+            # Log ALL 99%+ candidates (not just top 5) for grading and learning.
+            # Without this, candidates ranked 6-10 that were 99%+ would never get
+            # graded against actual Kalshi results, creating a blind spot in the
+            # learning system. The dedup logic in log_candidate() prevents double-logging
+            # candidates already logged as top5 above.
+            top5_tickers = {c.get("ticker") for c in (top5 or [])}
+            for cand in brief_candidates:
+                if cand.get("projected_win_pct", 0) >= STRIKER_MIN_WIN_PCT:
+                    if cand.get("ticker") not in top5_tickers:
+                        try:
+                            self.db.log_candidate(cand, brief_section="high_confidence")
+                        except Exception:
+                            pass
 
             if top5:
                 self._display_intelligence_brief(top5)
