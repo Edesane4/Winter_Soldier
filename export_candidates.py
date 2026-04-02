@@ -32,14 +32,19 @@ SCRIPT_DIR = Path(__file__).parent
 DB_PATH = SCRIPT_DIR / "data" / "winter_soldier.db"
 CSV_PATH = SCRIPT_DIR / "data" / "candidates_graded.csv"
 
-if not DB_PATH.exists():
-    # Try alternate name
-    alt = SCRIPT_DIR / "data" / "Winter_Soldier.db"
-    if alt.exists():
-        DB_PATH = alt
+# Try multiple possible names/locations
+if not DB_PATH.exists() or DB_PATH.stat().st_size < 10000:
+    candidates = [
+        SCRIPT_DIR / "data" / "Winter_Soldier.db",
+        SCRIPT_DIR / "data" / "winter_soldier_backup.db.zip",  # User's renamed original
+    ]
+    for alt in candidates:
+        if alt.exists() and alt.stat().st_size > 10000:
+            DB_PATH = alt
+            break
     else:
-        print(f"ERROR: Database not found at {DB_PATH}")
-        print(f"  Also checked: {alt}")
+        print(f"ERROR: No database with data found in {SCRIPT_DIR / 'data'}")
+        print(f"  Checked: winter_soldier.db, Winter_Soldier.db, winter_soldier_backup.db.zip")
         sys.exit(1)
 
 print(f"Database: {DB_PATH}")
