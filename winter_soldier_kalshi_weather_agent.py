@@ -300,6 +300,12 @@ STOP_LOSS_LOCK_EXEMPT = os.getenv("STOP_LOSS_LOCK_EXEMPT", "0") == "1"          
 # Only LOCK tiers (physics-proven) can fire at any time horizon.
 STRONG_MAX_HOURS_TO_SETTLEMENT = float(os.getenv("STRONG_MAX_HOURS", "8.0"))       # STRONG: max 8hrs to settlement
 CONFIDENT_MAX_HOURS_TO_SETTLEMENT = float(os.getenv("CONFIDENT_MAX_HOURS", "6.0")) # CONFIDENT: max 6hrs to settlement
+# Hours-to-peak/min gate: reject ANY trade (including LOCKs) if the expected
+# high/low won't occur for this many hours. E.g., betting on Denver's low at
+# 9am EST when the low won't hit until midnight MDT = 15 hours of error room.
+# Physics calculations degrade over longer horizons (heating/cooling rates are
+# averages, not guarantees). 8 hours is the maximum where physics stay reliable.
+MAX_HOURS_TO_PEAK_MIN = float(os.getenv("MAX_HOURS_TO_PEAK_MIN", "8.0"))          # Don't bet if peak/min is 8+ hours away
 # Same-day requirement: STRONG/CONFIDENT only fire on same-day markets
 # where observed temperatures exist to anchor the forecast.
 REQUIRE_SAME_DAY_FOR_TIERS = os.getenv("REQUIRE_SAME_DAY_FOR_TIERS", "1") == "1"  # Default ON
@@ -5001,6 +5007,24 @@ class DeepAnalysisEngine:
         # Price-band filtering already done in _evaluate_market():
         # NO < 6c (market agrees, no edge) are excluded at scan time.
 
+        # --- HOURS-TO-PEAK/MIN early rejection ---
+        # Don't waste API calls analyzing markets where the expected extreme
+        # is 8+ hours away. Physics degrade over long horizons.
+        if target_date_str == today_str and city_code:
+            _cur_hour = get_city_local_hour(city_code)
+            if metric == "high" or direction == "above":
+                _peak = _sun_aware_peak_hour(city_code, {})
+                _h_to_ext = max(0, _peak - _cur_hour)
+            elif metric == "low" or direction == "below":
+                _min_h = _sun_aware_min_cooling_hour(city_code, {})
+                _h_to_ext = _sun_aware_cooling_hours(_cur_hour, _min_h, {})
+            else:
+                _h_to_ext = 0
+            if _h_to_ext > MAX_HOURS_TO_PEAK_MIN:
+                log.debug(f"  Prescreen reject {candidate.get('ticker')}: "
+                          f"{'high' if metric == 'high' else 'low'} is {_h_to_ext:.0f}h away")
+                return None
+
         nws_result = city_forecasts.get("nws")
         hourly_result = city_forecasts.get("hourly")
         obs_result = city_forecasts.get("observations")
@@ -6386,6 +6410,69 @@ class DeepAnalysisEngine:
             )
             log.warning(f"  {analysis['rejection_reason']}")
             return analysis
+
+        # ═══════════════════════════════════════════════════════════════
+        # HOURS-TO-PEAK/MIN GATE
+        #
+        # Reject ANY trade if the expected temperature extreme is too far
+        # away. Physics calculations degrade over longer horizons:
+        #   - Heating/cooling rates are averages, not guarantees
+        #   - Cold fronts, storms, and wind shifts can arrive unexpectedly
+        #   - Forecasts 8+ hours out have 3-6°F error margins
+        #
+        # Example: Denver low bet at 9am EST → low won't hit until ~midnight
+        # MDT (15 hours away). Way too much room for a cold front to arrive,
+        # cloud cover to change, or wind patterns to shift.
+        #
+        # OBSERVED locks with hours_left=0 (event already happened) pass
+        # through since they're based on recorded data, not projection.
+        # ═══════════════════════════════════════════════════════════════
+        if target_date_str == today_str and city_code:
+            current_hour = get_city_local_hour(city_code)
+            _extreme_label = "peak"
+            _extreme_hour = 0
+
+            if metric == "high" or direction == "above":
+                _extreme_hour = _sun_aware_peak_hour(city_code, analysis)
+                hours_to_extreme = max(0, _extreme_hour - current_hour)
+                _extreme_label = "peak"
+            elif metric == "low" or direction == "below":
+                _extreme_hour = _sun_aware_min_cooling_hour(city_code, analysis)
+                hours_to_extreme = _sun_aware_cooling_hours(current_hour, _extreme_hour, analysis)
+                _extreme_label = "min"
+            elif direction == "range":
+                # Bucket markets: check whichever extreme matters
+                # HIGH-side bucket: depends on peak; LOW-side: depends on min
+                # Use the LONGER of the two — if either is too far, reject
+                peak_h = _sun_aware_peak_hour(city_code, analysis)
+                min_h = _sun_aware_min_cooling_hour(city_code, analysis)
+                h_to_peak = max(0, peak_h - current_hour)
+                h_to_min = _sun_aware_cooling_hours(current_hour, min_h, analysis)
+                if h_to_peak >= h_to_min:
+                    hours_to_extreme = h_to_peak
+                    _extreme_label = "peak"
+                    _extreme_hour = peak_h
+                else:
+                    hours_to_extreme = h_to_min
+                    _extreme_label = "min"
+                    _extreme_hour = min_h
+            else:
+                hours_to_extreme = 0
+
+            if hours_to_extreme > MAX_HOURS_TO_PEAK_MIN:
+                analysis["rejection_reason"] = (
+                    f"HOURS-TO-EXTREME GATE: Expected {_extreme_label} "
+                    f"is {hours_to_extreme:.0f}h away (max {MAX_HOURS_TO_PEAK_MIN:.0f}h). "
+                    f"City={city_code}, local_hour={current_hour}, "
+                    f"{_extreme_label}_hour={_extreme_hour}. "
+                    f"Too much forecast uncertainty — standing down."
+                )
+                log.info(f"  {analysis['rejection_reason']}")
+                return analysis
+
+            if hours_to_extreme > 0:
+                log.info(f"  Hours to {_extreme_label}: "
+                         f"{hours_to_extreme:.0f}h (within {MAX_HOURS_TO_PEAK_MIN:.0f}h gate)")
 
         # ═══════════════════════════════════════════════════════════════
         # LOCK TYPE 1: OBSERVED LOCK
