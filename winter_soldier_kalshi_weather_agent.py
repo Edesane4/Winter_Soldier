@@ -3005,17 +3005,20 @@ class WeatherDataEngine:
                     if attempt < 2:
                         _time.sleep(2 ** (attempt + 1))
                         continue
-                    log.debug(f"  Multi-model batch: rate-limited, retries exhausted")
+                    log.warning(f"  Multi-model batch: rate-limited (429), retries exhausted for {city_code}")
                     resp = None
                     break
                 else:
-                    log.debug(f"  Multi-model batch: HTTP {resp.status_code}")
+                    log.warning(f"  Multi-model batch: HTTP {resp.status_code} for {city_code}")
                     resp = None
                     break
             except Exception as e:
-                log.debug(f"Multi-model batch failed: {e}")
+                log.warning(f"  Multi-model batch failed for {city_code}: {e}")
                 resp = None
                 break
+
+        if resp is None:
+            log.warning(f"  Multi-model batch: request failed entirely for {city_code} (no response)")
 
         if resp is not None and resp.status_code == 200:
             try:
@@ -3052,9 +3055,9 @@ class WeatherDataEngine:
                         response_list = []
 
                 if not response_list:
-                    log.debug(f"  Multi-model: empty response_list after parsing. "
-                              f"Type={type(raw).__name__}, "
-                              f"keys={list(raw.keys())[:5] if isinstance(raw, dict) else 'N/A'}")
+                    log.warning(f"  Multi-model: empty response_list after parsing for {city_code}. "
+                                f"Type={type(raw).__name__}, "
+                                f"keys={list(raw.keys())[:15] if isinstance(raw, dict) else 'N/A'}")
 
                 for idx, data in enumerate(response_list):
                     daily = data.get("daily", {})
@@ -3157,8 +3160,8 @@ class WeatherDataEngine:
                                         "model": model_name,
                                     }
                             # Date not found in fallback response
-                            log.debug(f"  Multi-model fallback {model_name}: "
-                                      f"dates={dates[:4]}, target={target_date} — no match")
+                            log.info(f"  Multi-model fallback {model_name}: "
+                                     f"dates={dates[:4]}, target={target_date} — no match")
                             break
                         elif r.status_code == 429 and attempt == 0:
                             _time.sleep(3)
@@ -5161,10 +5164,16 @@ class DeepAnalysisEngine:
                 "mos": f_mos.result(),
             }
 
-            # Cache for cross-cycle reuse
+            # Cache for cross-cycle reuse.
+            # If multi_model failed (None), use a shorter cache TTL so we retry
+            # sooner instead of serving stale None for the full 5-minute window.
+            cache_time = _cache_time.time()
+            if result.get("multi_model") is None:
+                # Backdate cache by 4 minutes so it expires in ~1 minute
+                cache_time -= (self.weather._city_forecast_cache_ttl - 60)
             self.weather._city_forecast_cache[city_code] = {
                 "data": result,
-                "fetched_at": _cache_time.time(),
+                "fetched_at": cache_time,
             }
 
             return result
@@ -6679,6 +6688,7 @@ class DeepAnalysisEngine:
 
         threshold = candidate.get("threshold", 0)
         direction = candidate.get("direction", "above")
+        metric = candidate.get("metric", "high")
         city_code = candidate.get("city_code", "")
         target_date_str = analysis.get("target_date")
 
@@ -12138,9 +12148,11 @@ class WinterSoldier:
             # W/L from DB resolved trades (includes both settlement wins AND
             # limit sell exits at 99c). Settlement-only counting misses trades
             # that exit before settlement — which is most STRIKER trades.
+            # Exclude void/unfilled trades — they never executed on Kalshi.
             all_resolved = self.db.get_all_resolved_trades()
             wins = sum(1 for t in all_resolved if t.get("resolved_outcome") == "win")
             losses = sum(1 for t in all_resolved if t.get("resolved_outcome") == "loss")
+            voids = sum(1 for t in all_resolved if t.get("resolved_outcome") == "void")
             real_trades = wins + losses
 
             AW = 42  # account summary inner width
@@ -12162,7 +12174,10 @@ class WinterSoldier:
             log.info(A(f"  Total Portfolio    ${total_portfolio_dollars:>12,.2f}"))
             log.info(A(f"  ROI (from $350)    {roi_pct:>+12.2f}%"))
             log.info(f"  ├{'─' * AW}┤")
-            log.info(A(f"  Trades      {real_trades:>6}  ({wins}W / {losses}L)"))
+            trades_detail = f"({wins}W / {losses}L)"
+            if voids > 0:
+                trades_detail += f" +{voids} void"
+            log.info(A(f"  Trades      {real_trades:>6}  {trades_detail}"))
             log.info(A(f"  Win Rate    {win_rate:>22}"))
             # Show prediction accuracy from candidate tracking
             try:
