@@ -9768,6 +9768,55 @@ class TradeExecutor:
                 log.warning(f"  Level @ {price_cents}c failed — trying next level")
 
         if total_contracts == 0:
+            # If microstructure limit caused 0 fills, retry WITHOUT the limit.
+            # A guaranteed play must NEVER be skipped because of price optimization.
+            if micro_limit is not None:
+                log.warning(
+                    f"  MICRO FALLBACK: Limit price {micro_limit}c blocked all levels. "
+                    f"Re-sweeping at market prices — guaranteed play must fire."
+                )
+                analysis.pop("microstructure_limit_price", None)
+                micro_limit = None
+                remaining_budget_cents = deployable_cents
+                balance_cents = self.kalshi.get_balance()
+                consecutive_failures = 0
+                for price_cents, qty_available in sorted(no_levels, key=lambda x: x[0]):
+                    if remaining_budget_cents <= 0 or balance_cents <= 0:
+                        break
+                    if price_cents < MIN_NO_PRICE_CENTS or price_cents > MAX_NO_BUY_PRICE_CENTS:
+                        continue
+                    profit_margin_cents = 100 - price_cents
+                    roc_pct = (profit_margin_cents / price_cents) * 100.0
+                    if roc_pct < MIN_ROC_PCT:
+                        continue
+                    affordable_by_balance = balance_cents // price_cents
+                    affordable_by_cap = remaining_budget_cents // price_cents
+                    affordable = min(affordable_by_balance, affordable_by_cap)
+                    contracts = min(affordable, qty_available)
+                    if contracts <= 0:
+                        continue
+                    cost_cents = contracts * price_cents
+                    profit_per = 100 - price_cents
+                    level_profit = contracts * profit_per
+                    log.info(f"  FALLBACK SWEEP: {contracts}x NO @ {price_cents}c = ${cost_cents/100:.2f}")
+                    analysis_copy = dict(analysis)
+                    analysis_copy["no_price_cents"] = price_cents
+                    analysis_copy["yes_price_cents"] = 100 - price_cents
+                    trade_id = self._place_and_log(analysis_copy, "no", price_cents, contracts, cost_cents)
+                    if trade_id is not None:
+                        last_trade_id = trade_id
+                        total_contracts += contracts
+                        total_cost += cost_cents
+                        total_guaranteed_profit += level_profit
+                        remaining_budget_cents -= cost_cents
+                        balance_cents = self.kalshi.get_balance()
+                        consecutive_failures = 0
+                    else:
+                        consecutive_failures += 1
+                        if consecutive_failures >= 2:
+                            break
+
+        if total_contracts == 0:
             log.warning("  ABORT: No contracts filled across any level")
             return None
 
