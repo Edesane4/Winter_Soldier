@@ -600,6 +600,17 @@ _trade_execution_lock = threading.Lock()
 # Key: (city_code, metric), Value: float adjustment to base shape parameter.
 _learned_gev_adjustments: Dict[tuple, float] = {}
 
+# Module-level learned source weights from daily accuracy analysis.
+# Updated by ResolutionEngine._update_source_weights(), read by StatisticalEngine.combined_model_probability().
+# Key: source name (e.g., "nws", "nws_hourly"), Value: float weight.
+# When empty (day 1), combined_model_probability uses its hardcoded defaults.
+_learned_source_weights: Dict[str, float] = {}
+
+# Module-level intraday momentum cache.
+# Key: city_code, Value: dict with velocity_f_per_hr, obs_count, last_updated.
+# Refreshed each scan cycle from station observations.
+_momentum_cache: Dict[str, Dict] = {}
+
 
 # ============================================================================
 # LOGGING SETUP
@@ -967,6 +978,54 @@ class WinterSoldierDB:
                            "ON candidate_log (graded_outcome)")
         except Exception:
             pass
+
+        # Source weights — learned accuracy-based weights for probability combination
+        cursor.execute("""
+            CREATE TABLE IF NOT EXISTS source_weights (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                source_name TEXT NOT NULL,
+                city_code TEXT DEFAULT 'ALL',
+                metric TEXT DEFAULT 'all',
+                weight REAL NOT NULL,
+                mae REAL,
+                bias REAL,
+                n_samples INTEGER DEFAULT 0,
+                updated_at TEXT DEFAULT CURRENT_TIMESTAMP,
+                UNIQUE(source_name, city_code, metric)
+            )
+        """)
+
+        # Momentum log — intraday temperature velocity observations
+        cursor.execute("""
+            CREATE TABLE IF NOT EXISTS momentum_log (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                date TEXT NOT NULL,
+                city_code TEXT NOT NULL,
+                metric TEXT NOT NULL,
+                hour_et INTEGER,
+                observed_temp_f REAL,
+                velocity_f_per_hr REAL,
+                obs_count INTEGER DEFAULT 0,
+                created_at TEXT DEFAULT CURRENT_TIMESTAMP
+            )
+        """)
+
+        # Execution timing log — tracks NO prices at different hours-to-settlement
+        cursor.execute("""
+            CREATE TABLE IF NOT EXISTS execution_timing (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                date TEXT NOT NULL,
+                ticker TEXT NOT NULL,
+                lock_type TEXT,
+                hours_to_settlement REAL,
+                gap_magnitude_f REAL,
+                no_price_cents INTEGER,
+                best_no_price_cents INTEGER,
+                contracts_available INTEGER,
+                executed INTEGER DEFAULT 0,
+                created_at TEXT DEFAULT CURRENT_TIMESTAMP
+            )
+        """)
 
         # Migrate existing candidate_log tables: add mos_p_yes column if missing
         try:
@@ -2664,6 +2723,149 @@ class WeatherDataEngine:
             log.debug(f"Latest observation fetch failed for {city_code}: {e}")
             return None
 
+    def compute_temperature_momentum(self, city_code: str,
+                                      metric: str = "high") -> Optional[Dict]:
+        """
+        METRIC 2: Intraday Momentum Signal — compute temperature velocity.
+
+        Fetches recent hourly station observations and computes:
+        - velocity_f_per_hr: Rate of temperature change (°F/hr) over last 3 hours
+        - trend: "heating", "cooling", or "stable"
+        - consecutive_slow_hours: How many consecutive hours the observed velocity
+          is slower than the city's max physics rate
+
+        When observed heating velocity is consistently slower than the static
+        physics rate for 3+ hours, this signals the temperature is unlikely
+        to accelerate — enabling tighter physics envelopes for earlier locks.
+
+        Returns:
+            Dict with velocity data, or None if insufficient observations.
+        """
+        global _momentum_cache
+
+        # Check cache (refresh every 15 minutes)
+        cache_key = f"{city_code}:{metric}"
+        cached = _momentum_cache.get(cache_key)
+        if cached:
+            age_sec = (datetime.datetime.now(datetime.timezone.utc) -
+                       cached.get("last_updated", datetime.datetime.min.replace(
+                           tzinfo=datetime.timezone.utc))).total_seconds()
+            if age_sec < 900:  # 15-min cache
+                return cached
+
+        cfg = CITY_CONFIG.get(city_code)
+        if not cfg:
+            return None
+
+        station_id = cfg.get("nws_station")
+        if not station_id:
+            return None
+
+        try:
+            _rate_limiter.wait_if_needed("nws")
+            url = f"https://api.weather.gov/stations/{station_id}/observations"
+            params = {"limit": 12}  # ~12 hours of hourly obs
+            resp = self._thread_session.get(url, params=params, timeout=15)
+            if resp.status_code != 200:
+                return None
+
+            features = resp.json().get("features", [])
+            if len(features) < 3:
+                return None
+
+            # Extract timestamped temps (newest first from API)
+            obs_points = []
+            today_str = datetime.date.today().isoformat()
+            for obs in features:
+                props = obs.get("properties", {})
+                temp_c = props.get("temperature", {}).get("value")
+                timestamp = props.get("timestamp", "")
+                if temp_c is None or len(timestamp) < 19:
+                    continue
+                # Only use today's observations
+                if not timestamp.startswith(today_str):
+                    continue
+                temp_f = temp_c * 9 / 5 + 32
+                try:
+                    obs_time = datetime.datetime.fromisoformat(
+                        timestamp.replace("Z", "+00:00"))
+                    obs_points.append((obs_time, temp_f))
+                except Exception:
+                    continue
+
+            if len(obs_points) < 3:
+                return None
+
+            # Sort by time (oldest first)
+            obs_points.sort(key=lambda x: x[0])
+
+            # Compute velocities between consecutive observations
+            velocities = []
+            for i in range(1, len(obs_points)):
+                dt_hours = (obs_points[i][0] - obs_points[i-1][0]).total_seconds() / 3600.0
+                if dt_hours < 0.1:
+                    continue  # Skip duplicate timestamps
+                dtemp = obs_points[i][1] - obs_points[i-1][1]
+                velocities.append(dtemp / dt_hours)
+
+            if not velocities:
+                return None
+
+            # Recent velocity = average of last 3 intervals
+            recent_velocities = velocities[-3:]
+            avg_velocity = sum(recent_velocities) / len(recent_velocities)
+
+            # Determine trend
+            if avg_velocity > 0.5:
+                trend = "heating"
+            elif avg_velocity < -0.5:
+                trend = "cooling"
+            else:
+                trend = "stable"
+
+            # Count consecutive slow hours
+            # "slow" = observed rate is less than 50% of city's max rate
+            city_heat_rate, city_cool_rate, _ = get_city_physics_rates(city_code)
+            max_rate = city_heat_rate if metric == "high" else city_cool_rate
+            consecutive_slow = 0
+            for v in reversed(recent_velocities):
+                observed_rate = abs(v)
+                if observed_rate < max_rate * 0.5:
+                    consecutive_slow += 1
+                else:
+                    break
+
+            # Peak observed temp today
+            temps = [p[1] for p in obs_points]
+            current_temp = obs_points[-1][1]
+            peak_temp = max(temps) if metric == "high" else min(temps)
+
+            result = {
+                "velocity_f_per_hr": round(avg_velocity, 2),
+                "trend": trend,
+                "consecutive_slow_hours": consecutive_slow,
+                "current_temp_f": round(current_temp, 1),
+                "peak_temp_f": round(peak_temp, 1),
+                "obs_count": len(obs_points),
+                "max_observed_rate": round(max(abs(v) for v in velocities), 2),
+                "city_max_rate": max_rate,
+                "last_updated": datetime.datetime.now(datetime.timezone.utc),
+            }
+
+            # Cache it
+            _momentum_cache[cache_key] = result
+
+            log.info(
+                f"  MOMENTUM {city_code}/{metric}: velocity={avg_velocity:+.1f}°F/hr "
+                f"({trend}), {consecutive_slow} slow hrs, peak={peak_temp:.0f}°F, "
+                f"max_obs_rate={result['max_observed_rate']:.1f}°F/hr vs city_max={max_rate:.1f}°F/hr"
+            )
+            return result
+
+        except Exception as e:
+            log.debug(f"  Momentum computation failed for {city_code}: {e}")
+            return None
+
     def get_aviation_metar_speci(self, city_code: str, hours: int = 6) -> Optional[Dict]:
         """
         Fetch METAR and SPECI observations from the Aviation Weather Center API.
@@ -4069,11 +4271,16 @@ class StatisticalEngine:
         multi_model_p_yes: Optional[float] = None,
         mos_p_yes: Optional[float] = None,
         hrrr_p_yes: Optional[float] = None,
+        city_code: str = None,
+        metric: str = None,
     ) -> float:
         """
         Combine multiple live probability estimates into a single model P(YES).
 
-        Uses only current/forecast data sources — no historical climatology.
+        Uses accuracy-weighted combination: if daily learning has computed
+        per-source MAE from signal_calibration, uses weight = 1/(MAE + 0.5)
+        instead of static defaults. Falls back to hardcoded weights on day 1
+        or if learned weights are unavailable for a source.
 
         Args:
             mc_p_yes: Monte Carlo probability from GFS ensemble forecasts.
@@ -4083,59 +4290,75 @@ class StatisticalEngine:
             multi_model_p_yes: Estimated P(YES) from multi-model consensus (can be None).
             mos_p_yes: Estimated P(YES) from NOAA MOS bias-corrected forecast (can be None).
             hrrr_p_yes: Estimated P(YES) from HRRR 3km hourly-updating model (can be None).
+            city_code: Optional city code for city-specific learned weights.
+            metric: Optional metric (high/low) for metric-specific learned weights.
 
         Returns:
             Weighted combined P(YES) from live sources.
         """
+        # Default weights (used when no learned weights exist)
+        DEFAULT_WEIGHTS = {
+            "mc": 2.5, "nws_hourly": 3.0, "nws": 2.0,
+            "vc": 1.5, "multi_model": 2.0, "mos": 2.5, "hrrr": 3.0,
+        }
+
+        # Try to use learned weights — look up city-specific first, then global
+        learned = _learned_source_weights
+        use_learned = len(learned) > 0
+
+        def _get_weight(source_key: str) -> float:
+            """Get weight for source: learned city-specific > learned global > default."""
+            if use_learned:
+                # City-specific key (e.g., "nws_hourly:CHI:high")
+                if city_code and metric:
+                    city_key = f"{source_key}:{city_code}:{metric}"
+                    if city_key in learned:
+                        return learned[city_key]
+                # Global learned key (e.g., "nws_hourly")
+                if source_key in learned:
+                    return learned[source_key]
+            return DEFAULT_WEIGHTS.get(source_key, 2.0)
+
         estimates = []
         weights = []
 
-        # Ensemble Monte Carlo — high weight (31-member GFS ensemble, current run)
-        # BUT if mc_p_yes is exactly 0.5 (the default when ensemble data is missing),
-        # use near-zero weight so it doesn't pollute the combined estimate.
+        # Ensemble Monte Carlo — BUT if mc_p_yes is exactly 0.5 (default when
+        # ensemble data is missing), use near-zero weight.
         estimates.append(mc_p_yes)
         if abs(mc_p_yes - 0.5) < 0.0001:
             weights.append(0.01)  # Negligible weight — no real data
         else:
-            weights.append(2.5)
+            weights.append(_get_weight("mc"))
 
-        # NWS hourly gridpoint forecast — highest weight (most granular, tightest uncertainty)
+        # NWS hourly gridpoint forecast — most granular, tightest uncertainty
         if nws_hourly_p_yes is not None:
             estimates.append(nws_hourly_p_yes)
-            weights.append(3.0)
+            weights.append(_get_weight("nws_hourly"))
 
-        # NWS point forecast — authoritative (this is what NWS officially publishes)
+        # NWS point forecast — authoritative daily forecast
         if nws_p_yes is not None:
             estimates.append(nws_p_yes)
-            weights.append(2.0)
+            weights.append(_get_weight("nws"))
 
-        # Visual Crossing — independent cross-check (different model/data source)
+        # Visual Crossing — independent cross-check
         if vc_p_yes is not None:
             estimates.append(vc_p_yes)
-            weights.append(1.5)
+            weights.append(_get_weight("vc"))
 
-        # Multi-model consensus (GFS, ECMWF, ICON, GEM, JMA, UKMO, best_match)
+        # Multi-model consensus (GFS, ECMWF, ICON, GEM, JMA, UKMO)
         if multi_model_p_yes is not None:
             estimates.append(multi_model_p_yes)
-            weights.append(2.0)
+            weights.append(_get_weight("multi_model"))
 
-        # NOAA MOS — bias-corrected station-specific forecast (INDEPENDENT, non-GFS)
-        # MOS applies statistical post-processing to raw NWP output, correcting
-        # systematic model biases at each station. High weight because it's
-        # specifically tuned for point forecasts at the exact stations Kalshi uses.
+        # NOAA MOS — bias-corrected station-specific forecast
         if mos_p_yes is not None:
             estimates.append(mos_p_yes)
-            weights.append(2.5)
+            weights.append(_get_weight("mos"))
 
-        # HRRR — 3km hourly-updating model (INDEPENDENT, non-GFS-ensemble)
-        # HRRR runs on GFS initial conditions but at 3km resolution with hourly
-        # updates and radar/surface data assimilation. This makes it fundamentally
-        # different from raw GFS — it captures local terrain, urban heat island,
-        # and coastal effects that 25km GFS misses entirely. Weight 3.0 for same-day
-        # (highest resolution + freshest initialization = most accurate).
+        # HRRR — 3km hourly-updating convection-allowing model
         if hrrr_p_yes is not None:
             estimates.append(hrrr_p_yes)
-            weights.append(3.0)
+            weights.append(_get_weight("hrrr"))
 
         estimates = np.array(estimates, dtype=float)
         weights = np.array(weights, dtype=float)
@@ -4151,6 +4374,8 @@ class StatisticalEngine:
             weights = weights[valid_mask]
 
         combined = np.average(estimates, weights=weights)
+        if use_learned:
+            log.debug(f"  BAYESIAN WEIGHTS active: {dict(zip(['mc','nws_hr','nws','vc','multi','mos','hrrr'], weights))}")
         return float(np.clip(combined, 0, 1))
 
     @staticmethod
@@ -6371,6 +6596,19 @@ class DeepAnalysisEngine:
         analysis["observed_max"] = observed_max
         analysis["obs_stale"] = prefetched.get("obs_stale", False) if prefetched else False
 
+        # --- Step 3e: Intraday Momentum Signal (Metric 2: Advanced) ---
+        # Compute temperature velocity from hourly observations.
+        # Used by physics envelope to tighten lock detection when atmosphere
+        # is slower than worst-case assumptions.
+        try:
+            momentum = self.weather.compute_temperature_momentum(city_code, metric)
+            if momentum:
+                analysis["momentum"] = momentum
+                analysis["momentum_velocity"] = momentum["velocity_f_per_hr"]
+                analysis["momentum_trend"] = momentum["trend"]
+        except Exception:
+            pass  # Non-critical — falls back to static physics rates
+
         # --- Step 3d: CLI Cross-Validation (Kalshi Settlement Source) ---
         # NWS Daily Climate Report is what Kalshi actually grades on.
         # If CLI data is available, log it and store for corroboration.
@@ -6550,6 +6788,8 @@ class DeepAnalysisEngine:
             multi_model_p_yes=multi_model_p_yes,
             mos_p_yes=mos_p_yes,
             hrrr_p_yes=hrrr_p_yes,
+            city_code=city_code,
+            metric=metric,
         )
 
         # --- Step 5b1: Isotonic Recalibration ---
@@ -8388,8 +8628,42 @@ class DeepAnalysisEngine:
         simulations = {}
         vetoes = []
 
+        # ─── MOMENTUM-ADJUSTED PHYSICS RATES (Metric 2: Advanced) ───
+        # If observed temperature velocity is consistently slower than the
+        # city's max physics rate for 3+ consecutive hours, use the observed
+        # rate + safety margin instead of the static max. This enables earlier
+        # PHYSICS locks when the atmosphere is clearly not accelerating.
+        momentum = analysis.get("momentum")
+        effective_heat_rate = STRIKER_MAX_HEATING_RATE_F_PER_HR
+        effective_cool_rate = STRIKER_MAX_COOLING_RATE_F_PER_HR
+        momentum_adjusted = False
+        if momentum and momentum.get("consecutive_slow_hours", 0) >= 3:
+            max_obs_rate = momentum.get("max_observed_rate", effective_heat_rate)
+            if direction == "above" and momentum.get("trend") in ("heating", "stable"):
+                # Use observed max rate + 50% safety margin (never below 60% of city max)
+                adj_rate = max(max_obs_rate * 1.5, effective_heat_rate * 0.6)
+                if adj_rate < effective_heat_rate:
+                    effective_heat_rate = adj_rate
+                    momentum_adjusted = True
+                    log.info(
+                        f"  MOMENTUM LOCK: Tightening heating rate {STRIKER_MAX_HEATING_RATE_F_PER_HR:.1f} "
+                        f"→ {effective_heat_rate:.1f}°F/hr (obs max={max_obs_rate:.1f}, "
+                        f"{momentum['consecutive_slow_hours']} slow hrs)"
+                    )
+            elif direction == "below" and momentum.get("trend") in ("cooling", "stable"):
+                adj_rate = max(max_obs_rate * 1.5, effective_cool_rate * 0.6)
+                if adj_rate < effective_cool_rate:
+                    effective_cool_rate = adj_rate
+                    momentum_adjusted = True
+                    log.info(
+                        f"  MOMENTUM LOCK: Tightening cooling rate {STRIKER_MAX_COOLING_RATE_F_PER_HR:.1f} "
+                        f"→ {effective_cool_rate:.1f}°F/hr (obs max={max_obs_rate:.1f}, "
+                        f"{momentum['consecutive_slow_hours']} slow hrs)"
+                    )
+
         # ─── SIMULATION 1: PHYSICS ENVELOPE ───
         # Compute the absolute theoretical max/min using observed data + physics.
+        # Uses momentum-adjusted rates when available for tighter envelopes.
         observed = analysis.get("observed_max")
         if is_today and observed is not None:
             current_hour = get_city_local_hour(city_code)
@@ -8397,12 +8671,16 @@ class DeepAnalysisEngine:
                 peak_hour = _sun_aware_peak_hour(city_code, analysis)
                 hours_left = max(0, peak_hour - current_hour)
                 physics_max = (observed +
-                               STRIKER_MAX_HEATING_RATE_F_PER_HR * hours_left +
+                               effective_heat_rate * hours_left +
                                STRIKER_SAFETY_BUFFER_F)
+                detail = f"obs={observed}°F + {effective_heat_rate:.1f}°/h × {hours_left}h + {STRIKER_SAFETY_BUFFER_F}° buf = {physics_max:.0f}°F"
+                if momentum_adjusted:
+                    detail += " [MOMENTUM-ADJUSTED]"
                 simulations["physics_envelope"] = {
                     "predicted_extreme": physics_max,
                     "passes": physics_max < threshold,
-                    "detail": f"obs={observed}°F + {STRIKER_MAX_HEATING_RATE_F_PER_HR}°/h × {hours_left}h + {STRIKER_SAFETY_BUFFER_F}° buf = {physics_max:.0f}°F"
+                    "detail": detail,
+                    "momentum_adjusted": momentum_adjusted,
                 }
                 if physics_max >= threshold:
                     vetoes.append(f"PHYSICS: max possible {physics_max:.0f}°F >= {threshold}°F")
@@ -8410,12 +8688,16 @@ class DeepAnalysisEngine:
                 min_hour = _sun_aware_min_cooling_hour(city_code, analysis)
                 hours_cooling = _sun_aware_cooling_hours(current_hour, min_hour, analysis)
                 physics_min = (observed -
-                               STRIKER_MAX_COOLING_RATE_F_PER_HR * hours_cooling -
+                               effective_cool_rate * hours_cooling -
                                STRIKER_SAFETY_BUFFER_F)
+                detail = f"obs={observed}°F - {effective_cool_rate:.1f}°/h × {hours_cooling}h - {STRIKER_SAFETY_BUFFER_F}° buf = {physics_min:.0f}°F"
+                if momentum_adjusted:
+                    detail += " [MOMENTUM-ADJUSTED]"
                 simulations["physics_envelope"] = {
                     "predicted_extreme": physics_min,
                     "passes": physics_min > threshold,
-                    "detail": f"obs={observed}°F - {STRIKER_MAX_COOLING_RATE_F_PER_HR}°/h × {hours_cooling}h - {STRIKER_SAFETY_BUFFER_F}° buf = {physics_min:.0f}°F"
+                    "detail": detail,
+                    "momentum_adjusted": momentum_adjusted,
                 }
                 if physics_min <= threshold:
                     vetoes.append(f"PHYSICS: min possible {physics_min:.0f}°F <= {threshold}°F")
@@ -8923,6 +9205,158 @@ class TradeExecutor:
             pass
         return cash_cents + positions_cents
 
+    def _log_execution_timing(self, analysis: Dict, no_levels: list):
+        """
+        METRIC 3: Market Microstructure Alpha — log orderbook snapshot.
+
+        Records NO prices and depth at the current hours-to-settlement.
+        Over time this builds a model of how NO prices evolve as settlement
+        approaches, enabling optimal entry timing for guaranteed locks.
+        """
+        try:
+            ticker = analysis.get("ticker", "")
+            lock_type = analysis.get("striker_lock_type", "")
+            threshold = analysis.get("threshold", 0)
+            observed = analysis.get("observed_max")
+            direction = analysis.get("direction", "above")
+
+            # Compute hours to settlement (Kalshi settles at midnight ET)
+            try:
+                now_et = datetime.datetime.now(
+                    datetime.timezone(datetime.timedelta(hours=-4)))
+                # Settlement is midnight ET of the target date
+                target_date_str = analysis.get("target_date",
+                    datetime.date.today().isoformat())
+                target_date = datetime.date.fromisoformat(target_date_str)
+                settlement = datetime.datetime(
+                    target_date.year, target_date.month, target_date.day + 1,
+                    0, 0, tzinfo=datetime.timezone(datetime.timedelta(hours=-4)))
+                hours_to_settle = max(0, (settlement - now_et).total_seconds() / 3600)
+            except Exception:
+                hours_to_settle = 12.0
+
+            # Gap magnitude
+            if observed is not None:
+                gap = abs(threshold - observed)
+            else:
+                gap = 0.0
+
+            # Best NO price and total contracts
+            best_no = min(p for p, _ in no_levels) if no_levels else 0
+            total_contracts = sum(q for _, q in no_levels)
+
+            cursor = self.db.conn.cursor()
+            cursor.execute("""
+                INSERT INTO execution_timing
+                (date, ticker, lock_type, hours_to_settlement, gap_magnitude_f,
+                 no_price_cents, best_no_price_cents, contracts_available)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+            """, (
+                datetime.date.today().isoformat(), ticker, lock_type,
+                round(hours_to_settle, 2), round(gap, 1),
+                best_no, best_no, total_contracts,
+            ))
+            self.db.conn.commit()
+        except Exception as e:
+            log.debug(f"  Execution timing log failed: {e}")
+
+    def _predict_optimal_no_price(self, analysis: Dict,
+                                   current_best_no: int) -> Optional[int]:
+        """
+        METRIC 3: Market Microstructure Alpha — predict optimal limit price.
+
+        Uses historical execution_timing data to model how NO prices improve
+        (drop) as settlement approaches for guaranteed locks. If the model
+        predicts prices will drop 4+ cents within 2 hours, recommends a limit
+        order at the predicted price instead of market sweeping now.
+
+        For OBSERVED/PHYSICS locks (outcome physically impossible), waiting
+        is safe — the lock won't expire. We can capture 4-8c extra per contract.
+
+        Returns:
+            Recommended limit price (cents) or None to use market sweep.
+        """
+        try:
+            lock_type = analysis.get("striker_lock_type", "")
+
+            # Only optimize timing for OBSERVED/PHYSICS (guaranteed locks)
+            # SETTLEMENT/ELITE locks could theoretically expire
+            if lock_type not in ("OBSERVED", "PHYSICS"):
+                return None
+
+            cursor = self.db.conn.cursor()
+            cursor.execute("""
+                SELECT hours_to_settlement, best_no_price_cents, gap_magnitude_f
+                FROM execution_timing
+                WHERE lock_type = ?
+                  AND gap_magnitude_f > 5
+                ORDER BY hours_to_settlement DESC
+            """, (lock_type,))
+            rows = cursor.fetchall()
+
+            if len(rows) < 10:
+                # Not enough data to model — use market sweep
+                return None
+
+            # Simple linear model: NO price typically drops as settlement nears
+            # Group by hours-to-settlement buckets and compute avg NO price
+            buckets = {}
+            for row in rows:
+                hrs = row[0]
+                price = row[1]
+                bucket = int(hrs)  # Round to nearest hour
+                if bucket not in buckets:
+                    buckets[bucket] = []
+                buckets[bucket].append(price)
+
+            if len(buckets) < 3:
+                return None
+
+            # Compute average price per bucket
+            avg_prices = {k: sum(v)/len(v) for k, v in buckets.items()}
+
+            # Find current bucket and 2-hours-later bucket
+            try:
+                now_et = datetime.datetime.now(
+                    datetime.timezone(datetime.timedelta(hours=-4)))
+                target_str = analysis.get("target_date",
+                    datetime.date.today().isoformat())
+                target_date = datetime.date.fromisoformat(target_str)
+                settlement = datetime.datetime(
+                    target_date.year, target_date.month, target_date.day + 1,
+                    0, 0, tzinfo=datetime.timezone(datetime.timedelta(hours=-4)))
+                current_hrs = max(0, (settlement - now_et).total_seconds() / 3600)
+            except Exception:
+                return None
+
+            current_bucket = int(current_hrs)
+            future_bucket = max(0, current_bucket - 2)
+
+            # If we have data for both time points, predict the improvement
+            if current_bucket in avg_prices and future_bucket in avg_prices:
+                predicted_price = int(avg_prices[future_bucket])
+                improvement = current_best_no - predicted_price
+
+                if improvement >= 4:
+                    # Predicted 4+c improvement — recommend limit order
+                    # Set limit at midpoint between current and predicted
+                    limit_price = current_best_no - (improvement // 2)
+                    limit_price = max(limit_price, MIN_NO_PRICE_CENTS)
+                    limit_price = min(limit_price, MAX_NO_BUY_PRICE_CENTS)
+
+                    log.info(
+                        f"  MICROSTRUCTURE ALPHA: NO price predicted to drop "
+                        f"{current_best_no}c → {predicted_price}c in ~2hrs. "
+                        f"Setting limit at {limit_price}c (saving ~{current_best_no - limit_price}c/contract)"
+                    )
+                    return limit_price
+
+            return None
+
+        except Exception as e:
+            log.debug(f"  Microstructure prediction failed: {e}")
+            return None
+
     def _execute_striker(self, analysis: Dict) -> Optional[int]:
         """
         Execute a STRIKER-mode trade on a GUARANTEED outcome.
@@ -9204,6 +9638,15 @@ class TradeExecutor:
             log.warning("  ABORT: No NO contracts available in orderbook")
             return None
 
+        # --- METRIC 3: Market Microstructure Alpha ---
+        # Log execution timing data for future optimal pricing predictions.
+        # Then check if we should use a limit order at a better price.
+        self._log_execution_timing(analysis, no_levels)
+        optimal_limit = self._predict_optimal_no_price(
+            analysis, min(p for p, _ in no_levels))
+        if optimal_limit is not None:
+            analysis["microstructure_limit_price"] = optimal_limit
+
         total_contracts = 0
         total_cost = 0
         total_guaranteed_profit = 0
@@ -9263,6 +9706,7 @@ class TradeExecutor:
         # ELITE uses higher threshold (2.5%) since outcome is probabilistic.
         confidence_tier = analysis.get("confidence_tier", "LOCK")
         MIN_ROC_PCT = 1.5 if confidence_tier == "LOCK" else 2.5
+        micro_limit = analysis.get("microstructure_limit_price")
         for price_cents, qty_available in sorted(no_levels, key=lambda x: x[0]):
             if remaining_budget_cents <= 0:
                 log.info("  Position cap reached — stopping sweep")
@@ -9270,6 +9714,10 @@ class TradeExecutor:
             if balance_cents <= 0:
                 break
             if price_cents < MIN_NO_PRICE_CENTS or price_cents > MAX_NO_BUY_PRICE_CENTS:
+                continue
+            # Microstructure limit: skip levels above the predicted optimal price
+            if micro_limit is not None and price_cents > micro_limit:
+                log.info(f"  MICRO SKIP: NO @ {price_cents}c > limit {micro_limit}c — waiting for better price")
                 continue
             # Capital efficiency gate: skip levels where margin is too thin
             profit_margin_cents = 100 - price_cents
@@ -10281,9 +10729,14 @@ class ResolutionEngine:
 
         # --- Source Accuracy Analysis ---
         # Track which weather sources are most accurate by comparing forecast
-        # temps vs actual CLI settlement values. This data feeds future
-        # source-weighting improvements.
+        # temps vs actual CLI settlement values. This data feeds
+        # the Bayesian source weighting system.
         self._log_source_accuracy()
+
+        # --- Bayesian Source Weight Update (Metric 1: Advanced) ---
+        # Recompute probability combination weights based on realized
+        # per-source forecast accuracy. Sources with lower MAE get higher weight.
+        self._update_source_weights()
 
     def _log_source_accuracy(self):
         """
@@ -10349,6 +10802,131 @@ class ResolutionEngine:
                 log.info(f"  Most accurate source: {winner}")
         except Exception as e:
             log.debug(f"  Source accuracy analysis failed: {e}")
+
+    def _update_source_weights(self):
+        """
+        METRIC 1: Bayesian Source Weighting — update probability combination
+        weights based on realized forecast accuracy.
+
+        Computes weight = 1 / (MAE + 0.5) for each source from signal_calibration.
+        Sources with lower MAE get higher weights. The +0.5 floor prevents
+        division-by-zero and ensures no source gets infinite weight.
+
+        Updates both:
+        - Global _learned_source_weights dict (read by combined_model_probability)
+        - source_weights DB table (persisted across restarts)
+        """
+        global _learned_source_weights
+        try:
+            cursor = self.db.conn.cursor()
+
+            # Compute per-source MAE from signal_calibration
+            # NWS daily and NWS hourly have direct error columns
+            cursor.execute("""
+                SELECT city_code, metric,
+                       AVG(ABS(nws_error)) as nws_mae,
+                       AVG(ABS(nws_hourly_error)) as hourly_mae,
+                       AVG(nws_error) as nws_bias,
+                       AVG(nws_hourly_error) as hourly_bias,
+                       COUNT(*) as n
+                FROM signal_calibration
+                WHERE nws_error IS NOT NULL OR nws_hourly_error IS NOT NULL
+                GROUP BY city_code, metric
+            """)
+            rows = cursor.fetchall()
+            if not rows:
+                log.info("  No signal_calibration data yet — using default source weights")
+                return
+
+            new_weights = {}
+            all_nws_mae = []
+            all_hourly_mae = []
+
+            for row in rows:
+                city = row[0]
+                met = row[1]
+                nws_mae = row[2]
+                hourly_mae = row[3]
+                n = row[6]
+
+                # Per-city-metric weights
+                if nws_mae is not None and n >= 3:
+                    w = 1.0 / (nws_mae + 0.5)
+                    new_weights[f"nws:{city}:{met}"] = w
+                    all_nws_mae.append(nws_mae)
+                if hourly_mae is not None and n >= 3:
+                    w = 1.0 / (hourly_mae + 0.5)
+                    new_weights[f"nws_hourly:{city}:{met}"] = w
+                    all_hourly_mae.append(hourly_mae)
+
+            # Compute global (all-city) weights
+            if all_nws_mae:
+                global_nws_mae = sum(all_nws_mae) / len(all_nws_mae)
+                new_weights["nws"] = 1.0 / (global_nws_mae + 0.5)
+            if all_hourly_mae:
+                global_hourly_mae = sum(all_hourly_mae) / len(all_hourly_mae)
+                new_weights["nws_hourly"] = 1.0 / (global_hourly_mae + 0.5)
+
+            # Sources without direct error tracking keep defaults but we
+            # can infer relative accuracy from candidate_log if available
+            cursor.execute("""
+                SELECT AVG(ABS(vc_p_yes - 0)) as vc_avg,
+                       AVG(ABS(multi_model_p_yes - 0)) as multi_avg,
+                       AVG(ABS(mos_p_yes - 0)) as mos_avg,
+                       AVG(ABS(hrrr_p_yes - 0)) as hrrr_avg,
+                       COUNT(*) as n
+                FROM candidate_log
+                WHERE graded_outcome = 'correct'
+                  AND vc_p_yes IS NOT NULL
+            """)
+            cand_row = cursor.fetchone()
+            if cand_row and cand_row[4] and cand_row[4] >= 5:
+                # For winning candidates, lower P(YES) = better accuracy
+                # Use inverse of average P(YES) on correct predictions as proxy
+                for src, idx, default_w in [
+                    ("vc", 0, 1.5), ("multi_model", 1, 2.0),
+                    ("mos", 2, 2.5), ("hrrr", 3, 3.0)
+                ]:
+                    val = cand_row[idx]
+                    if val is not None and val > 0:
+                        # Lower avg P(YES) on correct NO predictions = more accurate
+                        # Weight = default * (1 + accuracy_bonus)
+                        accuracy_bonus = max(0, (0.05 - val) / 0.05)  # Bonus if avg < 5%
+                        new_weights[src] = default_w * (1.0 + accuracy_bonus * 0.5)
+                    else:
+                        new_weights[src] = default_w
+
+            # MC weight stays at default (2.5) — no direct error tracking for ensembles
+            if "mc" not in new_weights:
+                new_weights["mc"] = 2.5
+
+            # Persist to DB
+            for key, weight in new_weights.items():
+                parts = key.split(":")
+                src_name = parts[0]
+                city = parts[1] if len(parts) > 1 else "ALL"
+                met = parts[2] if len(parts) > 2 else "all"
+                try:
+                    cursor.execute("""
+                        INSERT INTO source_weights (source_name, city_code, metric, weight, updated_at)
+                        VALUES (?, ?, ?, ?, CURRENT_TIMESTAMP)
+                        ON CONFLICT(source_name, city_code, metric)
+                        DO UPDATE SET weight = ?, updated_at = CURRENT_TIMESTAMP
+                    """, (src_name, city, met, weight, weight))
+                except Exception:
+                    pass
+            self.db.conn.commit()
+
+            # Update global for live use
+            _learned_source_weights = new_weights
+
+            log.info(f"  BAYESIAN SOURCE WEIGHTS updated ({len(new_weights)} entries):")
+            for k, v in sorted(new_weights.items()):
+                if ":" not in k:  # Only show global weights
+                    log.info(f"    {k}: {v:.3f}")
+
+        except Exception as e:
+            log.debug(f"  Source weight update failed: {e}")
 
     def _bayesian_update_gev(self, trades: List[Dict]):
         """
@@ -10855,6 +11433,9 @@ class WinterSoldier:
 
         log.info("All systems initialized. Winter Soldier is ACTIVE.")
 
+        # Load persisted source weights from DB (Metric 1: Bayesian Source Weighting)
+        self._load_persisted_source_weights()
+
         # Re-grade all existing trades using P&L-based logic.
         # 99c limit sell exit with positive P&L = WIN.
         # This ensures the learning system and account summary show
@@ -10997,6 +11578,25 @@ class WinterSoldier:
                 json.dump({"tickers": sorted(self.blacklist)}, f, indent=2)
         except Exception as e:
             log.warning(f"  Failed to save blacklist: {e}")
+
+    def _load_persisted_source_weights(self):
+        """Load previously learned source weights from DB on startup."""
+        global _learned_source_weights
+        try:
+            cursor = self.db.conn.cursor()
+            cursor.execute("SELECT source_name, city_code, metric, weight FROM source_weights")
+            rows = cursor.fetchall()
+            if rows:
+                for row in rows:
+                    src, city, met = row[0], row[1], row[2]
+                    w = row[3]
+                    if city == "ALL" and met == "all":
+                        _learned_source_weights[src] = w
+                    else:
+                        _learned_source_weights[f"{src}:{city}:{met}"] = w
+                log.info(f"  Loaded {len(rows)} persisted source weights from DB")
+        except Exception as e:
+            log.debug(f"  Could not load source weights: {e}")
 
     def _validate_config(self):
         """Validate that all required configuration is present."""
