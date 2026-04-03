@@ -28,7 +28,7 @@ from collections import defaultdict
 from pathlib import Path
 
 DB_PATH = Path(__file__).parent / "data" / "winter_soldier.db"
-STARTING_BALANCE_CENTS = 10_000  # $100.00
+STARTING_BALANCE_CENTS = 45_000  # $450.00
 MAX_CONCURRENT = 8
 CASHOUT_PRICE = 99  # cents — limit sell at 99c
 
