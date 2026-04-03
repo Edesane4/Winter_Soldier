@@ -8345,18 +8345,23 @@ class DeepAnalysisEngine:
             simulations["nws_hourly"] = {"passes": None, "detail": "No hourly forecast"}
 
         # ─── SIMULATION 3: ENSEMBLE SPREAD ───
-        # Use existing Monte Carlo P(YES) — must be < 1% for verification.
+        # Use existing Monte Carlo P(YES) for verification.
+        # LOCK tiers: MC must be < 1% (physics-guaranteed, no tolerance).
+        # ELITE tier: MC must be < 10% (the combined model already weighted
+        # and downranked the MC input — a single raw source shouldn't override
+        # the consensus of 7+ models that produced 99%+ confidence).
         # Skip if MC is the 0.5 default (no ensemble data available).
         mc_p = analysis.get("mc_p_yes")
+        mc_threshold = 0.10 if lock_type == "ELITE" else 0.01
         if mc_p is not None and abs(mc_p - 0.5) > 0.0001:
-            passes = mc_p < 0.01
+            passes = mc_p < mc_threshold
             simulations["ensemble"] = {
                 "p_yes": mc_p,
                 "passes": passes,
-                "detail": f"Ensemble MC P(YES)={mc_p:.4%} {'< 1%' if passes else '>= 1%'}"
+                "detail": f"Ensemble MC P(YES)={mc_p:.4%} {'< ' + f'{mc_threshold:.0%}' if passes else '>= ' + f'{mc_threshold:.0%}'}"
             }
             if not passes:
-                vetoes.append(f"ENSEMBLE: P(YES)={mc_p:.2%} (>= 1%)")
+                vetoes.append(f"ENSEMBLE: P(YES)={mc_p:.2%} (>= {mc_threshold:.0%})")
         else:
             simulations["ensemble"] = {"passes": None, "detail": "No ensemble data (MC=50% is default)"}
 
