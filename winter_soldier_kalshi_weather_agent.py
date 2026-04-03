@@ -9239,11 +9239,13 @@ class TradeExecutor:
         try:
             tg_trade_msg = (
                 f"<b>💥 PEW PEW 💥</b>\n\n"
+                f"<b>Tier:</b> {lock_type}\n"
                 f"<b>Ticker:</b> <code>{ticker}</code>\n"
                 f"<b>Agent Win %:</b> {win_pct:.2f}%\n"
                 f"<b>Total Contracts:</b> {total_contracts}\n"
                 f"<b>Total Wagered:</b> ${total_cost / 100:,.2f}\n"
-                f"<b>Avg Price:</b> {avg_price:.0f}c per contract"
+                f"<b>Avg Price:</b> {avg_price:.0f}c per contract\n"
+                f"<b>Guaranteed Profit:</b> ${total_guaranteed_profit / 100:,.2f} (+{compound_pct:.1f}%)"
             )
             _send_telegram_alert(tg_trade_msg)
         except Exception as e:
@@ -10781,64 +10783,6 @@ class WinterSoldier:
         if not top5:
             lines.append("No candidates this cycle.")
 
-        # Add current forecasted high/low for every market city
-        try:
-            fc_cache = getattr(self, "_city_forecast_cache_snapshot", None) or {}
-            today_str = datetime.date.today().isoformat()
-            if fc_cache:
-                lines.append("<b>FORECASTS</b>")
-                for cc in sorted(CITY_CONFIG.keys()):
-                    city_name = CITY_CONFIG[cc]["name"]
-                    fc = fc_cache.get(cc)
-                    if fc is None:
-                        continue
-
-                    # NWS forecast high/low
-                    nws = fc.get("nws")
-                    nws_hi = nws.get("high") if nws else None
-                    nws_lo = nws.get("low") if nws else None
-
-                    # Multi-model mean (agent's weighted forecast)
-                    mm = fc.get("multi_model")
-                    mm_hi, mm_lo = None, None
-                    if mm:
-                        mm_temps_hi, mm_temps_lo = [], []
-                        for name, mf in mm.items():
-                            if mf.get("high") is not None:
-                                mm_temps_hi.append(mf["high"])
-                            if mf.get("low") is not None:
-                                mm_temps_lo.append(mf["low"])
-                        if mm_temps_hi:
-                            mm_hi = sum(mm_temps_hi) / len(mm_temps_hi)
-                        if mm_temps_lo:
-                            mm_lo = sum(mm_temps_lo) / len(mm_temps_lo)
-
-                    # Observed so far today
-                    obs = fc.get("observations")
-                    obs_hi, obs_lo = None, None
-                    if obs:
-                        today_obs = obs.get(today_str)
-                        if today_obs:
-                            obs_hi = today_obs.get("max")
-                            obs_lo = today_obs.get("min")
-
-                    # Build line: use multi-model mean if available, else NWS
-                    fc_hi = mm_hi if mm_hi is not None else nws_hi
-                    fc_lo = mm_lo if mm_lo is not None else nws_lo
-
-                    hi_str = f"{fc_hi:.0f}" if fc_hi is not None else "?"
-                    lo_str = f"{fc_lo:.0f}" if fc_lo is not None else "?"
-                    obs_str = ""
-                    if obs_hi is not None or obs_lo is not None:
-                        oh = f"{obs_hi:.0f}" if obs_hi is not None else "?"
-                        ol = f"{obs_lo:.0f}" if obs_lo is not None else "?"
-                        obs_str = f"  (now {ol}-{oh})"
-
-                    lines.append(f"  {cc}: H <b>{hi_str}</b> / L <b>{lo_str}</b>{obs_str}")
-                lines.append("")
-        except Exception:
-            pass
-
         # Add prediction accuracy stats
         try:
             acc = self.db.get_candidate_accuracy(last_n_days=7)
@@ -11763,11 +11707,11 @@ class WinterSoldier:
             # Safety: In STRIKER mode, only execute candidates with a confirmed lock type.
             # This prevents non-guaranteed trades from ever reaching the order stage.
             if TRADE_MODE == "striker":
-                # Allow LOCK, STRONG, and CONFIDENT tiers through — all verified
+                # Allow LOCK and ELITE tiers through — all verified by gauntlet
                 ranked = [r for r in ranked
                           if r.get("striker_lock_type") is not None
                           and r.get("trade_side", "no") == "no"
-                          and r.get("confidence_tier") == "LOCK"]
+                          and r.get("confidence_tier") in ("LOCK", "ELITE")]
                 slots = min(slots_available, STRIKER_MAX_TRADES_PER_CYCLE)
             elif TRADE_MODE == "conservative":
                 slots = 1
