@@ -1324,6 +1324,43 @@ class WinterSoldierDB:
                 log.debug(f"  Could not verify trade {ticker}: {e}")
         return corrected
 
+    def cleanup_phantom_losses(self, kalshi_client) -> int:
+        """Cleanup: re-check 'loss' trades that may be phantom (buy never filled).
+
+        Returns the number of trades corrected from 'loss' to 'void'.
+        """
+        cursor = self.conn.cursor()
+        cursor.execute(
+            "SELECT * FROM trades WHERE status = 'resolved' AND resolved_outcome = 'loss'"
+        )
+        losses = [dict(row) for row in cursor.fetchall()]
+        corrected = 0
+        for trade in losses:
+            order_id = trade.get("order_id")
+            ticker = trade.get("ticker")
+            if not order_id or not ticker:
+                continue
+            try:
+                orders = kalshi_client.get_orders(ticker=ticker)
+                buy_filled = False
+                for o in orders:
+                    if o.get("order_id") == order_id:
+                        filled_count = o.get("filled_count", 0) or 0
+                        if filled_count > 0:
+                            buy_filled = True
+                        break
+                if not buy_filled:
+                    self.update_trade(trade["id"], {
+                        "resolved_outcome": "void",
+                        "payout_cents": 0,
+                        "realized_return_pct": 0.0,
+                    })
+                    corrected += 1
+                    log.info(f"  Corrected phantom loss → void: {ticker} (order {order_id})")
+            except Exception as e:
+                log.debug(f"  Could not verify trade {ticker}: {e}")
+        return corrected
+
     def log_trade(self, trade_data: Dict) -> int:
         """Insert a new trade record and return its ID. Thread-safe via WAL mode."""
         cursor = self.conn.cursor()
@@ -3406,6 +3443,11 @@ class WeatherDataEngine:
 
         if not all_member_arrays or hours_ref is None:
             log.warning(f"  Ensemble: no member data from any model for {city_code}")
+            # Cache the failure for 5 minutes to stop hammering a rate-limited API
+            self._ensemble_cache[city_code] = {
+                "data": None,
+                "fetched_at": _time.time() - self._ensemble_cache_ttl + 300,
+            }
             return None
 
         try:
@@ -3490,6 +3532,10 @@ class WeatherDataEngine:
             return result
         except Exception as e:
             log.warning(f"  Ensemble fetch failed for {city_code}: {e}")
+            self._ensemble_cache[city_code] = {
+                "data": None,
+                "fetched_at": _time.time() - self._ensemble_cache_ttl + 300,
+            }
         return None
 
     def get_visual_crossing_forecast(self, city_code: str,
@@ -12541,13 +12587,19 @@ class WinterSoldier:
             except Exception as e:
                 log.error(f"  Fresh start failed: {e}")
 
-        # --- Cleanup phantom wins from previous sessions ---
+        # --- Cleanup phantom wins/losses from previous sessions ---
         try:
             corrected = self.db.cleanup_phantom_wins(self.kalshi)
             if corrected > 0:
                 log.info(f"  Corrected {corrected} phantom win(s) → void (buy orders never filled)")
         except Exception as e:
             log.debug(f"  Phantom win cleanup skipped: {e}")
+        try:
+            corrected = self.db.cleanup_phantom_losses(self.kalshi)
+            if corrected > 0:
+                log.info(f"  Corrected {corrected} phantom loss(es) → void (buy orders never filled)")
+        except Exception as e:
+            log.debug(f"  Phantom loss cleanup skipped: {e}")
 
         # --- Startup position reconciliation ---
         try:
@@ -12598,6 +12650,12 @@ class WinterSoldier:
                         corrected = self.db.cleanup_phantom_wins(self.kalshi)
                         if corrected > 0:
                             log.info(f"  Periodic cleanup: corrected {corrected} phantom win(s) → void")
+                    except Exception:
+                        pass
+                    try:
+                        corrected = self.db.cleanup_phantom_losses(self.kalshi)
+                        if corrected > 0:
+                            log.info(f"  Periodic cleanup: corrected {corrected} phantom loss(es) → void")
                     except Exception:
                         pass
 
