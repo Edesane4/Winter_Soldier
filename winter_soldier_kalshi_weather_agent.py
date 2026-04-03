@@ -8803,28 +8803,28 @@ class TradeExecutor:
             log.error("  ABORT: Account balance is zero!")
             return None
 
-        # --- ONE-WAGER-PER-MARKET: No duplicate bets on the same ticker ---
-        # Check if we already have an active position or pending order on this ticker.
-        # Uses module-level lock to make check-then-execute atomic across concurrent
-        # scan cycles (prevents two cycles from both passing the check simultaneously).
+        # --- RESTING ORDER CHECK: Skip if there's already an unfilled order ---
+        # Prevents stacking limit orders that haven't filled yet. The ticker
+        # exposure cap (applied later) handles total position sizing. This only
+        # blocks concurrent resting orders to avoid orderbook spam.
         with _trade_execution_lock:
             try:
-                existing = self.db.execute(
-                    """SELECT id, status, side, contracts, price_cents
+                resting = self.db.execute(
+                    """SELECT id, status, contracts, price_cents
                        FROM trades
-                       WHERE ticker = ? AND status IN ('placed', 'active', 'resting', 'open')
+                       WHERE ticker = ? AND status IN ('placed', 'resting', 'open')
                        LIMIT 1""",
                     (ticker,)
                 ).fetchone()
-                if existing:
+                if resting:
                     log.info(
-                        f"  DUPLICATE BLOCKED: Already have position on {ticker} "
-                        f"(trade #{existing[0]}, status={existing[1]}, {existing[3]} contracts @ {existing[4]}c). "
-                        f"One wager per market — standing down."
+                        f"  RESTING ORDER EXISTS: {ticker} has unfilled order "
+                        f"(#{resting[0]}, {resting[2]} contracts @ {resting[3]}c). "
+                        f"Waiting for fill before adding more."
                     )
                     return None
             except Exception as e:
-                log.debug(f"  Duplicate ticker check failed (non-blocking): {e}")
+                log.debug(f"  Resting order check failed (non-blocking): {e}")
 
         # --- RE-VALIDATE LOCK AT EXECUTION TIME ---
         # TOCTOU defense: the lock was validated during analysis (potentially 30-60s ago).
@@ -9058,10 +9058,44 @@ class TradeExecutor:
         # Cap is a % of PORTFOLIO VALUE (cash + positions), not just cash.
         # This ensures sizing reflects the full bankroll. But we can only
         # actually spend what's available in cash, so cap at balance_cents.
+        #
+        # TOTAL EXPOSURE CAP: The % limit applies to the TOTAL amount wagered
+        # on this ticker across ALL trades, not per-trade. If we already have
+        # $50 deployed on this ticker and the cap is $112, we can only deploy
+        # $62 more. This prevents the agent from stacking the entire balance
+        # into one ticker across multiple scan cycles.
         position_cap = analysis.get("striker_max_pct", STRIKER_MAX_POSITION_PCT)
-        deployable_cents = min(int(portfolio_cents * position_cap), balance_cents)
-        if deployable_cents < balance_cents:
+        max_for_ticker_cents = int(portfolio_cents * position_cap)
+
+        # Query existing exposure on this ticker (cost of all non-void trades)
+        existing_exposure_cents = 0
+        try:
+            rows = self.db.execute(
+                """SELECT COALESCE(SUM(total_cost_cents), 0)
+                   FROM trades
+                   WHERE ticker = ? AND resolved_outcome != 'void'""",
+                (ticker,)
+            ).fetchone()
+            existing_exposure_cents = rows[0] if rows else 0
+        except Exception:
+            pass
+
+        remaining_cap_cents = max(0, max_for_ticker_cents - existing_exposure_cents)
+        deployable_cents = min(remaining_cap_cents, balance_cents)
+
+        if existing_exposure_cents > 0:
+            log.info(
+                f"  Ticker exposure: ${existing_exposure_cents/100:.2f} already deployed on {ticker}. "
+                f"Cap: ${max_for_ticker_cents/100:.2f} ({position_cap:.0%} of portfolio). "
+                f"Remaining: ${remaining_cap_cents/100:.2f}"
+            )
+        if deployable_cents < balance_cents and existing_exposure_cents == 0:
             log.info(f"  Position cap: {position_cap:.0%} of portfolio → deploying ${deployable_cents/100:.2f} (cash: ${balance_dollars:,.2f})")
+
+        if deployable_cents <= 0:
+            log.info(f"  TICKER CAP REACHED: Already at ${existing_exposure_cents/100:.2f} / ${max_for_ticker_cents/100:.2f} on {ticker}. Standing down.")
+            return None
+
         remaining_budget_cents = deployable_cents
 
         log.info(f"  Orderbook levels: {len(no_levels)}")
