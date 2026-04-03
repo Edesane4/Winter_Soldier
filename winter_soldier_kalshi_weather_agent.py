@@ -7279,23 +7279,31 @@ class DeepAnalysisEngine:
         _nws_hourly = analysis.get("nws_hourly_max")
         _mc_p = analysis.get("mc_p_yes")
         _nws_p = analysis.get("nws_p_yes")
+        _mos_temp = analysis.get("mos_temp")
+        _mos_p = analysis.get("mos_p_yes")
+        _hrrr_temp = analysis.get("hrrr_temp")
+        _hrrr_p = analysis.get("hrrr_p_yes")
 
         # For OBSERVED/PHYSICS locks: MUST have station observations
-        # For ANY lock: MUST have at least 2 of: NWS hourly, MC ensemble, NWS point
+        # For ANY lock: MUST have at least 2 of 6 data sources
         data_sources_present = sum([
             observed_max is not None,
             _nws_hourly is not None,
             _mc_p is not None and abs(_mc_p - 0.5) > 0.0001,  # 0.5 = no data default
             _nws_p is not None,
+            _mos_temp is not None or (_mos_p is not None and abs(_mos_p - 0.5) > 0.0001),
+            _hrrr_temp is not None or (_hrrr_p is not None and abs(_hrrr_p - 0.5) > 0.0001),
         ])
 
         if data_sources_present < 2:
             analysis["rejection_reason"] = (
-                f"DATA VALIDATION FAIL: Only {data_sources_present}/4 data sources present "
+                f"DATA VALIDATION FAIL: Only {data_sources_present}/6 data sources present "
                 f"(obs={'YES' if observed_max is not None else 'NO'}, "
                 f"nws_hr={'YES' if _nws_hourly is not None else 'NO'}, "
                 f"mc={'YES' if (_mc_p is not None and abs(_mc_p - 0.5) > 0.0001) else 'NO'}, "
-                f"nws={'YES' if _nws_p is not None else 'NO'}). "
+                f"nws={'YES' if _nws_p is not None else 'NO'}, "
+                f"mos={'YES' if (_mos_temp is not None or (_mos_p is not None and abs(_mos_p - 0.5) > 0.0001)) else 'NO'}, "
+                f"hrrr={'YES' if (_hrrr_temp is not None or (_hrrr_p is not None and abs(_hrrr_p - 0.5) > 0.0001)) else 'NO'}). "
                 f"Need 2+ sources before any lock can be declared."
             )
             log.warning(f"  {analysis['rejection_reason']}")
@@ -8362,9 +8370,14 @@ class DeepAnalysisEngine:
             elif direction == "below" and (observed_max - threshold) > temp_gap:
                 sources.append(f"OBS({observed_max}°F)")
 
-        # 2. NWS hourly forecast
+        # 2. NWS hourly forecast (temperature OR probability)
         nws_hourly_max = analysis.get("nws_hourly_max")
-        if nws_hourly_max is not None:
+        nws_hourly_p = analysis.get("nws_hourly_p_yes")
+        _nws_hr_counted = False
+        if nws_hourly_p is not None and nws_hourly_p < prob_threshold:
+            sources.append(f"NWS_HR(p={nws_hourly_p:.4f})")
+            _nws_hr_counted = True
+        if not _nws_hr_counted and nws_hourly_max is not None:
             if direction == "above" and (threshold - nws_hourly_max) > temp_gap:
                 sources.append(f"NWS_HR({nws_hourly_max}°F)")
             elif direction == "below" and (nws_hourly_max - threshold) > temp_gap:
