@@ -8437,6 +8437,35 @@ class DeepAnalysisEngine:
 
         # For PHYSICS and SETTLEMENT locks: ALL simulations that ran must pass.
         # Any veto = reject.
+        #
+        # SETTLEMENT LOCK OVERRIDE: NWS hourly is one of the sources that
+        # FORMED the settlement consensus (20°F+ gap from ALL sources).
+        # Adding a 5°F safety buffer to that same NWS hourly forecast and
+        # then vetoing the lock is circular. If the ONLY veto is NWS_HR
+        # and the raw forecast (without buffer) still has a gap from threshold,
+        # override the veto — the 3+ independent source consensus holds.
+        if lock_type == "SETTLEMENT" and vetoes:
+            nws_hr_vetoes = [v for v in vetoes if v.startswith("NWS_HR")]
+            other_vetoes = [v for v in vetoes if not v.startswith("NWS_HR")]
+            if nws_hr_vetoes and not other_vetoes and nws_hourly is not None:
+                # Check the RAW gap (no buffer) between NWS hourly and threshold
+                if direction == "above":
+                    raw_gap = threshold - nws_hourly
+                else:
+                    raw_gap = nws_hourly - threshold
+                if raw_gap > 0:
+                    log.info(
+                        f"  SETTLEMENT LOCK: Overriding NWS hourly veto — raw gap "
+                        f"{raw_gap:.1f}°F without buffer. Settlement consensus from "
+                        f"3+ independent sources with 20°F+ gaps outweighs buffer margin"
+                    )
+                    vetoes = other_vetoes
+                    if "nws_hourly" in simulations:
+                        simulations["nws_hourly"]["passes"] = True
+                        simulations["nws_hourly"]["detail"] += " (overridden: settlement consensus)"
+                    passed = [k for k in ran if simulations[k].get("passes")]
+                    failed = [k for k in ran if not simulations[k].get("passes")]
+
         if vetoes:
             return {
                 "verified": False,
