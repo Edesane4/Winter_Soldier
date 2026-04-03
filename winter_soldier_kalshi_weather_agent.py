@@ -10237,6 +10237,77 @@ class ResolutionEngine:
         cum_return = (net_pnl / total_cost * 100.0) if total_cost > 0 else 0.0
         log.info(f"  Cumulative P&L: {cum_return:+.1f}% (${net_pnl/100:.2f} on ${total_cost/100:.2f} deployed)")
 
+        # --- Source Accuracy Analysis ---
+        # Track which weather sources are most accurate by comparing forecast
+        # temps vs actual CLI settlement values. This data feeds future
+        # source-weighting improvements.
+        self._log_source_accuracy()
+
+    def _log_source_accuracy(self):
+        """
+        Analyze per-source forecast accuracy from signal_calibration data.
+
+        Compares NWS daily forecast, NWS hourly max/min, and CLI settlement
+        values against actual observed temperatures. Logs per-source MAE
+        (Mean Absolute Error) so WS can learn which sources to trust more.
+
+        This cross-references all weather data pulled throughout the day
+        with actual outcomes, enabling the agent to grow smarter daily.
+        """
+        try:
+            cursor = self.db.conn.cursor()
+            # Get all calibration entries with both forecast and observed data
+            cursor.execute("""
+                SELECT city_code, metric,
+                       AVG(ABS(nws_error)) as nws_mae,
+                       AVG(ABS(nws_hourly_error)) as hourly_mae,
+                       COUNT(*) as n_samples,
+                       AVG(nws_error) as nws_bias,
+                       AVG(nws_hourly_error) as hourly_bias
+                FROM signal_calibration
+                WHERE nws_error IS NOT NULL OR nws_hourly_error IS NOT NULL
+                GROUP BY city_code, metric
+                ORDER BY city_code, metric
+            """)
+            rows = cursor.fetchall()
+            if not rows:
+                return
+
+            log.info(f"\n  SOURCE ACCURACY REPORT (from signal_calibration):")
+            log.info(f"  {'City':<5} {'Metric':<6} {'NWS MAE':>8} {'NWS Bias':>9} "
+                     f"{'Hourly MAE':>10} {'Hourly Bias':>11} {'N':>4}")
+            total_nws_mae = []
+            total_hourly_mae = []
+            for row in rows:
+                city, metric = row[0], row[1]
+                nws_mae = row[2]
+                hourly_mae = row[3]
+                n = row[4]
+                nws_bias = row[5]
+                hourly_bias = row[6]
+                nws_str = f"{nws_mae:.1f}°F" if nws_mae is not None else "  N/A"
+                hourly_str = f"{hourly_mae:.1f}°F" if hourly_mae is not None else "     N/A"
+                bias_nws = f"{nws_bias:+.1f}°F" if nws_bias is not None else "   N/A"
+                bias_hr = f"{hourly_bias:+.1f}°F" if hourly_bias is not None else "      N/A"
+                log.info(f"  {city:<5} {metric:<6} {nws_str:>8} {bias_nws:>9} "
+                         f"{hourly_str:>10} {bias_hr:>11} {n:>4}")
+                if nws_mae is not None:
+                    total_nws_mae.append(nws_mae)
+                if hourly_mae is not None:
+                    total_hourly_mae.append(hourly_mae)
+
+            if total_nws_mae:
+                avg_nws = sum(total_nws_mae) / len(total_nws_mae)
+                log.info(f"  Overall NWS daily MAE: {avg_nws:.1f}°F")
+            if total_hourly_mae:
+                avg_hr = sum(total_hourly_mae) / len(total_hourly_mae)
+                log.info(f"  Overall NWS hourly MAE: {avg_hr:.1f}°F")
+            if total_nws_mae and total_hourly_mae:
+                winner = "NWS Hourly" if sum(total_hourly_mae)/len(total_hourly_mae) < sum(total_nws_mae)/len(total_nws_mae) else "NWS Daily"
+                log.info(f"  Most accurate source: {winner}")
+        except Exception as e:
+            log.debug(f"  Source accuracy analysis failed: {e}")
+
     def _bayesian_update_gev(self, trades: List[Dict]):
         """
         Bayesian-update GEV parameters based on realized outcomes.
@@ -10799,6 +10870,7 @@ class WinterSoldier:
     # === TELEGRAM: Send intelligence brief alerts ===
 
     _last_telegram_brief_time: float = 0.0  # throttle: epoch timestamp of last brief sent
+    _last_grading_date: str = ""  # track last date grading was run (once per day at 12pm+ EST)
 
     def _send_telegram(self, message: str):
         """Send a message to the configured Telegram chat. Non-blocking, fire-and-forget."""
@@ -11292,29 +11364,48 @@ class WinterSoldier:
                         self._print_account_summary()
                         return
 
-            # --- Phase 2: Daily Learning ---
-            # Now informed by freshly resolved outcomes
-            log.info("\n[PHASE 2] Daily self-improvement...")
-            self.resolver.daily_learning()
-
-            # --- Phase 2a: Grade yesterday's candidates ---
-            # Check if any candidates from previous days have settled on Kalshi.
-            # Compares our predicted win% against actual market results.
+            # --- Phase 2: Daily Learning + Grading ---
+            # Grading and learning run ONCE per day at 12pm+ EST.
+            # Kalshi settles weather markets overnight and posts results by ~10-11am EST.
+            # Running at 12pm ensures settlement data is available for accurate grading.
+            # This also prevents hammering the Kalshi API with grade_candidates() calls
+            # every 60-second cycle (was making 100+ unnecessary API calls/day).
+            today_str_learning = datetime.date.today().isoformat()
             try:
-                grade_result = self.db.grade_candidates(self.kalshi)
-                if grade_result["total_graded"] > 0:
-                    log.info(f"  CANDIDATE GRADING: {grade_result['total_graded']} graded — "
-                             f"{grade_result['correct']} correct, {grade_result['wrong']} wrong "
-                             f"({grade_result['accuracy_pct']:.0f}% accuracy)")
-                # Show rolling 7-day accuracy
-                accuracy = self.db.get_candidate_accuracy(last_n_days=7)
-                if accuracy["total"] > 0:
-                    log.info(f"  7-DAY PREDICTION ACCURACY: {accuracy['correct']}/{accuracy['total']} "
-                             f"({accuracy['accuracy_pct']:.0f}%) | "
-                             f"Locks: {accuracy['lock_correct']}/{accuracy['lock_correct'] + accuracy['lock_wrong']} "
-                             f"({accuracy['lock_accuracy_pct']:.0f}%)")
-            except Exception as e:
-                log.debug(f"  Candidate grading failed: {e}")
+                et_hour_learning = self.burst_scheduler.get_current_et().hour
+            except Exception:
+                et_hour_learning = 12  # Default to noon if timezone fails
+
+            if et_hour_learning >= 12 and self._last_grading_date != today_str_learning:
+                log.info("\n[PHASE 2] Daily self-improvement (12pm+ EST trigger)...")
+                self.resolver.daily_learning()
+
+                # --- Phase 2a: Grade yesterday's candidates ---
+                # Check if any candidates from previous days have settled on Kalshi.
+                # Compares our predicted win% against actual market results.
+                try:
+                    grade_result = self.db.grade_candidates(self.kalshi)
+                    if grade_result["total_graded"] > 0:
+                        log.info(f"  CANDIDATE GRADING: {grade_result['total_graded']} graded — "
+                                 f"{grade_result['correct']} correct, {grade_result['wrong']} wrong "
+                                 f"({grade_result['accuracy_pct']:.0f}% accuracy)")
+                    # Show rolling 7-day accuracy
+                    accuracy = self.db.get_candidate_accuracy(last_n_days=7)
+                    if accuracy["total"] > 0:
+                        log.info(f"  7-DAY PREDICTION ACCURACY: {accuracy['correct']}/{accuracy['total']} "
+                                 f"({accuracy['accuracy_pct']:.0f}%) | "
+                                 f"Locks: {accuracy['lock_correct']}/{accuracy['lock_correct'] + accuracy['lock_wrong']} "
+                                 f"({accuracy['lock_accuracy_pct']:.0f}%)")
+                except Exception as e:
+                    log.debug(f"  Candidate grading failed: {e}")
+
+                self._last_grading_date = today_str_learning
+                log.info(f"  Daily grading complete — next grading tomorrow at 12pm+ EST")
+            else:
+                if self._last_grading_date == today_str_learning:
+                    log.debug("  [PHASE 2] Grading already completed today, skipping")
+                else:
+                    log.debug(f"  [PHASE 2] Waiting for 12pm EST for grading (current: {et_hour_learning}:xx EST)")
 
             # --- Phase 2b: Check position limits (before scanning) ---
             active_positions = self.db.count_active_positions()
