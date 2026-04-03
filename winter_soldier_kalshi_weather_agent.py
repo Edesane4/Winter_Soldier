@@ -8444,7 +8444,13 @@ class DeepAnalysisEngine:
         # then vetoing the lock is circular. If the ONLY veto is NWS_HR
         # and the raw forecast (without buffer) still has a gap from threshold,
         # override the veto — the 3+ independent source consensus holds.
-        if lock_type == "SETTLEMENT" and vetoes:
+        #
+        # ELITE TIER: Same logic applies. The 99%+ combined probability was
+        # computed FROM NWS hourly (weight 3.0). Buffering that same forecast
+        # to veto the consensus it created is circular. ELITE already requires
+        # 99%+ from the weighted model ensemble — if the only objection is
+        # NWS hourly ± buffer, the consensus holds.
+        if lock_type in ("SETTLEMENT", "ELITE") and vetoes:
             nws_hr_vetoes = [v for v in vetoes if v.startswith("NWS_HR")]
             other_vetoes = [v for v in vetoes if not v.startswith("NWS_HR")]
             if nws_hr_vetoes and not other_vetoes and nws_hourly is not None:
@@ -8455,9 +8461,9 @@ class DeepAnalysisEngine:
                     raw_gap = nws_hourly - threshold
                 if raw_gap > 0:
                     log.info(
-                        f"  SETTLEMENT LOCK: Overriding NWS hourly veto — raw gap "
-                        f"{raw_gap:.1f}°F without buffer. Settlement consensus from "
-                        f"3+ independent sources with 20°F+ gaps outweighs buffer margin"
+                        f"  {lock_type}: Overriding NWS hourly veto — raw gap "
+                        f"{raw_gap:.1f}°F without buffer. Model consensus "
+                        f"outweighs buffer margin"
                     )
                     vetoes = other_vetoes
                     if "nws_hourly" in simulations:
@@ -8474,10 +8480,12 @@ class DeepAnalysisEngine:
                 "simulations": simulations,
             }
 
-        # Must have at least 2 simulations run and pass for PHYSICS locks
+        # Must have at least 2 simulations run and pass for PHYSICS/ELITE
         # (NWS hourly is the lock basis; ensemble/obs may be unavailable),
         # or at least 3 for SETTLEMENT locks which need broader coverage.
-        min_sims = 2 if lock_type == "PHYSICS" else 3
+        # ELITE often lacks observations (early morning scans), so physics
+        # envelope is unavailable — requiring 3 sims blocks valid plays.
+        min_sims = 2 if lock_type in ("PHYSICS", "ELITE") else 3
         if len(passed) < min_sims:
             return {
                 "verified": False,
