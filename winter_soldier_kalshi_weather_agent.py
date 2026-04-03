@@ -185,7 +185,7 @@ MAX_CONCURRENT_POSITIONS = int(os.getenv("MAX_CONCURRENT_POSITIONS", "3"))  # Ma
 #
 # When triggered: deploy up to STRIKER_MAX_POSITION_PCT of bankroll per trade.
 # Even "impossible" outcomes have tail risk (station errors, data bugs). Never all-in.
-STRIKER_MAX_POSITION_PCT = float(os.getenv("STRIKER_MAX_POSITION_PCT", "0.50"))  # 50% of bankroll — even locks have tail risk
+STRIKER_MAX_POSITION_PCT = float(os.getenv("STRIKER_MAX_POSITION_PCT", "0.65"))  # 65% of bankroll for OBSERVED/PHYSICS locks
 STRIKER_MAX_CONCURRENT = int(os.getenv("STRIKER_MAX_CONCURRENT", "8"))    # 8 simultaneous positions — more lock coverage, capital shared via position caps
 STRIKER_MAX_TRADES_PER_CYCLE = int(os.getenv("STRIKER_MAX_TRADES_PER_CYCLE", "20"))  # 20 trades per scan
 STRIKER_CYCLE_MINUTES = int(os.getenv("STRIKER_CYCLE_MINUTES", "1"))      # Scan every 1 minute — speed is the edge, rate limiter handles throttling
@@ -205,7 +205,7 @@ STRIKER_MIN_WIN_PCT = float(os.getenv("STRIKER_MIN_WIN_PCT", "99.0"))     # Only
 #            extremely high confidence. 15% of bankroll. Kelly-sized.
 #            Sell limit 99c. Confidence-decay stop-loss if win% drops < 95%.
 CONFIDENCE_TIER_ELITE_P_NO = float(os.getenv("CONFIDENCE_TIER_ELITE_P_NO", "0.99"))     # P(NO) >= 99%
-CONFIDENCE_TIER_ELITE_POSITION_PCT = float(os.getenv("CONFIDENCE_TIER_ELITE_PCT", "0.15"))  # 15% of bankroll
+CONFIDENCE_TIER_ELITE_POSITION_PCT = float(os.getenv("CONFIDENCE_TIER_ELITE_PCT", "0.20"))  # 20% of bankroll
 CONFIDENCE_TIER_ELITE_MIN_SOURCES = 3   # Minimum corroborating sources for ELITE
 
 # STRONG/CONFIDENT tiers — DISABLED. Kept as config for potential future re-enablement
@@ -5708,6 +5708,37 @@ class DeepAnalysisEngine:
                 if gap_sources >= min_sources:
                     could_lock = True
 
+            # --- ELITE TIER CHECK ---
+            # Even without a physics/settlement lock, a candidate with P(NO) >= 99%
+            # from multiple sources qualifies as ELITE. Compute quick model P(YES)
+            # from available forecasts and pass through if ELITE-eligible.
+            if not could_lock:
+                _p_yes_fn = StatisticalEngine.p_yes_from_forecast
+                _elite_sources = []
+                if nws_temp is not None:
+                    _elite_sources.append(_p_yes_fn(
+                        nws_temp, threshold, direction, 3.0,
+                        range_low=range_low, range_high=range_high))
+                if nws_hourly_max is not None:
+                    _elite_sources.append(_p_yes_fn(
+                        nws_hourly_max, threshold, direction, 2.0,
+                        range_low=range_low, range_high=range_high))
+                if multi_result:
+                    _mm_temps = [f.get(metric) for f in multi_result.values()
+                                 if f.get(metric) is not None]
+                    if _mm_temps:
+                        _elite_sources.append(_p_yes_fn(
+                            float(np.mean(_mm_temps)), threshold, direction, 3.0,
+                            range_low=range_low, range_high=range_high))
+                if _elite_sources:
+                    _quick_p_yes = sum(_elite_sources) / len(_elite_sources)
+                    _quick_p_no = 1.0 - _quick_p_yes
+                    if _quick_p_no >= CONFIDENCE_TIER_ELITE_P_NO:
+                        could_lock = True  # ELITE-eligible — pass to deep analysis
+                        log.info(f"  ELITE PRESCREEN PASS {candidate.get('ticker')}: "
+                                 f"quick P(NO)={_quick_p_no:.4%} >= {CONFIDENCE_TIER_ELITE_P_NO:.0%} "
+                                 f"from {len(_elite_sources)} sources")
+
             if not could_lock:
                 return None  # Fast reject — no lock possible
 
@@ -5990,6 +6021,38 @@ class DeepAnalysisEngine:
             if settlement_sources >= 3:
                 log.info(f"\n  SETTLEMENT-CHECK {ticker}: {settlement_sources} sources show impossibility")
                 return self._full_analysis(candidate, prefetched, analysis)
+
+            # --- ELITE TIER: No physics/settlement lock, but model consensus >= 99% ---
+            # Compute quick P(YES) from available sources. If P(NO) >= ELITE threshold,
+            # proceed to full analysis where _striker_gate will assign ELITE tier.
+            _elite_p_sources = []
+            if nws_temp is not None:
+                _elite_p_sources.append(_p_yes_fn(
+                    nws_temp, threshold, direction, 3.0,
+                    range_low=range_low, range_high=range_high))
+            if nws_hourly_max is not None:
+                _elite_p_sources.append(_p_yes_fn(
+                    nws_hourly_max, threshold, direction, 2.0,
+                    range_low=range_low, range_high=range_high))
+            if multi_result:
+                _mm = [f.get(metric) for f in multi_result.values() if f.get(metric) is not None]
+                if _mm:
+                    _elite_p_sources.append(_p_yes_fn(
+                        float(np.mean(_mm)), threshold, direction, 3.0,
+                        range_low=range_low, range_high=range_high))
+            if vc:
+                _vc_t = vc.get("high") if metric == "high" else vc.get("low")
+                if _vc_t is not None:
+                    _elite_p_sources.append(_p_yes_fn(
+                        _vc_t, threshold, direction, 3.0,
+                        range_low=range_low, range_high=range_high))
+            if _elite_p_sources:
+                _elite_p_yes = sum(_elite_p_sources) / len(_elite_p_sources)
+                if (1.0 - _elite_p_yes) >= CONFIDENCE_TIER_ELITE_P_NO:
+                    log.info(f"\n  ELITE-CHECK {ticker}: quick P(NO)={(1.0 - _elite_p_yes):.4%} >= "
+                             f"{CONFIDENCE_TIER_ELITE_P_NO:.0%} from {len(_elite_p_sources)} sources — "
+                             f"proceeding to full analysis")
+                    return self._full_analysis(candidate, prefetched, analysis)
 
             # No lock possible — fast reject
             # Compute quick winning probability estimate from available forecast data
@@ -7799,15 +7862,15 @@ class DeepAnalysisEngine:
 
         # Position sizing by lock/tier type (% of PORTFOLIO VALUE, not just cash):
         #   OBSERVED/PHYSICS: 50% of portfolio — physically impossible, time has passed
-        #   SETTLEMENT:       25% of portfolio — all sources unanimous but no physics proof
-        #   ELITE:            15% of portfolio — 99%+ model consensus, NOT a lock
+        #   SETTLEMENT:       30% of portfolio — all sources unanimous but no physics proof
+        #   ELITE:            20% of portfolio — 99%+ model consensus, NOT a lock
         # LOCKs are 100% projected win. ELITE uses actual projected win%.
         if lock_type in ("OBSERVED", "PHYSICS"):
-            analysis["striker_max_pct"] = STRIKER_MAX_POSITION_PCT  # 0.50
+            analysis["striker_max_pct"] = STRIKER_MAX_POSITION_PCT  # 0.65
             analysis["projected_win_pct"] = 100.0
             analysis["confidence_tier"] = "LOCK"
         elif lock_type == "SETTLEMENT":
-            analysis["striker_max_pct"] = 0.25
+            analysis["striker_max_pct"] = 0.30
             analysis["projected_win_pct"] = 100.0
             analysis["confidence_tier"] = "LOCK"
         elif lock_type == "ELITE":
@@ -7818,7 +7881,7 @@ class DeepAnalysisEngine:
             analysis["confidence_tier"] = "ELITE"
         else:
             # Should never reach here — all lock types covered above
-            analysis["striker_max_pct"] = 0.25
+            analysis["striker_max_pct"] = 0.30
             analysis["projected_win_pct"] = 100.0
             analysis["confidence_tier"] = "LOCK"
 
@@ -7939,7 +8002,7 @@ class DeepAnalysisEngine:
         # LOCK only. Position cap starts at 75% (OBS/PHYS) or 25% (SETTLEMENT).
         # If market strongly disagrees (NO price is low), reduce further.
         # This is a safety layer — if a lock is real, NO price should be high.
-        base_cap = analysis["striker_max_pct"]  # 0.75 or 0.25 from lock type
+        base_cap = analysis["striker_max_pct"]  # 0.65 or 0.30 from lock type
         if no_price_cents >= 70:
             position_cap = base_cap                   # Market agrees — full allocation
         elif no_price_cents >= 40:
