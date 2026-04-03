@@ -7751,10 +7751,10 @@ class DeepAnalysisEngine:
         analysis["recommendation"] = "EXECUTE"
         analysis["trade_side"] = "no"
 
-        # Position sizing by lock/tier type:
-        #   OBSERVED/PHYSICS: 50% of balance — physically impossible, time has passed
-        #   SETTLEMENT:       25% of balance — all sources unanimous but no physics proof
-        #   ELITE:            15% of balance — 99%+ model consensus, NOT a lock
+        # Position sizing by lock/tier type (% of PORTFOLIO VALUE, not just cash):
+        #   OBSERVED/PHYSICS: 50% of portfolio — physically impossible, time has passed
+        #   SETTLEMENT:       25% of portfolio — all sources unanimous but no physics proof
+        #   ELITE:            15% of portfolio — 99%+ model consensus, NOT a lock
         # LOCKs are 100% projected win. ELITE uses actual projected win%.
         if lock_type in ("OBSERVED", "PHYSICS"):
             analysis["striker_max_pct"] = STRIKER_MAX_POSITION_PCT  # 0.50
@@ -8697,6 +8697,39 @@ class TradeExecutor:
         else:
             return self._execute_kelly_sized(analysis)
 
+    def _get_portfolio_value_cents(self) -> int:
+        """
+        Compute total portfolio value in cents: cash balance + open position MTM.
+
+        Position sizing uses portfolio value (not just cash available) so that
+        percentage caps reflect the agent's full bankroll. A 50% cap on a $350
+        portfolio = $175 deployable, regardless of how much is cash vs positions.
+        """
+        cash_cents = self.kalshi.get_balance()
+        positions_cents = 0
+        try:
+            positions = self.kalshi.get_positions()
+            for pos in positions:
+                position_qty = pos.get("position", 0)
+                if position_qty != 0:
+                    ticker = pos.get("ticker", "")
+                    try:
+                        market = self.kalshi.get_market(ticker)
+                        if position_qty < 0:
+                            # Long NO: value = |qty| × NO bid price
+                            no_bid = 100 - (market.get("yes_ask", 0) or 50)
+                            positions_cents += abs(position_qty) * max(no_bid, 0)
+                        else:
+                            # Long YES: value = qty × YES bid price
+                            yes_bid = market.get("yes_bid", 0) or 0
+                            positions_cents += position_qty * yes_bid
+                    except Exception:
+                        cost = pos.get("total_traded", 0) or 0
+                        positions_cents += abs(cost)
+        except Exception:
+            pass
+        return cash_cents + positions_cents
+
     def _execute_striker(self, analysis: Dict) -> Optional[int]:
         """
         Execute a STRIKER-mode trade on a GUARANTEED outcome.
@@ -8710,9 +8743,13 @@ class TradeExecutor:
         ticker = analysis["ticker"]
         lock_type = analysis.get("striker_lock_type", "UNKNOWN")
 
-        # --- Get CURRENT account balance ---
+        # --- Get CURRENT balances ---
+        # Cash available = what we can actually spend right now
+        # Portfolio value = cash + open positions MTM (for % cap calculation)
         balance_cents = self.kalshi.get_balance()
         balance_dollars = balance_cents / 100.0
+        portfolio_cents = self._get_portfolio_value_cents()
+        portfolio_dollars = portfolio_cents / 100.0
 
         win_pct = analysis.get("projected_win_pct", 100.0)
 
@@ -8723,7 +8760,7 @@ class TradeExecutor:
         log.info(f"  Title: {analysis.get('title', 'N/A')}")
         log.info(f"  Lock: {analysis.get('striker_lock_reason', 'N/A')}")
         log.info(f"  Current Projected Winning %%: {win_pct:.4f}%%")
-        log.info(f"  CURRENT balance: ${balance_dollars:,.2f}")
+        log.info(f"  Portfolio value: ${portfolio_dollars:,.2f}  (cash: ${balance_dollars:,.2f})")
 
         if balance_cents <= 0:
             log.error("  ABORT: Account balance is zero!")
@@ -8981,10 +9018,13 @@ class TradeExecutor:
         consecutive_failures = 0  # Reset for each sweep — never carry across markets
 
         # --- Apply position cap from verification gauntlet ---
+        # Cap is a % of PORTFOLIO VALUE (cash + positions), not just cash.
+        # This ensures sizing reflects the full bankroll. But we can only
+        # actually spend what's available in cash, so cap at balance_cents.
         position_cap = analysis.get("striker_max_pct", STRIKER_MAX_POSITION_PCT)
-        deployable_cents = int(balance_cents * position_cap)
+        deployable_cents = min(int(portfolio_cents * position_cap), balance_cents)
         if deployable_cents < balance_cents:
-            log.info(f"  Position cap: {position_cap:.0%} → deploying ${deployable_cents/100:.2f} of ${balance_dollars:,.2f}")
+            log.info(f"  Position cap: {position_cap:.0%} of portfolio → deploying ${deployable_cents/100:.2f} (cash: ${balance_dollars:,.2f})")
         remaining_budget_cents = deployable_cents
 
         log.info(f"  Orderbook levels: {len(no_levels)}")
