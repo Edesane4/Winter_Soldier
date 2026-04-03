@@ -10365,9 +10365,11 @@ class ResolutionEngine:
                 city_metric_errors[key]["surprises"] += 1
 
         # Apply Bayesian update: if a city has higher surprise rate than expected,
-        # shift GEV shape toward heavier tails (more conservative, fewer locks)
-        if not hasattr(self, '_gev_adjustments'):
-            _learned_gev_adjustments = {}
+        # shift GEV shape toward heavier tails (more conservative, fewer locks).
+        # BUG FIX: Previously created a local variable that shadowed the module-level
+        # _learned_gev_adjustments dict, resetting all learning every call. Now
+        # correctly writes to the module-level global that _get_gev_shape() reads.
+        global _learned_gev_adjustments
 
         SHRINKAGE_ALPHA = 0.05  # Small: don't overreact to single trades
         for (city_code, metric), stats in city_metric_errors.items():
