@@ -242,6 +242,7 @@ API_RATE_LIMIT_CALLS_PER_MINUTE = {
     "open_meteo": 55,     # Open-Meteo free tier: ~600/min shared (55 conservative)
     "ensemble": 10,       # Ensemble API: separate endpoint, much stricter
     "visual_crossing": 15, # VC: free tier 250 calls/day ≈ 15/min budget for 1-min cycles
+    "awc": 30,            # Aviation Weather Center: no documented limit, conservative
 }
 # Rate budget per 1-minute cycle (10 cities):
 #   NWS:     7 calls/city × 10 cities = 70/cycle (exceeds 55/min → limiter adds ~15s delay)
@@ -2227,6 +2228,7 @@ class WeatherDataEngine:
 
         try:
             # Step 1: Get forecast office/grid from coordinates
+            self._rate_limiter.wait_if_needed("nws")
             points_url = f"https://api.weather.gov/points/{cfg['lat']},{cfg['lon']}"
             resp = self._thread_session.get(points_url, timeout=15)
             if resp.status_code != 200:
@@ -2309,6 +2311,7 @@ class WeatherDataEngine:
     def _get_nws_hourly_via_points(self, cfg: Dict) -> Optional[Dict[str, float]]:
         """Fallback: fetch hourly forecast via points API when gridpoint is not configured."""
         try:
+            self._rate_limiter.wait_if_needed("nws")
             points_url = f"https://api.weather.gov/points/{cfg['lat']},{cfg['lon']}"
             resp = self._thread_session.get(points_url, timeout=15)
             if resp.status_code != 200:
@@ -2613,6 +2616,7 @@ class WeatherDataEngine:
             return None
 
         try:
+            self._rate_limiter.wait_if_needed("nws")
             url = f"https://api.weather.gov/stations/{station_id}/observations/latest"
             resp = self._thread_session.get(url, timeout=15)
             if resp.status_code != 200:
@@ -2684,6 +2688,7 @@ class WeatherDataEngine:
 
         try:
             # Aviation Weather Center API — returns both METAR and SPECI
+            self._rate_limiter.wait_if_needed("awc")
             url = "https://aviationweather.gov/api/data/metar"
             params = {
                 "ids": station_id,
@@ -2814,6 +2819,7 @@ class WeatherDataEngine:
         try:
             # NWS API: fetch recent CLI (Daily Climate Report) products
             # CLI is the daily report; CLM is the monthly report
+            self._rate_limiter.wait_if_needed("nws")
             url = f"https://api.weather.gov/products/types/CLI/locations/{cli_station}"
             resp = self._thread_session.get(url, timeout=20)
             if resp.status_code != 200:
