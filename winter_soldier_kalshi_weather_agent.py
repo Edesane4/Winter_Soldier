@@ -5748,7 +5748,8 @@ class DeepAnalysisEngine:
             if not could_lock:
                 return None  # Fast reject — no lock possible
 
-        # Return all fetched data so analyze_candidate can reuse it
+        # Return all fetched data so analyze_candidate can reuse it.
+        # Include MOS and HRRR to prevent redundant API re-fetches in _full_analysis.
         return {
             "nws": nws_result,
             "hourly": hourly_result,
@@ -5756,6 +5757,8 @@ class DeepAnalysisEngine:
             "vc": city_forecasts.get("vc"),
             "multi_model": multi_result,
             "ensemble": city_forecasts.get("ensemble"),
+            "mos": city_forecasts.get("mos"),
+            "hrrr": city_forecasts.get("hrrr"),
             "nws_temp": nws_temp,
             "nws_hourly_max": nws_hourly_max,
             "observed_max": observed_max,
@@ -8158,7 +8161,33 @@ class DeepAnalysisEngine:
             elif direction == "below" and (multi_mean - threshold) > temp_gap:
                 sources.append(f"MULTI({multi_count}m,{multi_mean:.0f}°F)")
 
-        # 8. NWS CLI (Daily Climate Report) — KALSHI'S EXACT SETTLEMENT SOURCE
+        # 8. MOS bias-corrected forecast (NOAA Model Output Statistics)
+        # Independent post-processing of GFS — different from raw GFS outputs
+        # because MOS applies station-specific regression corrections.
+        mos_temp = analysis.get("mos_temp")
+        mos_p = analysis.get("mos_p_yes")
+        if mos_p is not None and mos_p < prob_threshold:
+            sources.append(f"MOS(p={mos_p:.4f})")
+        elif mos_temp is not None:
+            if direction == "above" and (threshold - mos_temp) > temp_gap:
+                sources.append(f"MOS({mos_temp}°F)")
+            elif direction == "below" and (mos_temp - threshold) > temp_gap:
+                sources.append(f"MOS({mos_temp}°F)")
+
+        # 9. HRRR 3km convection-allowing model (highest resolution)
+        # Truly independent — different model core, different resolution,
+        # different data assimilation from GFS family.
+        hrrr_temp = analysis.get("hrrr_temp")
+        hrrr_p = analysis.get("hrrr_p_yes")
+        if hrrr_p is not None and hrrr_p < prob_threshold:
+            sources.append(f"HRRR(p={hrrr_p:.4f})")
+        elif hrrr_temp is not None:
+            if direction == "above" and (threshold - hrrr_temp) > temp_gap:
+                sources.append(f"HRRR({hrrr_temp}°F)")
+            elif direction == "below" and (hrrr_temp - threshold) > temp_gap:
+                sources.append(f"HRRR({hrrr_temp}°F)")
+
+        # 10. NWS CLI (Daily Climate Report) — KALSHI'S EXACT SETTLEMENT SOURCE
         # If a preliminary or final CLI is available, it's the strongest possible
         # corroboration because it IS what Kalshi grades on.
         cli_temp = analysis.get("cli_temp")
@@ -8188,7 +8217,8 @@ class DeepAnalysisEngine:
         today_str = datetime.date.today().isoformat()
         is_same_day = (target_date_str == today_str)
         for src_name, src_temp in [("OBS", observed_max), ("NWS_HR", nws_hourly_max),
-                                    ("MULTI", multi_mean), ("CLI", cli_temp)]:
+                                    ("MULTI", multi_mean), ("MOS", mos_temp),
+                                    ("HRRR", hrrr_temp), ("CLI", cli_temp)]:
             if src_temp is None:
                 continue
             # Multi-model daily forecast includes hours already elapsed — for
@@ -8218,7 +8248,8 @@ class DeepAnalysisEngine:
         # Any source giving YES a double-digit probability means NOT certain.
         contradiction_threshold = 0.10
 
-        for src_name, src_p in [("NWS", nws_p), ("VC", vc_p), ("MC", mc_p)]:
+        for src_name, src_p in [("NWS", nws_p), ("VC", vc_p), ("MC", mc_p),
+                                ("MOS", mos_p), ("HRRR", hrrr_p)]:
             if src_p is not None and src_p > contradiction_threshold:
                 # Skip MC default value — 0.5 means "no ensemble data", not a prediction
                 if src_name == "MC" and abs(src_p - 0.5) < 0.0001:
@@ -8267,6 +8298,10 @@ class DeepAnalysisEngine:
         else:
             if multi_mean is not None:
                 temp_readings.append(("MULTI", multi_mean))
+            if mos_temp is not None:
+                temp_readings.append(("MOS", mos_temp))
+            if hrrr_temp is not None:
+                temp_readings.append(("HRRR", hrrr_temp))
             if cli_temp is not None:
                 temp_readings.append(("CLI", cli_temp))
 
@@ -8287,14 +8322,15 @@ class DeepAnalysisEngine:
         # them as independent sources is the root cause of overconfidence.
         #
         # Source families:
-        #   GFS-FAMILY:   NWS_HR, NWS, MC (all GFS-derived)
+        #   GFS-FAMILY:   NWS_HR, NWS, MC, MOS (all GFS-derived;
+        #                 MOS is statistical post-processing of GFS)
         #   INDEPENDENT:  OBS (station), VC (proprietary), CLI (settlement),
         #                 MULTI (ECMWF/ICON/JMA dominate when GFS-independent
-        #                 models outnumber GFS)
+        #                 models outnumber GFS), HRRR (separate 3km model)
         #
         # Rule: GFS-family counts as AT MOST 1 source. Total independent
         # count = independent_sources + min(gfs_family_count, 1).
-        gfs_family_prefixes = ("NWS_HR", "NWS(", "MC(")
+        gfs_family_prefixes = ("NWS_HR", "NWS(", "MC(", "MOS(")
         gfs_count = sum(1 for s in sources if any(s.startswith(p) for p in gfs_family_prefixes))
         independent_count = len(sources) - gfs_count
         # GFS family contributes at most 1 to the count
