@@ -2240,7 +2240,7 @@ class WeatherDataEngine:
         # GFS ensemble updates every 6h, but same-day markets need fresher data.
         # 30 minutes balances freshness vs rate limit (ensemble API is strict: 10/min).
         self._ensemble_cache = {}
-        self._ensemble_cache_ttl = 1800  # 30 minutes in seconds (was 2h — too stale for same-day)
+        self._ensemble_cache_ttl = 7200  # 2 hours — GFS updates every 6h, ECMWF every 12h; 30 min was too aggressive and caused constant 429s
 
         # Cross-cycle city forecast cache: avoids redundant NWS/VC/multi-model calls.
         # NWS forecasts update every 1-2 hours. Cache for 10 minutes to reduce
@@ -3452,9 +3452,9 @@ class WeatherDataEngine:
             log.info(f"  Multi-model: {len(results)}/7 models OK for {city_code} on {target_date}")
             self._multi_model_cache[cache_key] = {"data": results, "fetched_at": _mm_time.time()}
             return results
-        # Cache None for 5 minutes only (not full 30 min) so we retry sooner
-        self._multi_model_cache[cache_key] = {"data": None, "fetched_at": _mm_time.time() - self._multi_model_cache_ttl + 300}
-        log.info(f"  Multi-model: no data for {city_code} on {target_date} — will retry in ~5 min")
+        # Cache None for 15 minutes — retrying sooner just burns rate limit budget
+        self._multi_model_cache[cache_key] = {"data": None, "fetched_at": _mm_time.time() - self._multi_model_cache_ttl + 900}
+        log.info(f"  Multi-model: no data for {city_code} on {target_date} — will retry in ~15 min")
         return None
 
     def select_best_forecast(self, multi_model: Dict, market_fair_value: float,
@@ -3567,7 +3567,15 @@ class WeatherDataEngine:
                     if resp.status_code == 200:
                         break
                     elif resp.status_code == 429:
-                        wait = 2 ** (attempt + 1)
+                        # Check Retry-After header for smarter backoff
+                        retry_after = resp.headers.get("Retry-After")
+                        if retry_after:
+                            try:
+                                wait = min(int(retry_after), 60)
+                            except ValueError:
+                                wait = 2 ** (attempt + 1)
+                        else:
+                            wait = 2 ** (attempt + 1)
                         if attempt < max_retries - 1:
                             log.info(f"  Ensemble API rate-limited for {city_code}/{model_name}, retrying in {wait}s...")
                             _time.sleep(wait)
@@ -3651,10 +3659,11 @@ class WeatherDataEngine:
 
         if not all_member_arrays or hours_ref is None:
             log.warning(f"  Ensemble: no member data from any model for {city_code}")
-            # Cache the failure for 5 minutes to stop hammering a rate-limited API
+            # Cache the failure for 30 minutes — if rate-limited, retrying sooner
+            # just burns through rate limit budget and gets 429 again
             self._ensemble_cache[city_code] = {
                 "data": None,
-                "fetched_at": _time.time() - self._ensemble_cache_ttl + 300,
+                "fetched_at": _time.time() - self._ensemble_cache_ttl + 1800,
             }
             return None
 
@@ -4005,9 +4014,9 @@ class WeatherDataEngine:
                 log.debug(f"  HRRR fetch failed for {city_code}: {e}")
                 break
 
-        # Cache failure for 5 min to avoid hammering
+        # Cache failure for 15 min — retrying sooner just burns rate limit budget
         self._hrrr_cache[cache_key] = {
-            "data": None, "fetched_at": _hrrr_time.time() - self._hrrr_cache_ttl + 300
+            "data": None, "fetched_at": _hrrr_time.time() - self._hrrr_cache_ttl + 900
         }
         return None
 
@@ -7279,23 +7288,31 @@ class DeepAnalysisEngine:
         _nws_hourly = analysis.get("nws_hourly_max")
         _mc_p = analysis.get("mc_p_yes")
         _nws_p = analysis.get("nws_p_yes")
+        _mos_temp = analysis.get("mos_temp")
+        _mos_p = analysis.get("mos_p_yes")
+        _hrrr_temp = analysis.get("hrrr_temp")
+        _hrrr_p = analysis.get("hrrr_p_yes")
 
         # For OBSERVED/PHYSICS locks: MUST have station observations
-        # For ANY lock: MUST have at least 2 of: NWS hourly, MC ensemble, NWS point
+        # For ANY lock: MUST have at least 2 of 6 data sources
         data_sources_present = sum([
             observed_max is not None,
             _nws_hourly is not None,
             _mc_p is not None and abs(_mc_p - 0.5) > 0.0001,  # 0.5 = no data default
             _nws_p is not None,
+            _mos_temp is not None or (_mos_p is not None and abs(_mos_p - 0.5) > 0.0001),
+            _hrrr_temp is not None or (_hrrr_p is not None and abs(_hrrr_p - 0.5) > 0.0001),
         ])
 
         if data_sources_present < 2:
             analysis["rejection_reason"] = (
-                f"DATA VALIDATION FAIL: Only {data_sources_present}/4 data sources present "
+                f"DATA VALIDATION FAIL: Only {data_sources_present}/6 data sources present "
                 f"(obs={'YES' if observed_max is not None else 'NO'}, "
                 f"nws_hr={'YES' if _nws_hourly is not None else 'NO'}, "
                 f"mc={'YES' if (_mc_p is not None and abs(_mc_p - 0.5) > 0.0001) else 'NO'}, "
-                f"nws={'YES' if _nws_p is not None else 'NO'}). "
+                f"nws={'YES' if _nws_p is not None else 'NO'}, "
+                f"mos={'YES' if (_mos_temp is not None or (_mos_p is not None and abs(_mos_p - 0.5) > 0.0001)) else 'NO'}, "
+                f"hrrr={'YES' if (_hrrr_temp is not None or (_hrrr_p is not None and abs(_hrrr_p - 0.5) > 0.0001)) else 'NO'}). "
                 f"Need 2+ sources before any lock can be declared."
             )
             log.warning(f"  {analysis['rejection_reason']}")
@@ -8362,9 +8379,14 @@ class DeepAnalysisEngine:
             elif direction == "below" and (observed_max - threshold) > temp_gap:
                 sources.append(f"OBS({observed_max}°F)")
 
-        # 2. NWS hourly forecast
+        # 2. NWS hourly forecast (temperature OR probability)
         nws_hourly_max = analysis.get("nws_hourly_max")
-        if nws_hourly_max is not None:
+        nws_hourly_p = analysis.get("nws_hourly_p_yes")
+        _nws_hr_counted = False
+        if nws_hourly_p is not None and nws_hourly_p < prob_threshold:
+            sources.append(f"NWS_HR(p={nws_hourly_p:.4f})")
+            _nws_hr_counted = True
+        if not _nws_hr_counted and nws_hourly_max is not None:
             if direction == "above" and (threshold - nws_hourly_max) > temp_gap:
                 sources.append(f"NWS_HR({nws_hourly_max}°F)")
             elif direction == "below" and (nws_hourly_max - threshold) > temp_gap:
@@ -12223,6 +12245,7 @@ class WinterSoldier:
                 ensemble_ok = 0
                 ensemble_fail = 0
                 ensemble_cached = 0
+                consecutive_fails = 0
                 for cc in city_forecast_cache:
                     if city_forecast_cache[cc] is None:
                         continue
@@ -12231,17 +12254,27 @@ class WinterSoldier:
                     if existing and (_ens_time.time() - existing["fetched_at"]) < self.analyzer.weather._ensemble_cache_ttl:
                         city_forecast_cache[cc]["ensemble"] = existing["data"]
                         ensemble_cached += 1
+                        consecutive_fails = 0
+                        continue
+                    # Early abort: if 2 consecutive cities failed (429), the endpoint
+                    # is rate-limited — stop burning budget on remaining cities
+                    if consecutive_fails >= 2:
+                        log.info(f"  Ensemble: skipping {cc} (2 consecutive fails — endpoint rate-limited)")
+                        ensemble_fail += 1
                         continue
                     try:
                         ens_data = self.analyzer.weather.get_ensemble_forecast(cc)
                         city_forecast_cache[cc]["ensemble"] = ens_data
                         if ens_data is not None:
                             ensemble_ok += 1
+                            consecutive_fails = 0
                         else:
                             ensemble_fail += 1
+                            consecutive_fails += 1
                     except Exception as e:
                         log.debug(f"  Ensemble fetch failed for {cc}: {e}")
                         ensemble_fail += 1
+                        consecutive_fails += 1
                     _ens_time.sleep(6)  # 6s between cities — ensemble endpoint is strict
                 total = ensemble_ok + ensemble_fail + ensemble_cached
                 if total > 0:
