@@ -5670,14 +5670,46 @@ class DeepAnalysisEngine:
                         if range_low_ps is not None and range_high_ps is not None:
                             _obs_gap = max(_obs_temp - range_high_ps, range_low_ps - _obs_temp)
 
-                if _obs_gap > 15.0:
+                if _obs_gap > 10.0:
                     log.info(f"  Hours-to-extreme={_h_to_ext:.0f}h > {MAX_HOURS_TO_PEAK_MIN:.0f}h "
-                             f"BUT observed gap={_obs_gap:.0f}°F > 15°F — BYPASSING time gate")
+                             f"BUT observed gap={_obs_gap:.0f}°F > 10°F — BYPASSING time gate")
                 else:
-                    log.debug(f"  Prescreen reject {candidate.get('ticker')}: "
-                              f"{'high' if metric == 'high' else 'low'} is {_h_to_ext:.0f}h away"
-                              f"{f', obs_gap={_obs_gap:.0f}°F (< 15°F bypass)' if _obs_temp else ''}")
-                    return None
+                    # Check ELITE bypass: if available sources show P(NO) >= 99%,
+                    # let the candidate through for full analysis. ELITE locks use
+                    # model consensus, not physics projection — hours gate doesn't apply.
+                    _elite_bypass = False
+                    _ps_sources = []
+                    # Get NWS hourly forecast temp for quick P(YES) check
+                    _hr_result = city_forecasts.get("hourly")
+                    _hr_key = "daily_max" if metric == "high" else "daily_min"
+                    _hr_temp = None
+                    if _hr_result and target_date_str and _hr_key in _hr_result:
+                        _hr_temp = _hr_result[_hr_key].get(target_date_str)
+                    if _hr_temp is not None:
+                        _ps_p = StatisticalEngine.p_yes_from_forecast(
+                            _hr_temp, threshold, direction, 2.0,
+                            range_low=candidate.get("range_low"),
+                            range_high=candidate.get("range_high"))
+                        _ps_sources.append(_ps_p)
+                    if _obs_temp is not None:
+                        _ps_p2 = StatisticalEngine.p_yes_from_forecast(
+                            _obs_temp, threshold, direction, 2.0,
+                            range_low=candidate.get("range_low"),
+                            range_high=candidate.get("range_high"))
+                        _ps_sources.append(_ps_p2)
+                    if _ps_sources:
+                        _ps_avg = sum(_ps_sources) / len(_ps_sources)
+                        if (1.0 - _ps_avg) >= CONFIDENCE_TIER_ELITE_P_NO:
+                            _elite_bypass = True
+                            log.info(f"  Hours-to-extreme={_h_to_ext:.0f}h > {MAX_HOURS_TO_PEAK_MIN:.0f}h "
+                                     f"BUT quick P(NO)={1.0 - _ps_avg:.4%} >= {CONFIDENCE_TIER_ELITE_P_NO:.0%} "
+                                     f"— ELITE candidate bypasses time gate")
+
+                    if not _elite_bypass:
+                        log.debug(f"  Prescreen reject {candidate.get('ticker')}: "
+                                  f"{'high' if metric == 'high' else 'low'} is {_h_to_ext:.0f}h away"
+                                  f"{f', obs_gap={_obs_gap:.0f}°F (< 10°F bypass)' if _obs_temp else ''}")
+                        return None
 
         nws_result = city_forecasts.get("nws")
         hourly_result = city_forecasts.get("hourly")
@@ -7367,36 +7399,47 @@ class DeepAnalysisEngine:
                 hours_to_extreme = 0
 
             if hours_to_extreme > MAX_HOURS_TO_PEAK_MIN:
-                # Bypass: if observations already show massive gap from strike,
-                # the outcome is near-decided regardless of time horizon.
-                _obs_gap_bypass = 0
-                if observed_max is not None:
-                    if direction == "above":
-                        _obs_gap_bypass = threshold - observed_max
-                    elif direction == "below":
-                        _obs_gap_bypass = observed_max - threshold
-                    elif direction == "range":
-                        range_low_g = candidate.get("range_low")
-                        range_high_g = candidate.get("range_high")
-                        if range_low_g is not None and range_high_g is not None:
-                            _obs_gap_bypass = max(observed_max - range_high_g, range_low_g - observed_max)
-
-                if _obs_gap_bypass > 15.0:
+                # Bypass 1: ELITE-eligible candidates use model consensus, not physics
+                # projection. P(NO) >= 99% already accounts for time uncertainty.
+                # The hours gate was designed for PHYSICS locks (heating/cooling rates),
+                # not model probability consensus.
+                _elite_p_no = 1.0 - model_p_yes
+                if _elite_p_no >= CONFIDENCE_TIER_ELITE_P_NO:
                     log.info(
-                        f"  HOURS-TO-EXTREME BYPASS: {_extreme_label} is {hours_to_extreme:.0f}h away "
-                        f"(>{MAX_HOURS_TO_PEAK_MIN:.0f}h) but observed gap={_obs_gap_bypass:.0f}°F "
-                        f"> 15°F — allowing analysis to proceed"
+                        f"  HOURS-TO-EXTREME BYPASS (ELITE): {_extreme_label} is {hours_to_extreme:.0f}h away "
+                        f"(>{MAX_HOURS_TO_PEAK_MIN:.0f}h) but P(NO)={_elite_p_no:.4%} >= "
+                        f"{CONFIDENCE_TIER_ELITE_P_NO:.0%} — ELITE candidate bypasses physics time gate"
                     )
                 else:
-                    analysis["rejection_reason"] = (
-                        f"HOURS-TO-EXTREME GATE: Expected {_extreme_label} "
-                        f"is {hours_to_extreme:.0f}h away (max {MAX_HOURS_TO_PEAK_MIN:.0f}h). "
-                        f"City={city_code}, local_hour={current_hour}, "
-                        f"{_extreme_label}_hour={_extreme_hour}. "
-                        f"Too much forecast uncertainty — standing down."
-                    )
-                    log.info(f"  {analysis['rejection_reason']}")
-                    return analysis
+                    # Bypass 2: observations already show large gap from strike
+                    _obs_gap_bypass = 0
+                    if observed_max is not None:
+                        if direction == "above":
+                            _obs_gap_bypass = threshold - observed_max
+                        elif direction == "below":
+                            _obs_gap_bypass = observed_max - threshold
+                        elif direction == "range":
+                            range_low_g = candidate.get("range_low")
+                            range_high_g = candidate.get("range_high")
+                            if range_low_g is not None and range_high_g is not None:
+                                _obs_gap_bypass = max(observed_max - range_high_g, range_low_g - observed_max)
+
+                    if _obs_gap_bypass > 10.0:
+                        log.info(
+                            f"  HOURS-TO-EXTREME BYPASS (OBS GAP): {_extreme_label} is {hours_to_extreme:.0f}h away "
+                            f"(>{MAX_HOURS_TO_PEAK_MIN:.0f}h) but observed gap={_obs_gap_bypass:.0f}°F "
+                            f"> 10°F — allowing analysis to proceed"
+                        )
+                    else:
+                        analysis["rejection_reason"] = (
+                            f"HOURS-TO-EXTREME GATE: Expected {_extreme_label} "
+                            f"is {hours_to_extreme:.0f}h away (max {MAX_HOURS_TO_PEAK_MIN:.0f}h). "
+                            f"City={city_code}, local_hour={current_hour}, "
+                            f"{_extreme_label}_hour={_extreme_hour}. "
+                            f"Too much forecast uncertainty — standing down."
+                        )
+                        log.info(f"  {analysis['rejection_reason']}")
+                        return analysis
 
             if hours_to_extreme > 0:
                 log.info(f"  Hours to {_extreme_label}: "
