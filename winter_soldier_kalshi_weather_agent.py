@@ -4376,8 +4376,22 @@ class StatisticalEngine:
 
         # Ensemble lower bound: with N members, if 0 hit the bucket,
         # the true probability could still be up to ~3/N (rule of three).
+        # Only apply when the bucket is within 2σ of the ensemble mean —
+        # for buckets far from the distribution, 0 hits genuinely means ~0%.
         if hits == 0 and len(valid) >= 5:
-            p_yes = max(p_yes, 3.0 / len(valid))
+            ens_mean = float(np.mean(valid))
+            ens_std = float(np.std(valid))
+            if ens_std > 0:
+                if direction == "range" and range_low is not None and range_high is not None:
+                    bucket_center = (range_low + range_high) / 2.0
+                    distance_sigma = abs(bucket_center - ens_mean) / ens_std
+                elif direction == "above":
+                    distance_sigma = abs(threshold - ens_mean) / ens_std
+                else:
+                    distance_sigma = abs(threshold - ens_mean) / ens_std
+                # Only apply rule-of-three for buckets within 2σ
+                if distance_sigma <= 2.0:
+                    p_yes = max(p_yes, 3.0 / len(valid))
 
         if clip:
             p_yes = np.clip(p_yes, 0.01, 0.99)
@@ -4500,7 +4514,12 @@ class StatisticalEngine:
         # disproportionately pulls the average UP in probability space.
         # Log-odds combination properly handles extreme probabilities and is
         # the standard Bayesian approach for combining probability estimates.
-        _eps = 1e-6  # Clip to avoid log(0)
+        #
+        # Floor at 0.001 (not 1e-6): prevents individual sources with near-zero
+        # P(YES) from creating extreme negative log-odds that overwhelm all other
+        # evidence. A source saying P(YES)=1e-6 vs P(YES)=0.001 shouldn't matter
+        # much, but in log-odds space the difference is huge (-13.8 vs -6.9).
+        _eps = 0.001  # Floor: no source can claim P(YES) < 0.1%
         clipped = np.clip(estimates, _eps, 1.0 - _eps)
         log_odds = np.log(clipped / (1.0 - clipped))
         combined_log_odds = np.average(log_odds, weights=weights)
