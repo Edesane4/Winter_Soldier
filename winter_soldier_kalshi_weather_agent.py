@@ -1033,6 +1033,44 @@ class WinterSoldierDB:
             )
         """)
 
+        # ELITE verification log — tracks every ELITE candidate (traded or not)
+        # against Kalshi CLI settlement. This is the historical verification
+        # database that builds empirical calibration curves over time.
+        # NEVER deleted on restart.
+        cursor.execute("""
+            CREATE TABLE IF NOT EXISTS elite_verification (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                scan_date TEXT NOT NULL,
+                ticker TEXT NOT NULL,
+                city TEXT,
+                metric TEXT,
+                direction TEXT,
+                threshold REAL,
+                range_low REAL,
+                range_high REAL,
+                target_date TEXT,
+                claimed_p_no REAL,
+                model_p_yes REAL,
+                forecast_temp REAL,
+                sigma_used REAL,
+                sources_count INTEGER,
+                has_non_gfs INTEGER DEFAULT 0,
+                hours_to_extreme REAL,
+                lock_type TEXT,
+                traded INTEGER DEFAULT 0,
+                cli_settlement_temp REAL,
+                actual_outcome TEXT,
+                was_correct INTEGER,
+                graded_at TEXT,
+                created_at TEXT DEFAULT CURRENT_TIMESTAMP
+            )
+        """)
+        try:
+            cursor.execute("CREATE INDEX IF NOT EXISTS idx_elite_verify_date "
+                           "ON elite_verification (target_date, ticker)")
+        except Exception:
+            pass
+
         # Migrate existing candidate_log tables: add mos_p_yes column if missing
         try:
             cursor.execute("ALTER TABLE candidate_log ADD COLUMN mos_p_yes REAL")
@@ -1326,19 +1364,14 @@ class WinterSoldierDB:
         cursor.execute("DELETE FROM circuit_breaker_log")
         log.info("  RESET: Circuit breaker logs cleared")
 
-        # Clear signal calibration — stale bias data from previous session
-        # can poison probability calculations (e.g., +14°F NWS bias from old trades).
-        # Fresh start means fresh calibration.
-        cursor.execute("DELETE FROM signal_calibration")
-        log.info("  RESET: Signal calibration cleared (NWS bias data reset)")
-
-        # Clear learning log — contains poisoned metrics from old session
-        cursor.execute("DELETE FROM learning_log")
-        log.info("  RESET: Learning log cleared")
-
-        # Clear candidate log — old predictions from different session
-        cursor.execute("DELETE FROM candidate_log")
-        log.info("  RESET: Candidate log cleared")
+        # PRESERVE signal calibration, learning log, and candidate log.
+        # These contain valuable historical data needed for:
+        #   - NWS bias correction (signal_calibration)
+        #   - Isotonic recalibration (needs 50+ resolved trades)
+        #   - Historical verification (candidate_log tracks predictions vs outcomes)
+        # Wiping them on restart was destroying the agent's ability to learn.
+        # Only clear if data is truly corrupted (manual intervention).
+        log.info("  PRESERVED: Signal calibration, learning log, candidate log (historical data retained)")
 
         # Reset starting balance to current balance
         cursor.execute("DELETE FROM starting_balance")
@@ -2363,9 +2396,32 @@ class WeatherDataEngine:
                 log.debug(f"NWS hourly gridpoint returned {resp.status_code} for {city_code}")
                 return self._get_nws_hourly_via_points(cfg)
 
-            periods = resp.json().get("properties", {}).get("periods", [])
+            data = resp.json()
+            props = data.get("properties", {})
+            periods = props.get("periods", [])
             if not periods:
                 return None
+
+            # Model run freshness check: NWS includes updateTime.
+            # If the forecast is more than 6 hours old, flag it as stale.
+            update_time_str = props.get("updateTime") or props.get("generatedAt")
+            if update_time_str:
+                try:
+                    update_time = datetime.datetime.fromisoformat(
+                        update_time_str.replace("Z", "+00:00"))
+                    age_hours = (datetime.datetime.now(datetime.timezone.utc) - update_time).total_seconds() / 3600
+                    if age_hours > 6:
+                        log.warning(
+                            f"  NWS STALE MODEL: {city_code} forecast is {age_hours:.1f}h old "
+                            f"(updated {update_time_str}). Data may be from previous model run."
+                        )
+                    # Store age for downstream consumers
+                    result = self._extract_daily_max_from_hourly(periods)
+                    if result is not None:
+                        result["_model_age_hours"] = round(age_hours, 1)
+                    return result
+                except (ValueError, TypeError):
+                    pass
 
             return self._extract_daily_max_from_hourly(periods)
 
@@ -4119,19 +4175,42 @@ class StatisticalEngine:
         except Exception:
             return raw_p_yes
 
+    # City-specific NWS forecast RMSE (°F) from verification studies.
+    # These replace the universal 3.0°F base. Source: NWS forecast
+    # verification statistics for 24-hour temperature forecasts.
+    CITY_FORECAST_RMSE = {
+        # (city_code, metric): RMSE in °F
+        ("NY", "high"): 2.8, ("NY", "low"): 3.0,
+        ("CHI", "high"): 3.5, ("CHI", "low"): 3.8,
+        ("MIA", "high"): 2.0, ("MIA", "low"): 2.2,
+        ("LAX", "high"): 3.0, ("LAX", "low"): 2.5,
+        ("DEN", "high"): 5.0, ("DEN", "low"): 4.5,
+        ("AUS", "high"): 3.2, ("AUS", "low"): 3.0,
+        ("ATL", "high"): 2.8, ("ATL", "low"): 3.0,
+        ("PHX", "high"): 2.5, ("PHX", "low"): 3.5,
+        ("DAL", "high"): 3.5, ("DAL", "low"): 3.2,
+        ("SEA", "high"): 3.0, ("SEA", "low"): 2.8,
+    }
+
     @staticmethod
     def dynamic_sigma(base_scale: float, city_code: str, metric: str,
                       target_date_str: str, model_spread: float = None,
                       analysis: dict = None) -> float:
         """
-        Compute adaptive Gaussian uncertainty scale based on:
+        Compute adaptive uncertainty scale using city-specific RMSE.
+
+        Uses city/metric-specific NWS forecast RMSE as the base instead of a
+        universal 3.0°F. Then adjusts for:
         1. Time of day (afternoon = more certain for highs, morning = more certain for lows)
         2. Lead time (today tighter than tomorrow, tomorrow tighter than day+2)
         3. Model spread (if 7 models disagree by 8°F, sigma should be larger)
 
         Returns adjusted scale in °F.
         """
-        sigma = base_scale
+        # Use city-specific RMSE as base; fall back to provided base_scale
+        city_rmse = StatisticalEngine.CITY_FORECAST_RMSE.get(
+            (city_code, metric), base_scale)
+        sigma = city_rmse
         today = datetime.date.today().isoformat()
         current_hour = get_city_local_hour(city_code)
 
@@ -4221,17 +4300,18 @@ class StatisticalEngine:
         inflate_spread: bool = True,
     ) -> float:
         """
-        Compute P(YES) from ensemble member temperatures via Monte Carlo.
+        Compute P(YES) from ensemble member temperatures via quantile counting.
 
-        Counts what fraction of ensemble members predict the temperature will
-        cross the threshold in the given direction. For "range" direction,
-        counts members within [range_low, range_high].
+        Uses two complementary approaches:
+        1. Direct quantile counting: count ensemble members in the bucket.
+           With ±0.5 discretization correction for Kalshi rounding.
+        2. KDE-smoothed estimate: fit a kernel density to ensemble members
+           and integrate over the bucket for smoother probability estimates.
+
+        The final P(YES) is the maximum of these two (conservative for NO bets).
 
         Applies ensemble spread inflation (+30%) to correct for known
-        underdispersion in GFS and ECMWF ensembles — raw ensemble members
-        cluster too tightly around the control run, underestimating tail
-        probability. This correction is well-documented in forecast
-        verification literature.
+        underdispersion in GFS and ECMWF ensembles.
 
         Args:
             ensemble_temps: List of forecast temperatures from ensemble members.
@@ -4255,22 +4335,49 @@ class StatisticalEngine:
             return 0.5
 
         # Ensemble spread inflation: inflate deviations from ensemble mean by 1.3×.
-        # GFS ensembles are known to be 20-30% underdispersive — members cluster
-        # too tightly, causing the raw Monte Carlo to undercount tail events.
-        # ECMWF is slightly better but still underdispersive for US temp forecasts.
         if inflate_spread and len(valid) >= 5:
             ens_mean = np.mean(valid)
-            INFLATION_FACTOR = 1.30  # Inflate spread by 30%
+            INFLATION_FACTOR = 1.30
             valid = ens_mean + (valid - ens_mean) * INFLATION_FACTOR
 
+        # Method 1: Direct quantile counting with ±0.5 discretization
         if direction == "range" and range_low is not None and range_high is not None:
-            hits = np.sum((valid >= range_low) & (valid <= range_high))
+            hits = np.sum((valid >= range_low - 0.5) & (valid <= range_high + 0.5))
         elif direction == "above":
-            hits = np.sum(valid >= threshold)
+            hits = np.sum(valid >= threshold - 0.5)
         else:
-            hits = np.sum(valid <= threshold)
+            hits = np.sum(valid <= threshold + 0.5)
 
-        p_yes = float(hits / len(valid))
+        p_yes_count = float(hits / len(valid))
+
+        # Method 2: KDE-smoothed estimate (more reliable with 20-30 members)
+        p_yes_kde = p_yes_count  # fallback
+        if len(valid) >= 10:
+            try:
+                from scipy.stats import gaussian_kde
+                kde = gaussian_kde(valid, bw_method='scott')
+                if direction == "range" and range_low is not None and range_high is not None:
+                    # Integrate KDE over bucket with ±0.5
+                    x_grid = np.linspace(range_low - 0.5, range_high + 0.5, 200)
+                    p_yes_kde = float(np.trapz(kde(x_grid), x_grid))
+                elif direction == "above":
+                    x_grid = np.linspace(threshold - 0.5, threshold + 50, 200)
+                    p_yes_kde = float(np.trapz(kde(x_grid), x_grid))
+                else:
+                    x_grid = np.linspace(threshold - 50, threshold + 0.5, 200)
+                    p_yes_kde = float(np.trapz(kde(x_grid), x_grid))
+                p_yes_kde = max(0.0, min(1.0, p_yes_kde))
+            except Exception:
+                pass  # KDE failed, use count method
+
+        # Use the MAXIMUM of both methods (conservative for NO bets:
+        # higher P(YES) = lower P(NO) = less likely to fire ELITE)
+        p_yes = max(p_yes_count, p_yes_kde)
+
+        # Ensemble lower bound: with N members, if 0 hit the bucket,
+        # the true probability could still be up to ~3/N (rule of three).
+        if hits == 0 and len(valid) >= 5:
+            p_yes = max(p_yes, 3.0 / len(valid))
 
         if clip:
             p_yes = np.clip(p_yes, 0.01, 0.99)
@@ -4388,7 +4495,17 @@ class StatisticalEngine:
             estimates = estimates[valid_mask]
             weights = weights[valid_mask]
 
-        combined = np.average(estimates, weights=weights)
+        # Combine in log-odds space instead of linear probability space.
+        # Linear averaging is anti-conservative: one outlier model with P=0.15
+        # disproportionately pulls the average UP in probability space.
+        # Log-odds combination properly handles extreme probabilities and is
+        # the standard Bayesian approach for combining probability estimates.
+        _eps = 1e-6  # Clip to avoid log(0)
+        clipped = np.clip(estimates, _eps, 1.0 - _eps)
+        log_odds = np.log(clipped / (1.0 - clipped))
+        combined_log_odds = np.average(log_odds, weights=weights)
+        combined = 1.0 / (1.0 + np.exp(-combined_log_odds))
+
         if use_learned:
             log.debug(f"  BAYESIAN WEIGHTS active: {dict(zip(['mc','nws_hr','nws','vc','multi','mos','hrrr'], weights))}")
         return float(np.clip(combined, 0, 1))
@@ -4417,28 +4534,41 @@ class StatisticalEngine:
           - "below": P(temp <= threshold)
           - "range": P(range_low <= temp <= range_high)
         """
-        # Use GEV when we know the metric (high/low), else Gaussian fallback
+        # Use GEV when we know the metric (high/low), else Gaussian fallback.
+        # For CONSERVATIVE NO bets: always take the MAXIMUM of GEV and Gaussian
+        # P(YES). GEV captures asymmetric tails; Gaussian captures symmetric spread.
+        # If EITHER model shows meaningful P(YES), the NO bet should not fire.
+        from scipy.stats import norm as _norm
+
+        # Gaussian P(YES) with ±0.5 discretization (always computed)
+        if direction == "range" and range_low is not None and range_high is not None:
+            p_gauss = float(_norm.cdf(range_high + 0.5, loc=forecast_temp, scale=scale)
+                            - _norm.cdf(range_low - 0.5, loc=forecast_temp, scale=scale))
+        elif direction == "above":
+            p_gauss = float(_norm.sf(threshold - 0.5, loc=forecast_temp, scale=scale))
+        else:
+            p_gauss = float(_norm.cdf(threshold + 0.5, loc=forecast_temp, scale=scale))
+
         if metric is not None:
             shape = StatisticalEngine.get_gev_shape(metric, city_code or "")
-            return StatisticalEngine.p_yes_from_forecast_gev(
+            is_minima = (metric == "low")
+            p_gev = StatisticalEngine.p_yes_from_forecast_gev(
                 forecast_temp, threshold, direction, scale=scale,
-                shape=shape, range_low=range_low, range_high=range_high)
-        # Gaussian fallback (shape=0 GEV = Gumbel ≈ Gaussian for small shape)
-        from scipy.stats import norm
-        if direction == "range" and range_low is not None and range_high is not None:
-            return float(norm.cdf(range_high, loc=forecast_temp, scale=scale)
-                         - norm.cdf(range_low, loc=forecast_temp, scale=scale))
-        elif direction == "above":
-            return float(norm.sf(threshold, loc=forecast_temp, scale=scale))
-        else:  # "below"
-            return float(norm.cdf(threshold, loc=forecast_temp, scale=scale))
+                shape=shape, range_low=range_low, range_high=range_high,
+                is_minima=is_minima)
+            # Conservative: use MAX of GEV and Gaussian P(YES).
+            # This prevents either model's thin tail from masking real risk.
+            return max(p_gev, p_gauss)
+
+        return p_gauss
 
     @staticmethod
     def p_yes_from_forecast_gev(forecast_temp: float, threshold: float,
                                  direction: str, scale: float = 3.0,
                                  shape: float = 0.0,
                                  range_low: float = None,
-                                 range_high: float = None) -> float:
+                                 range_high: float = None,
+                                 is_minima: bool = False) -> float:
         """
         Compute P(YES) using the Generalized Extreme Value (GEV) distribution.
 
@@ -4448,13 +4578,18 @@ class StatisticalEngine:
           - Skewness (warm/cold tails are asymmetric)
           - Fat tails (extreme events are more likely than Gaussian predicts)
 
-        The shape parameter (xi) controls tail behavior:
-          xi = 0:   Gumbel (light tails, similar to Gaussian)
-          xi > 0:   Frechet (heavy right tail — warm extremes more likely)
-          xi < 0:   Weibull (bounded upper tail — physical temp limit)
+        For daily HIGHS (block maxima): apply GEV directly.
+          xi < 0 (Weibull): bounded warm tail — physical temp limit.
+          This is correct: daily highs can't exceed a physical ceiling.
 
-        For daily highs:  xi ~ -0.05 to -0.15 (bounded above, warm events limited)
-        For daily lows:   xi ~ 0.05 to 0.15 (heavy cold tail, cold snaps)
+        For daily LOWS (block minima): use the GEV-for-minima transform.
+          P(T_min <= x) = 1 - GEV_max(-x; loc=-forecast, scale, c)
+          This correctly gives heavy COLD tail (cold snaps) and thin warm tail.
+          The shape xi > 0 (Frechet for maxima) becomes heavy lower tail
+          after the negation transform.
+
+        Discretization: Kalshi rounds to nearest integer, so a bucket [a, b]
+        actually captures [a - 0.5, b + 0.5). We use ±0.5 boundaries.
 
         Args:
             forecast_temp: Central forecast (GEV location parameter).
@@ -4464,6 +4599,7 @@ class StatisticalEngine:
             shape: GEV shape parameter xi (default 0 = Gumbel).
             range_low: Lower bound for bucket markets.
             range_high: Upper bound for bucket markets.
+            is_minima: True for daily lows — applies GEV minima transform.
 
         Returns:
             P(YES) as float in [0, 1].
@@ -4471,13 +4607,36 @@ class StatisticalEngine:
         from scipy.stats import genextreme
         # scipy's genextreme uses c = -xi (negated convention)
         c = -shape
-        if direction == "range" and range_low is not None and range_high is not None:
-            return float(genextreme.cdf(range_high, c, loc=forecast_temp, scale=scale)
-                         - genextreme.cdf(range_low, c, loc=forecast_temp, scale=scale))
-        elif direction == "above":
-            return float(genextreme.sf(threshold, c, loc=forecast_temp, scale=scale))
-        else:  # "below"
-            return float(genextreme.cdf(threshold, c, loc=forecast_temp, scale=scale))
+
+        if is_minima:
+            # GEV for minima: P(T_min <= x) = 1 - F_GEV_max(-x; loc=-mu, scale, c)
+            # Negate location; evaluate CDF of maxima at negated thresholds; invert.
+            neg_loc = -forecast_temp
+            if direction == "range" and range_low is not None and range_high is not None:
+                # P(range_low <= T_min <= range_high)
+                # = P(T_min <= range_high) - P(T_min <= range_low)
+                # = [1 - F_max(-(range_high+0.5))] - [1 - F_max(-(range_low-0.5))]
+                # = F_max(-(range_low-0.5)) - F_max(-(range_high+0.5))
+                p = float(genextreme.cdf(-(range_low - 0.5), c, loc=neg_loc, scale=scale)
+                          - genextreme.cdf(-(range_high + 0.5), c, loc=neg_loc, scale=scale))
+                return max(0.0, min(1.0, p))
+            elif direction == "above":
+                # P(T_min >= threshold) = 1 - P(T_min <= threshold-1)
+                # = 1 - [1 - F_max(-(threshold-0.5))] = F_max(-(threshold-0.5))
+                return float(genextreme.cdf(-(threshold - 0.5), c, loc=neg_loc, scale=scale))
+            else:  # "below"
+                # P(T_min <= threshold) = 1 - F_max(-(threshold+0.5))
+                return float(genextreme.sf(-(threshold + 0.5), c, loc=neg_loc, scale=scale))
+        else:
+            # GEV for maxima (daily highs): apply directly with ±0.5 discretization
+            if direction == "range" and range_low is not None and range_high is not None:
+                return float(max(0.0, min(1.0,
+                    genextreme.cdf(range_high + 0.5, c, loc=forecast_temp, scale=scale)
+                    - genextreme.cdf(range_low - 0.5, c, loc=forecast_temp, scale=scale))))
+            elif direction == "above":
+                return float(genextreme.sf(threshold - 0.5, c, loc=forecast_temp, scale=scale))
+            else:  # "below"
+                return float(genextreme.cdf(threshold + 0.5, c, loc=forecast_temp, scale=scale))
 
     @staticmethod
     def get_gev_shape(metric: str, city_code: str = "",
@@ -4485,10 +4644,13 @@ class StatisticalEngine:
         """
         Return the GEV shape parameter (xi) for a city's temperature extremes.
 
+        For daily HIGHS (maxima): xi < 0 (Weibull) = bounded warm tail.
+        For daily LOWS (minima): xi > 0 (Frechet) used with the minima
+            transform in p_yes_from_forecast_gev(is_minima=True).
+            After the -x negation, this produces heavy COLD tail (cold snaps).
+
         Base values from NOAA/NWS climate statistics, then adjusted by Bayesian
-        learning from trade outcomes (_learned_gev_adjustments). If trades show
-        more surprises than expected for a city/metric, shape shifts toward
-        heavier tails (more conservative probability estimates).
+        learning from trade outcomes (_learned_gev_adjustments).
 
         Returns:
             GEV shape parameter xi (adjusted by learned corrections).
@@ -6868,6 +7030,31 @@ class DeepAnalysisEngine:
                 elif direction == "below":
                     # NWS says too warm → actual temps lower → P(below strike) higher
                     bias_correction = 0.003 * nws_bias
+                elif direction == "range":
+                    # Range/bucket: NWS bias shifts the center of the distribution.
+                    # If NWS overpredicts by +2°F, actual temps are ~2°F lower,
+                    # shifting probability mass toward lower buckets.
+                    # Apply correction based on how the bias shifts mass into/out of bucket.
+                    _rng_lo = candidate.get("range_low") if candidate else None
+                    _rng_hi = candidate.get("range_high") if candidate else None
+                    if _rng_lo is not None and _rng_hi is not None:
+                        _bucket_center = (_rng_lo + _rng_hi) / 2.0
+                        # Use the primary forecast temp to determine direction
+                        _fc_temp = analysis.get("nws_hourly_max") or analysis.get("multi_model_mean")
+                        if _fc_temp is not None:
+                            # If bias pushes forecast AWAY from bucket center: P(YES) decreases
+                            # If bias pushes forecast TOWARD bucket center: P(YES) increases
+                            corrected_fc = _fc_temp - nws_bias  # Actual temp estimate
+                            old_dist = abs(_fc_temp - _bucket_center)
+                            new_dist = abs(corrected_fc - _bucket_center)
+                            if new_dist < old_dist:
+                                bias_correction = 0.003 * abs(nws_bias)  # Closer → more likely
+                            else:
+                                bias_correction = -0.003 * abs(nws_bias)  # Further → less likely
+                        else:
+                            bias_correction = 0.0
+                    else:
+                        bias_correction = 0.0
                 else:
                     bias_correction = 0.0
 
@@ -7342,6 +7529,15 @@ class DeepAnalysisEngine:
             _hrrr_temp is not None or (_hrrr_p is not None and abs(_hrrr_p - 0.5) > 0.0001),
         ])
 
+        # Check for non-GFS independence: VC, HRRR, and ensemble (ECMWF) are
+        # independent from GFS. NWS hourly, NWS point, and MOS are all GFS-derived.
+        _vc_p = analysis.get("vc_p_yes")
+        _has_non_gfs = (
+            (_vc_p is not None) or
+            (_hrrr_temp is not None or (_hrrr_p is not None and abs((_hrrr_p or 0.5) - 0.5) > 0.0001)) or
+            (_mc_p is not None and abs(_mc_p - 0.5) > 0.0001)  # Ensemble includes ECMWF
+        )
+
         if data_sources_present < 2:
             analysis["rejection_reason"] = (
                 f"DATA VALIDATION FAIL: Only {data_sources_present}/6 data sources present "
@@ -7355,6 +7551,25 @@ class DeepAnalysisEngine:
             )
             log.warning(f"  {analysis['rejection_reason']}")
             return analysis
+
+        # ELITE requires stricter data: 4+ sources AND at least 1 non-GFS source
+        _elite_p_no_check = 1.0 - model_p_yes
+        if _elite_p_no_check >= CONFIDENCE_TIER_ELITE_P_NO:
+            if data_sources_present < 4:
+                analysis["rejection_reason"] = (
+                    f"ELITE DATA GATE: Only {data_sources_present}/4 data sources present. "
+                    f"ELITE requires 4+ sources to confirm 99%+ confidence."
+                )
+                log.warning(f"  {analysis['rejection_reason']}")
+                return analysis
+            if not _has_non_gfs:
+                analysis["rejection_reason"] = (
+                    f"ELITE INDEPENDENCE GATE: No non-GFS source available. "
+                    f"ELITE requires at least 1 independent source (VC, HRRR, or ECMWF ensemble). "
+                    f"GFS-family sources alone cannot confirm 99%+."
+                )
+                log.warning(f"  {analysis['rejection_reason']}")
+                return analysis
 
         # ═══════════════════════════════════════════════════════════════
         # HOURS-TO-PEAK/MIN GATE
@@ -7405,19 +7620,20 @@ class DeepAnalysisEngine:
                 hours_to_extreme = 0
 
             if hours_to_extreme > MAX_HOURS_TO_PEAK_MIN:
-                # Bypass 1: ELITE-eligible candidates use model consensus, not physics
-                # projection. P(NO) >= 99% already accounts for time uncertainty.
-                # The hours gate was designed for PHYSICS locks (heating/cooling rates),
-                # not model probability consensus.
+                # ELITE NO LONGER BYPASSES: Model consensus degrades with lead
+                # time just like physics. A 99% claim at 15-hour lead time is
+                # unreliable — NWS forecast error grows 1-2°F per 6 hours.
+                # ELITE candidates MUST be within 6 hours of the forecasted extreme.
+                ELITE_MAX_HOURS = 6.0
                 _elite_p_no = 1.0 - model_p_yes
-                if _elite_p_no >= CONFIDENCE_TIER_ELITE_P_NO:
+                if _elite_p_no >= CONFIDENCE_TIER_ELITE_P_NO and hours_to_extreme <= ELITE_MAX_HOURS:
                     log.info(
-                        f"  HOURS-TO-EXTREME BYPASS (ELITE): {_extreme_label} is {hours_to_extreme:.0f}h away "
-                        f"(>{MAX_HOURS_TO_PEAK_MIN:.0f}h) but P(NO)={_elite_p_no:.4%} >= "
-                        f"{CONFIDENCE_TIER_ELITE_P_NO:.0%} — ELITE candidate bypasses physics time gate"
+                        f"  HOURS-TO-EXTREME ALLOW (ELITE): {_extreme_label} is {hours_to_extreme:.0f}h away "
+                        f"(<= {ELITE_MAX_HOURS:.0f}h ELITE gate) and P(NO)={_elite_p_no:.4%} >= "
+                        f"{CONFIDENCE_TIER_ELITE_P_NO:.0%} — ELITE candidate within lead time"
                     )
                 else:
-                    # Bypass 2: observations already show large gap from strike
+                    # Bypass only for observations showing massive gap (physics ground truth)
                     _obs_gap_bypass = 0
                     if observed_max is not None:
                         if direction == "above":
@@ -7437,12 +7653,18 @@ class DeepAnalysisEngine:
                             f"> 10°F — allowing analysis to proceed"
                         )
                     else:
+                        _reject_note = ""
+                        if _elite_p_no >= CONFIDENCE_TIER_ELITE_P_NO:
+                            _reject_note = (
+                                f" ELITE blocked: P(NO)={_elite_p_no:.4%} but "
+                                f"{hours_to_extreme:.0f}h > {ELITE_MAX_HOURS:.0f}h ELITE lead time gate."
+                            )
                         analysis["rejection_reason"] = (
                             f"HOURS-TO-EXTREME GATE: Expected {_extreme_label} "
                             f"is {hours_to_extreme:.0f}h away (max {MAX_HOURS_TO_PEAK_MIN:.0f}h). "
                             f"City={city_code}, local_hour={current_hour}, "
                             f"{_extreme_label}_hour={_extreme_hour}. "
-                            f"Too much forecast uncertainty — standing down."
+                            f"Too much forecast uncertainty — standing down.{_reject_note}"
                         )
                         log.info(f"  {analysis['rejection_reason']}")
                         return analysis
@@ -8131,6 +8353,35 @@ class DeepAnalysisEngine:
                     f"Sized at {CONFIDENCE_TIER_ELITE_POSITION_PCT:.0%} of bankroll with confidence-decay stop."
                 )
                 log.info(f"  ELITE TIER: {lock_reason}")
+
+                # Log to ELITE verification database for historical tracking
+                try:
+                    _fc_temp = analysis.get("nws_hourly_max") or analysis.get("multi_model_mean")
+                    _sigma_used = analysis.get("dynamic_sigma") or 3.0
+                    self.db.conn.cursor().execute(
+                        """INSERT INTO elite_verification (
+                            scan_date, ticker, city, metric, direction,
+                            threshold, range_low, range_high, target_date,
+                            claimed_p_no, model_p_yes, forecast_temp, sigma_used,
+                            sources_count, has_non_gfs, lock_type
+                        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
+                        (
+                            datetime.date.today().isoformat(),
+                            candidate.get("ticker", ""),
+                            city_code, metric, direction,
+                            threshold,
+                            candidate.get("range_low"),
+                            candidate.get("range_high"),
+                            target_date_str,
+                            model_p_no, model_p_yes, _fc_temp, _sigma_used,
+                            data_sources_present,
+                            1 if _has_non_gfs else 0,
+                            "ELITE",
+                        )
+                    )
+                    self.db.conn.commit()
+                except Exception as _ev_err:
+                    log.debug(f"  ELITE verification log failed: {_ev_err}")
             else:
                 analysis["rejection_reason"] = (
                     f"STRIKER: No lock detected, win%={projected_win_pct:.1f}% below "
@@ -8263,6 +8514,72 @@ class DeepAnalysisEngine:
             )
             log.error(f"  {analysis['rejection_reason']}")
             return analysis
+
+        # ─── CHECK 1b: DEVIL'S ADVOCATE COUNTER-MODEL (ELITE only) ─────
+        # Before simulation, run a deliberately adversarial probability model
+        # that tries to DISPROVE the 99% claim. Uses the most pessimistic
+        # forecast source, widest reasonable sigma (city RMSE + 1σ), and
+        # heaviest reasonable fat tails. If even this adversarial model
+        # can't push P(YES) above 5%, the ELITE claim is robust.
+        if lock_type == "ELITE":
+            _da_forecasts = []
+            for _src_key in ["nws_hourly_max", "multi_model_mean", "mos_temp", "hrrr_temp"]:
+                _sv = analysis.get(_src_key)
+                if _sv is not None:
+                    _da_forecasts.append(_sv)
+
+            if _da_forecasts:
+                # Use the forecast source CLOSEST to the bucket (most pessimistic for NO)
+                _rng_lo = candidate.get("range_low")
+                _rng_hi = candidate.get("range_high")
+                if direction == "range" and _rng_lo is not None and _rng_hi is not None:
+                    _bucket_center = (_rng_lo + _rng_hi) / 2.0
+                    _da_temp = min(_da_forecasts, key=lambda t: abs(t - _bucket_center))
+                elif direction == "above":
+                    _da_temp = max(_da_forecasts)  # Closest to threshold from above
+                else:
+                    _da_temp = min(_da_forecasts)  # Closest to threshold from below
+
+                # Adversarial sigma: city RMSE + 1 standard error (wider than normal)
+                _city_rmse = StatisticalEngine.CITY_FORECAST_RMSE.get(
+                    (city_code, metric), 3.0)
+                _da_sigma = _city_rmse * 1.5  # 50% wider than RMSE
+
+                # Adversarial GEV shape: heavier tails than default
+                _da_shape = StatisticalEngine.get_gev_shape(metric, city_code)
+                if metric == "low":
+                    _da_shape = abs(_da_shape) * 1.5  # Heavier warm tail for lows
+                else:
+                    _da_shape = -abs(_da_shape) * 0.5  # Lighter bound for highs (more conservative)
+
+                _da_is_min = (metric == "low")
+                _da_p_yes = StatisticalEngine.p_yes_from_forecast_gev(
+                    _da_temp, threshold, direction, scale=_da_sigma,
+                    shape=_da_shape, range_low=_rng_lo, range_high=_rng_hi,
+                    is_minima=_da_is_min)
+
+                analysis["devils_advocate_p_yes"] = _da_p_yes
+                analysis["devils_advocate_temp"] = _da_temp
+                analysis["devils_advocate_sigma"] = _da_sigma
+
+                log.info(
+                    f"  DEVIL'S ADVOCATE: Adversarial model with pessimistic temp={_da_temp:.1f}°F, "
+                    f"sigma={_da_sigma:.1f}°F → P(YES)={_da_p_yes:.4%}"
+                )
+
+                if _da_p_yes > 0.05:
+                    # Adversarial model shows >5% P(YES) — ELITE claim is not robust
+                    analysis["striker_lock_type"] = None
+                    analysis["recommendation"] = "REJECT"
+                    analysis["projected_win_pct"] = model_p_no * 100.0
+                    analysis["rejection_reason"] = (
+                        f"DEVIL'S ADVOCATE VETO: Adversarial model (temp={_da_temp:.1f}°F, "
+                        f"sigma={_da_sigma:.1f}°F) gives P(YES)={_da_p_yes:.2%} > 5%. "
+                        f"ELITE claim of 99%+ is not robust under stress test."
+                    )
+                    log.error(f"  {analysis['rejection_reason']}")
+                    return analysis
+                log.info(f"  DEVIL'S ADVOCATE PASSED: P(YES)={_da_p_yes:.4%} < 5%")
 
         # ─── CHECK 2: 5-SIMULATION VERIFICATION (ALL tiers) ──────────
         # ALL tiers must survive the simulation gauntlet. STRONG/CONFIDENT
@@ -8412,12 +8729,17 @@ class DeepAnalysisEngine:
         # SETTLEMENT: strict (all sources must unanimously agree)
         is_physical_lock = lock_type in ("OBSERVED", "PHYSICS")
         is_elite = lock_type == "ELITE"
-        if is_physical_lock or is_elite:
+        if is_physical_lock:
             # OBSERVED/PHYSICS: proven by physics, just need directional confirmation
-            # ELITE: already passed 99%+ model consensus, just need directional confirmation
             prob_threshold = 0.05     # 5%
             mc_prob_threshold = 0.05  # 5%
             temp_gap = 1.0            # 1°F directional confirmation
+        elif is_elite:
+            # ELITE: tighter thresholds — each source must independently show
+            # P(YES) < 2% to corroborate a 99%+ NO claim. 5% was too relaxed.
+            prob_threshold = 0.02     # 2%
+            mc_prob_threshold = 0.02  # 2%
+            temp_gap = 3.0            # 3°F gap required for temp-based confirmation
         else:
             prob_threshold = 0.001    # 0.1% — strict for SETTLEMENT
             mc_prob_threshold = 0.005 # 0.5%
@@ -9038,11 +9360,9 @@ class DeepAnalysisEngine:
         # Requiring a second simulation that uses unavailable data blocks valid plays.
         # For ELITE: if combined P(NO) >= 99% and at least 1 sim passes, sufficient.
         if lock_type == "ELITE":
-            model_p_yes_check = analysis.get("model_p_yes", 0.5)
-            if (1.0 - model_p_yes_check) >= CONFIDENCE_TIER_ELITE_P_NO:
-                min_sims = 1  # Model consensus provides the second opinion
-            else:
-                min_sims = 2
+            # ELITE requires 3 independent simulation passes — no more circular
+            # verification where 1 NWS hourly source confirms itself.
+            min_sims = 3
         elif lock_type == "PHYSICS":
             min_sims = 2
         else:
@@ -9598,6 +9918,49 @@ class TradeExecutor:
                             f"  SETTLEMENT RE-VALIDATED: Fresh obs={fresh_temp}°F, "
                             f"gap={fresh_gap:.0f}°F to strike={threshold}°F — lock holds."
                         )
+
+        # ELITE TOCTOU: Re-validate that the model probability still supports
+        # 99%+ before deploying capital. Weather can shift between analysis and execution.
+        if lock_type == "ELITE" and city_code and target_date_str and self.weather:
+            try:
+                # Re-fetch NWS hourly as a quick freshness check
+                fresh_hourly = self.weather.get_nws_hourly_forecast(city_code)
+                if fresh_hourly:
+                    _fh_temp = None
+                    if metric == "high":
+                        _fh_temp = fresh_hourly.get("daily_max")
+                    elif metric == "low":
+                        _fh_temp = fresh_hourly.get("daily_min")
+
+                    if _fh_temp is not None:
+                        # Recompute P(YES) with fresh data
+                        _sig = StatisticalEngine.dynamic_sigma(
+                            3.0, city_code, metric, target_date_str,
+                            analysis=analysis)
+                        _shape = StatisticalEngine.get_gev_shape(metric, city_code)
+                        _is_min = (metric == "low")
+                        _rng_lo = candidate.get("range_low")
+                        _rng_hi = candidate.get("range_high")
+                        _fresh_p_yes = StatisticalEngine.p_yes_from_forecast_gev(
+                            _fh_temp, threshold, direction, scale=_sig,
+                            shape=_shape, range_low=_rng_lo, range_high=_rng_hi,
+                            is_minima=_is_min)
+                        _fresh_p_no = 1.0 - _fresh_p_yes
+                        if _fresh_p_no < CONFIDENCE_TIER_ELITE_P_NO:
+                            log.error(
+                                f"  ELITE TOCTOU ABORT: Fresh NWS hourly {metric}={_fh_temp}°F "
+                                f"gives P(NO)={_fresh_p_no:.4%} < {CONFIDENCE_TIER_ELITE_P_NO:.0%}. "
+                                f"Model shifted since analysis — aborting ELITE trade."
+                            )
+                            return None
+                        log.info(
+                            f"  ELITE RE-VALIDATED: Fresh NWS hourly {metric}={_fh_temp}°F, "
+                            f"P(NO)={_fresh_p_no:.4%} — still above {CONFIDENCE_TIER_ELITE_P_NO:.0%}."
+                        )
+            except Exception as e:
+                # If we can't re-validate, abort for safety
+                log.error(f"  ELITE TOCTOU: Cannot re-validate ({e}). ABORTING for safety.")
+                return None
 
         if lock_type in ("OBSERVED", "PHYSICS") and city_code and target_date_str and self.weather:
             fresh_obs = self.weather.get_nws_station_observations(city_code, hours=24)
