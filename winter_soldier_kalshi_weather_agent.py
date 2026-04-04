@@ -9024,9 +9024,23 @@ class DeepAnalysisEngine:
         # Must have at least 2 simulations run and pass for PHYSICS/ELITE
         # (NWS hourly is the lock basis; ensemble/obs may be unavailable),
         # or at least 3 for SETTLEMENT locks which need broader coverage.
-        # ELITE often lacks observations (early morning scans), so physics
-        # envelope is unavailable — requiring 3 sims blocks valid plays.
-        min_sims = 2 if lock_type in ("PHYSICS", "ELITE") else 3
+        #
+        # ELITE SPECIAL CASE: When observations are missing (no physics envelope),
+        # ensemble is default 0.5 (skipped), and multi-model is unavailable (skipped),
+        # only NWS hourly runs. But ELITE already passed 99%+ combined model consensus
+        # from ALL available weighted sources — that consensus IS the verification.
+        # Requiring a second simulation that uses unavailable data blocks valid plays.
+        # For ELITE: if combined P(NO) >= 99% and at least 1 sim passes, sufficient.
+        if lock_type == "ELITE":
+            model_p_yes_check = analysis.get("model_p_yes", 0.5)
+            if (1.0 - model_p_yes_check) >= CONFIDENCE_TIER_ELITE_P_NO:
+                min_sims = 1  # Model consensus provides the second opinion
+            else:
+                min_sims = 2
+        elif lock_type == "PHYSICS":
+            min_sims = 2
+        else:
+            min_sims = 3
         if len(passed) < min_sims:
             return {
                 "verified": False,
