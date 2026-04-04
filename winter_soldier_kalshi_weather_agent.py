@@ -8405,8 +8405,11 @@ class DeepAnalysisEngine:
         # OBSERVED/PHYSICS: relaxed (proven by physics, just need directional confirmation)
         # SETTLEMENT: strict (all sources must unanimously agree)
         is_physical_lock = lock_type in ("OBSERVED", "PHYSICS")
-        if is_physical_lock:
-            prob_threshold = 0.05     # 5% — physics proves it, just confirm direction
+        is_elite = lock_type == "ELITE"
+        if is_physical_lock or is_elite:
+            # OBSERVED/PHYSICS: proven by physics, just need directional confirmation
+            # ELITE: already passed 99%+ model consensus, just need directional confirmation
+            prob_threshold = 0.05     # 5%
             mc_prob_threshold = 0.05  # 5%
             temp_gap = 1.0            # 1°F directional confirmation
         else:
@@ -8421,6 +8424,13 @@ class DeepAnalysisEngine:
                 sources.append(f"OBS({observed_max}°F)")
             elif direction == "below" and (observed_max - threshold) > temp_gap:
                 sources.append(f"OBS({observed_max}°F)")
+            elif direction == "range":
+                _range_low = candidate.get("range_low")
+                _range_high = candidate.get("range_high")
+                if _range_low is not None and _range_high is not None:
+                    _obs_gap = max(observed_max - _range_high, _range_low - observed_max)
+                    if _obs_gap > temp_gap:
+                        sources.append(f"OBS({observed_max}°F, gap={_obs_gap:.0f}°F)")
 
         # 2. NWS hourly forecast (temperature OR probability)
         nws_hourly_max = analysis.get("nws_hourly_max")
@@ -8465,6 +8475,13 @@ class DeepAnalysisEngine:
                 sources.append(f"MULTI({multi_count}m,{multi_mean:.0f}°F)")
             elif direction == "below" and (multi_mean - threshold) > temp_gap:
                 sources.append(f"MULTI({multi_count}m,{multi_mean:.0f}°F)")
+            elif direction == "range":
+                _range_low = candidate.get("range_low")
+                _range_high = candidate.get("range_high")
+                if _range_low is not None and _range_high is not None:
+                    _multi_gap = max(multi_mean - _range_high, _range_low - multi_mean)
+                    if _multi_gap > temp_gap:
+                        sources.append(f"MULTI({multi_count}m,{multi_mean:.0f}°F,gap={_multi_gap:.0f}°F)")
 
         # 8. MOS bias-corrected forecast (NOAA Model Output Statistics)
         # Independent post-processing of GFS — different from raw GFS outputs
@@ -8478,6 +8495,13 @@ class DeepAnalysisEngine:
                 sources.append(f"MOS({mos_temp}°F)")
             elif direction == "below" and (mos_temp - threshold) > temp_gap:
                 sources.append(f"MOS({mos_temp}°F)")
+            elif direction == "range":
+                _range_low = candidate.get("range_low")
+                _range_high = candidate.get("range_high")
+                if _range_low is not None and _range_high is not None:
+                    _mos_gap = max(mos_temp - _range_high, _range_low - mos_temp)
+                    if _mos_gap > temp_gap:
+                        sources.append(f"MOS({mos_temp}°F,gap={_mos_gap:.0f}°F)")
 
         # 9. HRRR 3km convection-allowing model (highest resolution)
         # Truly independent — different model core, different resolution,
@@ -8491,6 +8515,13 @@ class DeepAnalysisEngine:
                 sources.append(f"HRRR({hrrr_temp}°F)")
             elif direction == "below" and (hrrr_temp - threshold) > temp_gap:
                 sources.append(f"HRRR({hrrr_temp}°F)")
+            elif direction == "range":
+                _range_low = candidate.get("range_low")
+                _range_high = candidate.get("range_high")
+                if _range_low is not None and _range_high is not None:
+                    _hrrr_gap = max(hrrr_temp - _range_high, _range_low - hrrr_temp)
+                    if _hrrr_gap > temp_gap:
+                        sources.append(f"HRRR({hrrr_temp}°F,gap={_hrrr_gap:.0f}°F)")
 
         # 10. NWS CLI (Daily Climate Report) — KALSHI'S EXACT SETTLEMENT SOURCE
         # If a preliminary or final CLI is available, it's the strongest possible
@@ -8501,6 +8532,13 @@ class DeepAnalysisEngine:
                 sources.append(f"CLI({cli_temp}°F)")
             elif direction == "below" and (cli_temp - threshold) > temp_gap:
                 sources.append(f"CLI({cli_temp}°F)")
+            elif direction == "range":
+                _range_low = candidate.get("range_low")
+                _range_high = candidate.get("range_high")
+                if _range_low is not None and _range_high is not None:
+                    _cli_gap = max(cli_temp - _range_high, _range_low - cli_temp)
+                    if _cli_gap > temp_gap:
+                        sources.append(f"CLI({cli_temp}°F,gap={_cli_gap:.0f}°F)")
 
         # ─── SOURCE CONTRADICTION CHECK ─────────────────────────────────
         # If ANY source actively predicts the opposite outcome, this is NOT
