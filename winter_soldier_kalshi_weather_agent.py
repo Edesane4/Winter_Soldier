@@ -10704,10 +10704,12 @@ class ResolutionEngine:
     """
 
     def __init__(self, kalshi: KalshiAPIClient, db: WinterSoldierDB,
-                 stats_engine: StatisticalEngine):
+                 stats_engine: StatisticalEngine,
+                 weather_engine: 'WeatherDataEngine' = None):
         self.kalshi = kalshi
         self.db = db
         self.stats = stats_engine
+        self.weather = weather_engine
 
     def check_pending_trades(self) -> List[Dict]:
         """
@@ -11292,6 +11294,25 @@ class ResolutionEngine:
         # per-source forecast accuracy. Sources with lower MAE get higher weight.
         self._update_source_weights()
 
+        # --- CLI Settlement Grading ---
+        # Fetch NWS CLI reports for yesterday's cities and grade all ungraded
+        # elite_verification entries against actual settlement temperatures.
+        # This builds the empirical database that feeds sigma tuning and GEV learning.
+        log.info(f"\n  --- DAILY LEARNING: CLI Settlement Grading ---")
+        self.grade_elite_verification()
+
+        # --- Empirical Sigma Auto-Tuner ---
+        # Update per-city RMSE using actual forecast errors from graded entries.
+        # More data = more trust in empirical RMSE over static priors.
+        log.info(f"\n  --- DAILY LEARNING: Sigma Auto-Tuning ---")
+        self.auto_tune_sigma()
+
+        # --- GEV Shape Learner ---
+        # Detect if observed tails are heavier/lighter than modeled and
+        # adjust GEV shape parameters to match reality.
+        log.info(f"\n  --- DAILY LEARNING: GEV Shape Learning ---")
+        self.learn_gev_shape()
+
     def _log_source_accuracy(self):
         """
         Analyze per-source forecast accuracy from signal_calibration data.
@@ -11570,6 +11591,396 @@ class ResolutionEngine:
                 new_adj = max(current_adj + nudge, -0.05)
                 _learned_gev_adjustments[(city_code, metric)] = new_adj
 
+    # ====================================================================
+    # DAILY CLI SETTLEMENT GRADING — Grade elite_verification against NWS CLI
+    # ====================================================================
+
+    def grade_elite_verification(self):
+        """
+        Fetch NWS CLI (Daily Climate Report) for yesterday's cities and grade
+        all ungraded elite_verification entries against actual settlement temps.
+
+        This is the core feedback loop: every ELITE candidate (traded or not)
+        gets compared to the official CLI temperature that Kalshi uses for
+        settlement. Over time this builds the empirical calibration database
+        that auto_tune_sigma and learn_gev_shape use to self-improve.
+
+        Runs once daily after 12pm EST (CLI reports are available by then).
+        """
+        if not self.weather:
+            log.debug("  No weather engine — skipping CLI settlement grading")
+            return
+
+        cursor = self.db.conn.cursor()
+        yesterday = (datetime.date.today() - datetime.timedelta(days=1)).isoformat()
+
+        # Find ungraded elite_verification entries where target_date <= yesterday
+        cursor.execute("""
+            SELECT id, ticker, city, metric, direction, threshold,
+                   range_low, range_high, target_date, claimed_p_no,
+                   model_p_yes, forecast_temp, sigma_used, traded
+            FROM elite_verification
+            WHERE was_correct IS NULL AND target_date <= ?
+            ORDER BY target_date
+        """, (yesterday,))
+        ungraded = cursor.fetchall()
+
+        if not ungraded:
+            log.info("  ELITE VERIFICATION: No ungraded entries to process")
+            return
+
+        # Cache CLI reports per (city, date) to avoid duplicate fetches
+        cli_cache: Dict[tuple, Optional[Dict]] = {}
+        graded_count = 0
+        correct_count = 0
+        wrong_count = 0
+        cli_fetch_failures = 0
+
+        log.info(f"  ELITE VERIFICATION: Grading {len(ungraded)} candidates against CLI settlement...")
+
+        for row in ungraded:
+            (eid, ticker, city, metric, direction, threshold,
+             range_low, range_high, target_date, claimed_p_no,
+             model_p_yes, forecast_temp, sigma_used, traded) = row
+
+            if not city or not target_date:
+                continue
+
+            # Fetch CLI report (cached per city+date)
+            cache_key = (city, target_date)
+            if cache_key not in cli_cache:
+                try:
+                    cli_report = self.weather.get_nws_cli_report(city, target_date)
+                    cli_cache[cache_key] = cli_report
+                except Exception as e:
+                    log.debug(f"    CLI fetch failed for {city}/{target_date}: {e}")
+                    cli_cache[cache_key] = None
+                    cli_fetch_failures += 1
+
+            cli = cli_cache.get(cache_key)
+            if not cli:
+                continue
+
+            # Get the actual settlement temperature from CLI
+            if metric == "high":
+                actual_temp = cli.get("high")
+            elif metric == "low":
+                actual_temp = cli.get("low")
+            else:
+                continue
+
+            if actual_temp is None:
+                continue
+
+            # Determine if our NO prediction was correct
+            # For range/bucket bets: YES wins if actual is in [range_low, range_high]
+            # For above/below: YES wins if actual crosses the threshold
+            was_yes = False
+            if direction == "range" and range_low is not None and range_high is not None:
+                # Kalshi rounds to nearest integer; bucket [a,b] captures [a-0.5, b+0.5)
+                was_yes = (range_low - 0.5) <= actual_temp < (range_high + 0.5)
+            elif direction == "above" and threshold is not None:
+                was_yes = actual_temp >= threshold
+            elif direction == "below" and threshold is not None:
+                was_yes = actual_temp <= threshold
+
+            # We always bet NO. Correct = YES didn't happen.
+            was_correct = 0 if was_yes else 1
+            actual_outcome = "YES" if was_yes else "NO"
+
+            now = datetime.datetime.now(datetime.timezone.utc).isoformat()
+            cursor.execute("""
+                UPDATE elite_verification
+                SET cli_settlement_temp = ?, actual_outcome = ?,
+                    was_correct = ?, graded_at = ?
+                WHERE id = ?
+            """, (actual_temp, actual_outcome, was_correct, now, eid))
+
+            graded_count += 1
+            if was_correct:
+                correct_count += 1
+            else:
+                wrong_count += 1
+
+            # Log details for wrong predictions (these are the ones we learn from)
+            if not was_correct:
+                forecast_str = f"{forecast_temp:.1f}" if forecast_temp else "?"
+                log.warning(
+                    f"    WRONG: {ticker} | {city}/{metric} | "
+                    f"Forecast={forecast_str}°F σ={sigma_used:.1f} → "
+                    f"Actual={actual_temp}°F | Claimed P(NO)={claimed_p_no:.1%} | "
+                    f"{'TRADED' if traded else 'not traded'}"
+                )
+
+            # Also backfill signal_calibration with CLI data for this city/date
+            try:
+                cursor.execute("""
+                    UPDATE signal_calibration
+                    SET cli_high = ?, cli_low = ?
+                    WHERE city_code = ? AND date = ?
+                """, (cli.get("high"), cli.get("low"), city, target_date))
+            except Exception:
+                pass
+
+        self.db.conn.commit()
+
+        if graded_count > 0:
+            accuracy = (correct_count / graded_count * 100) if graded_count > 0 else 0
+            log.info(
+                f"  ELITE VERIFICATION RESULTS: {graded_count} graded — "
+                f"{correct_count} correct, {wrong_count} WRONG "
+                f"({accuracy:.0f}% accuracy)"
+            )
+            if wrong_count > 0:
+                log.warning(
+                    f"  ⚠ {wrong_count} ELITE prediction(s) were WRONG — "
+                    f"auto_tune_sigma and learn_gev_shape will adjust parameters"
+                )
+        if cli_fetch_failures > 0:
+            log.debug(f"  CLI fetch failures: {cli_fetch_failures} (will retry tomorrow)")
+
+        # Show cumulative all-time stats
+        try:
+            cursor.execute("""
+                SELECT COUNT(*) as total,
+                       SUM(CASE WHEN was_correct = 1 THEN 1 ELSE 0 END) as correct,
+                       SUM(CASE WHEN was_correct = 0 THEN 1 ELSE 0 END) as wrong,
+                       SUM(CASE WHEN traded = 1 AND was_correct = 1 THEN 1 ELSE 0 END) as traded_correct,
+                       SUM(CASE WHEN traded = 1 AND was_correct = 0 THEN 1 ELSE 0 END) as traded_wrong
+                FROM elite_verification
+                WHERE was_correct IS NOT NULL
+            """)
+            stats = cursor.fetchone()
+            if stats and stats[0] > 0:
+                total, corr, wrng = stats[0], stats[1] or 0, stats[2] or 0
+                t_corr, t_wrng = stats[3] or 0, stats[4] or 0
+                log.info(
+                    f"  ALL-TIME ELITE ACCURACY: {corr}/{total} "
+                    f"({corr/total*100:.1f}%) | "
+                    f"Traded: {t_corr}/{t_corr+t_wrng} "
+                    f"({t_corr/(t_corr+t_wrng)*100:.1f}% win rate)" if (t_corr + t_wrng) > 0
+                    else f"  ALL-TIME ELITE ACCURACY: {corr}/{total} ({corr/total*100:.1f}%)"
+                )
+        except Exception:
+            pass
+
+    # ====================================================================
+    # AUTO-TUNE SIGMA — Update city RMSE from empirical forecast errors
+    # ====================================================================
+
+    def auto_tune_sigma(self):
+        """
+        Compute per-city, per-metric empirical forecast RMSE from graded
+        elite_verification entries and update StatisticalEngine.CITY_FORECAST_RMSE.
+
+        Uses exponential weighted moving average (EWMA) to blend the static
+        prior RMSE with observed errors:
+            new_rmse = (1 - alpha) * prior_rmse + alpha * empirical_rmse
+
+        Alpha starts small (0.1) and grows as we accumulate more data,
+        capping at 0.5 so the static prior always retains some influence
+        (guards against small-sample noise).
+
+        Requires 5+ graded entries per (city, metric) before adjusting.
+        """
+        cursor = self.db.conn.cursor()
+
+        # Compute empirical forecast errors from elite_verification
+        cursor.execute("""
+            SELECT city, metric, forecast_temp, cli_settlement_temp
+            FROM elite_verification
+            WHERE was_correct IS NOT NULL
+              AND forecast_temp IS NOT NULL
+              AND cli_settlement_temp IS NOT NULL
+        """)
+        rows = cursor.fetchall()
+
+        if not rows:
+            log.info("  SIGMA AUTO-TUNE: No graded data yet — using static RMSE priors")
+            return
+
+        # Group errors by (city, metric)
+        from collections import defaultdict
+        errors_by_key: Dict[tuple, list] = defaultdict(list)
+        for city, metric, forecast, actual in rows:
+            errors_by_key[(city, metric)].append(forecast - actual)
+
+        updates = 0
+        log.info(f"  SIGMA AUTO-TUNE (from {len(rows)} graded forecasts):")
+
+        for (city, metric), errors in sorted(errors_by_key.items()):
+            n = len(errors)
+            if n < 5:
+                continue  # Need minimum data before adjusting
+
+            # Compute empirical RMSE and bias
+            errors_arr = np.array(errors)
+            empirical_rmse = float(np.sqrt(np.mean(errors_arr ** 2)))
+            empirical_bias = float(np.mean(errors_arr))
+
+            # Get prior RMSE
+            prior_rmse = StatisticalEngine.CITY_FORECAST_RMSE.get(
+                (city, metric), 3.0)
+
+            # Alpha scales with data quantity: more data = trust empirical more
+            # alpha = min(0.5, 0.1 + 0.02 * n) means:
+            #   5 samples: alpha=0.20, 10: alpha=0.30, 20: alpha=0.50 (cap)
+            alpha = min(0.5, 0.1 + 0.02 * n)
+
+            # EWMA blend: never go below 1.5°F (physical floor) or above 8°F
+            new_rmse = (1.0 - alpha) * prior_rmse + alpha * empirical_rmse
+            new_rmse = max(1.5, min(8.0, new_rmse))
+
+            # Only update if materially different (>0.1°F change)
+            if abs(new_rmse - prior_rmse) > 0.1:
+                StatisticalEngine.CITY_FORECAST_RMSE[(city, metric)] = new_rmse
+                updates += 1
+                direction = "WIDENED" if new_rmse > prior_rmse else "TIGHTENED"
+                log.info(
+                    f"    {city}/{metric}: {prior_rmse:.1f}°F → {new_rmse:.1f}°F "
+                    f"({direction}, empirical RMSE={empirical_rmse:.1f}°F, "
+                    f"bias={empirical_bias:+.1f}°F, n={n}, α={alpha:.2f})"
+                )
+            else:
+                log.debug(
+                    f"    {city}/{metric}: {prior_rmse:.1f}°F (unchanged, "
+                    f"empirical={empirical_rmse:.1f}°F, n={n})"
+                )
+
+        if updates > 0:
+            log.info(f"  SIGMA AUTO-TUNE: Updated {updates} city/metric RMSE values")
+        else:
+            log.info("  SIGMA AUTO-TUNE: All RMSE values within tolerance — no changes")
+
+    # ====================================================================
+    # LEARN GEV SHAPE — Adjust GEV tail parameters from observed behavior
+    # ====================================================================
+
+    def learn_gev_shape(self):
+        """
+        Analyze graded elite_verification entries to detect whether observed
+        temperature extremes have heavier or lighter tails than the GEV model
+        predicts, and adjust shape parameters accordingly.
+
+        Key insight: If we see MORE surprise outcomes (actual temp landing in
+        a bucket we said had <1% chance) than expected, our tails are too thin.
+        If we see FEWER surprises than expected, tails may be too heavy
+        (leaving money on the table by being too conservative).
+
+        Uses the same _learned_gev_adjustments dict that _bayesian_update_gev
+        writes to, but with a different signal: instead of just win/loss on
+        traded positions, this uses ALL candidates (traded or not) to learn
+        from a much larger dataset.
+        """
+        global _learned_gev_adjustments
+
+        cursor = self.db.conn.cursor()
+
+        # Get all graded entries with enough data to analyze tail behavior
+        cursor.execute("""
+            SELECT city, metric, model_p_yes, forecast_temp, sigma_used,
+                   cli_settlement_temp, was_correct, claimed_p_no
+            FROM elite_verification
+            WHERE was_correct IS NOT NULL
+              AND forecast_temp IS NOT NULL
+              AND cli_settlement_temp IS NOT NULL
+              AND sigma_used IS NOT NULL
+              AND sigma_used > 0
+        """)
+        rows = cursor.fetchall()
+
+        if len(rows) < 10:
+            log.info(f"  GEV SHAPE LEARNER: Need 10+ graded entries (have {len(rows)}) — skipping")
+            return
+
+        from collections import defaultdict
+        city_metric_data: Dict[tuple, list] = defaultdict(list)
+        for city, metric, model_p_yes, forecast, sigma, actual, was_correct, claimed_p_no in rows:
+            # Compute standardized surprise: how many sigmas was the actual from forecast?
+            z_score = abs(actual - forecast) / sigma
+            city_metric_data[(city, metric)].append({
+                "z": z_score,
+                "model_p_yes": model_p_yes,
+                "was_correct": was_correct,
+                "claimed_p_no": claimed_p_no,
+                "actual": actual,
+                "forecast": forecast,
+            })
+
+        log.info(f"  GEV SHAPE LEARNER (analyzing {len(rows)} graded candidates):")
+        adjustments_made = 0
+
+        for (city, metric), entries in sorted(city_metric_data.items()):
+            n = len(entries)
+            if n < 5:
+                continue
+
+            # Compute tail surprise rate: how often does actual land >2σ from forecast?
+            tail_events = sum(1 for e in entries if e["z"] > 2.0)
+            tail_rate = tail_events / n
+
+            # Expected tail rate for Gaussian: P(|Z| > 2) ≈ 4.6%
+            # Expected tail rate for GEV (light tail xi<0): < 4.6%
+            # Expected tail rate for GEV (heavy tail xi>0): > 4.6%
+            expected_gaussian_tail = 0.046
+
+            # Wrong predictions where we were highly confident
+            surprise_wrongs = sum(1 for e in entries
+                                  if not e["was_correct"]
+                                  and e["claimed_p_no"] and e["claimed_p_no"] >= 0.95)
+            surprise_rate = surprise_wrongs / n
+
+            current_adj = _learned_gev_adjustments.get((city, metric), 0.0)
+
+            if tail_rate > expected_gaussian_tail * 2.0 and n >= 10:
+                # Tails are MUCH heavier than Gaussian — need more conservative GEV
+                # Nudge shape toward heavier tails
+                nudge = min(0.02, 0.005 * (tail_rate / expected_gaussian_tail - 1.0))
+                new_adj = min(current_adj + nudge, 0.10)  # Cap at +0.10
+                if abs(new_adj - current_adj) > 0.001:
+                    _learned_gev_adjustments[(city, metric)] = new_adj
+                    adjustments_made += 1
+                    log.info(
+                        f"    {city}/{metric}: HEAVIER TAILS detected — "
+                        f"tail_rate={tail_rate:.1%} (expected ~{expected_gaussian_tail:.1%}), "
+                        f"shape adj: {current_adj:+.4f} → {new_adj:+.4f} (n={n})"
+                    )
+            elif surprise_rate > 0.05 and n >= 10:
+                # More than 5% of high-confidence predictions were wrong
+                # Tails need to be heavier
+                nudge = min(0.015, 0.003 * (surprise_rate / 0.01))
+                new_adj = min(current_adj + nudge, 0.10)
+                if abs(new_adj - current_adj) > 0.001:
+                    _learned_gev_adjustments[(city, metric)] = new_adj
+                    adjustments_made += 1
+                    log.info(
+                        f"    {city}/{metric}: HIGH-CONFIDENCE SURPRISES — "
+                        f"surprise_rate={surprise_rate:.1%}, "
+                        f"shape adj: {current_adj:+.4f} → {new_adj:+.4f} (n={n})"
+                    )
+            elif tail_rate < expected_gaussian_tail * 0.5 and n >= 20 and surprise_rate == 0:
+                # Tails are LIGHTER than expected AND zero surprises with decent data
+                # Can cautiously tighten (more aggressive = more trades)
+                nudge = -0.003
+                new_adj = max(current_adj + nudge, -0.05)  # Floor at -0.05
+                if abs(new_adj - current_adj) > 0.001:
+                    _learned_gev_adjustments[(city, metric)] = new_adj
+                    adjustments_made += 1
+                    log.info(
+                        f"    {city}/{metric}: LIGHTER TAILS (safe) — "
+                        f"tail_rate={tail_rate:.1%}, 0 surprises in {n}, "
+                        f"shape adj: {current_adj:+.4f} → {new_adj:+.4f}"
+                    )
+            else:
+                log.debug(
+                    f"    {city}/{metric}: tail_rate={tail_rate:.1%}, "
+                    f"surprise_rate={surprise_rate:.1%}, adj={current_adj:+.4f} (no change, n={n})"
+                )
+
+        if adjustments_made > 0:
+            log.info(f"  GEV SHAPE LEARNER: Adjusted {adjustments_made} city/metric shape parameters")
+        else:
+            log.info("  GEV SHAPE LEARNER: All shape parameters stable — no changes")
 
 
 # ============================================================================
@@ -11962,7 +12373,7 @@ class WinterSoldier:
         self.scanner = MarketScanner(self.kalshi)
         self.analyzer = DeepAnalysisEngine(self.weather, self.stats, self.scanner, self.db)
         self.executor = TradeExecutor(self.kalshi, self.db, self.weather)
-        self.resolver = ResolutionEngine(self.kalshi, self.db, self.stats)
+        self.resolver = ResolutionEngine(self.kalshi, self.db, self.stats, self.weather)
         self.forecast_scanner = ForecastEdgeScanner(
             self.kalshi, self.weather, self.scanner, self.db
         )
