@@ -204,6 +204,12 @@ STRIKER_MIN_WIN_PCT = float(os.getenv("STRIKER_MIN_WIN_PCT", "99.0"))     # Only
 # ELITE:     P(NO) >= 99% from 3+ corroborating sources. NOT a lock, but
 #            extremely high confidence. 15% of bankroll. Kelly-sized.
 #            Sell limit 99c. Confidence-decay stop-loss if win% drops < 95%.
+# --- SCAN OUTPUT AUTO-PUSH ---
+# When enabled, WS auto-commits and pushes data/scan_output.jsonl to the repo
+# after each scan cycle, allowing remote monitoring agents to review live output.
+# Set SCAN_OUTPUT_GIT_PUSH=1 in your .env to enable.
+SCAN_OUTPUT_GIT_PUSH = os.getenv("SCAN_OUTPUT_GIT_PUSH", "0") == "1"
+
 CONFIDENCE_TIER_ELITE_P_NO = float(os.getenv("CONFIDENCE_TIER_ELITE_P_NO", "0.99"))     # P(NO) >= 99%
 CONFIDENCE_TIER_ELITE_POSITION_PCT = float(os.getenv("CONFIDENCE_TIER_ELITE_PCT", "0.20"))  # 20% of bankroll
 CONFIDENCE_TIER_ELITE_MIN_SOURCES = 3   # Minimum corroborating sources for ELITE
@@ -12624,6 +12630,105 @@ class WinterSoldier:
             else:
                 log.info(f"\n  INTELLIGENCE BRIEF: No candidates survived filtering.")
 
+            # --- SCAN OUTPUT LOG (for remote monitoring) ---
+            # Writes a JSONL entry to data/scan_output.jsonl after every scan cycle.
+            # Each line is a self-contained JSON object with timestamp, candidates,
+            # data source status, lock decisions, and execution results.
+            # A scheduled agent can read this file to verify WS is operating correctly.
+            try:
+                import json as _json_log
+                _scan_entry = {
+                    "timestamp": datetime.datetime.now(datetime.timezone.utc).isoformat(),
+                    "scan_cycle": getattr(self, "_scan_count", 0),
+                    "candidates_analyzed": len(analyses),
+                    "candidates_99pct": sum(1 for a in analyses
+                                            if a.get("projected_win_pct", 0) >= 99.0),
+                    "top5": [],
+                    "locks_found": [],
+                    "executions": [],
+                    "data_sources": {},
+                    "api_errors": [],
+                }
+                # Top 5 candidate details
+                for c in (top5 or []):
+                    _scan_entry["top5"].append({
+                        "ticker": c.get("ticker"),
+                        "city": c.get("city_code"),
+                        "metric": c.get("metric"),
+                        "direction": c.get("direction"),
+                        "threshold": c.get("threshold"),
+                        "range_low": c.get("range_low"),
+                        "range_high": c.get("range_high"),
+                        "target_date": c.get("target_date"),
+                        "win_pct": round(c.get("projected_win_pct", 0), 4),
+                        "model_p_yes": round(c.get("model_p_yes", 0.5), 6),
+                        "no_price": c.get("no_price_cents"),
+                        "lock_type": c.get("striker_lock_type"),
+                        "confidence_tier": c.get("confidence_tier"),
+                        "recommendation": c.get("recommendation"),
+                        "rejection_reason": c.get("rejection_reason"),
+                        "nws_hourly_p": round(c.get("nws_hourly_p_yes") or 0, 6),
+                        "mos_p": round(c.get("mos_p_yes") or 0, 6),
+                        "hrrr_p": round(c.get("hrrr_p_yes") or 0, 6),
+                        "mc_p": round(c.get("mc_p_yes") or 0, 6),
+                        "nws_hourly_temp": c.get("nws_hourly_temp"),
+                        "observed_temp": c.get("observed_max") or c.get("observed_temp"),
+                    })
+                # All locks (OBSERVED, PHYSICS, SETTLEMENT, ELITE)
+                for a in analyses:
+                    lt = a.get("striker_lock_type")
+                    if lt:
+                        _scan_entry["locks_found"].append({
+                            "ticker": a.get("ticker"),
+                            "lock_type": lt,
+                            "win_pct": round(a.get("projected_win_pct", 0), 4),
+                            "recommendation": a.get("recommendation"),
+                        })
+                # Data source availability per city (did each API return data?)
+                _fc_cache_snap = getattr(self, "_city_forecast_cache_snapshot", None) or {}
+                for _cc in CITY_CONFIG:
+                    _fc_data = _fc_cache_snap.get(_cc) or {}
+                    _scan_entry["data_sources"][_cc] = {
+                        "nws_hourly": _fc_data.get("hourly") is not None,
+                        "nws_point": _fc_data.get("nws") is not None,
+                        "ensemble": _fc_data.get("ensemble") is not None,
+                        "multi_model": _fc_data.get("multi_model") is not None,
+                        "mos": _fc_data.get("mos") is not None,
+                        "hrrr": _fc_data.get("hrrr") is not None,
+                        "observations": _fc_data.get("observations") is not None,
+                    }
+                # Write to JSONL (append mode, one JSON object per line)
+                _scan_log_path = os.path.join(
+                    os.path.dirname(os.path.abspath(__file__)), "data", "scan_output.jsonl")
+                with open(_scan_log_path, "a") as _sf:
+                    _sf.write(_json_log.dumps(_scan_entry, default=str) + "\n")
+                # Keep file manageable: truncate to last 500 entries
+                try:
+                    with open(_scan_log_path, "r") as _sf:
+                        _lines = _sf.readlines()
+                    if len(_lines) > 500:
+                        with open(_scan_log_path, "w") as _sf:
+                            _sf.writelines(_lines[-500:])
+                except Exception:
+                    pass
+                # Auto-push scan output to repo for remote monitoring
+                if SCAN_OUTPUT_GIT_PUSH:
+                    try:
+                        import subprocess as _sp
+                        _repo_dir = os.path.dirname(os.path.abspath(__file__))
+                        _sp.run(["git", "-C", _repo_dir, "add", "data/scan_output.jsonl"],
+                                capture_output=True, timeout=10)
+                        _sp.run(["git", "-C", _repo_dir, "commit", "-m",
+                                 f"scan output {datetime.datetime.now(datetime.timezone.utc).strftime('%Y-%m-%d %H:%M UTC')}",
+                                 "--", "data/scan_output.jsonl"],
+                                capture_output=True, timeout=10)
+                        _sp.run(["git", "-C", _repo_dir, "push"],
+                                capture_output=True, timeout=30)
+                    except Exception:
+                        pass  # Non-critical — don't let push failures affect trading
+            except Exception as _scan_log_err:
+                log.debug(f"Scan output log failed: {_scan_log_err}")
+
             # Update scan history for next cycle's delta tracking
             current_results = {}
             for a in analyses:
@@ -12793,6 +12898,36 @@ class WinterSoldier:
                 log.info(f"\n  {executed_count} trade(s) successfully placed!")
             else:
                 log.warning("  No trades executed this cycle.")
+
+            # Append execution results to scan output log
+            try:
+                import json as _json_exec
+                _exec_entries = []
+                for tc in trades_to_execute[:executed_count]:
+                    _exec_entries.append({
+                        "ticker": tc.get("ticker"),
+                        "lock_type": tc.get("striker_lock_type"),
+                        "win_pct": round(tc.get("projected_win_pct", 0), 4),
+                        "side": tc.get("trade_side", "no"),
+                        "position_pct": tc.get("striker_max_pct", 0),
+                    })
+                if _exec_entries:
+                    _exec_log_path = os.path.join(
+                        os.path.dirname(os.path.abspath(__file__)), "data", "scan_output.jsonl")
+                    # Read last line, update it with executions, rewrite
+                    try:
+                        with open(_exec_log_path, "r") as _ef:
+                            _all_lines = _ef.readlines()
+                        if _all_lines:
+                            _last = _json_exec.loads(_all_lines[-1])
+                            _last["executions"] = _exec_entries
+                            _all_lines[-1] = _json_exec.dumps(_last, default=str) + "\n"
+                            with open(_exec_log_path, "w") as _ef:
+                                _ef.writelines(_all_lines)
+                    except Exception:
+                        pass
+            except Exception:
+                pass
 
             # --- Phase 8: Signal calibration logging ---
             log.info("\n[PHASE 8] Logging signal calibration data...")
