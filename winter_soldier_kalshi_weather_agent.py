@@ -7638,55 +7638,189 @@ class DeepAnalysisEngine:
             else:
                 hours_to_extreme = 0
 
-            if hours_to_extreme > MAX_HOURS_TO_PEAK_MIN:
-                # ELITE NO LONGER BYPASSES: Model consensus degrades with lead
-                # time just like physics. A 99% claim at 15-hour lead time is
-                # unreliable — NWS forecast error grows 1-2°F per 6 hours.
-                # ELITE candidates MUST be within 6 hours of the forecasted extreme.
-                ELITE_MAX_HOURS = 6.0
-                _elite_p_no = 1.0 - model_p_yes
-                if _elite_p_no >= CONFIDENCE_TIER_ELITE_P_NO and hours_to_extreme <= ELITE_MAX_HOURS:
-                    log.info(
-                        f"  HOURS-TO-EXTREME ALLOW (ELITE): {_extreme_label} is {hours_to_extreme:.0f}h away "
-                        f"(<= {ELITE_MAX_HOURS:.0f}h ELITE gate) and P(NO)={_elite_p_no:.4%} >= "
-                        f"{CONFIDENCE_TIER_ELITE_P_NO:.0%} — ELITE candidate within lead time"
-                    )
-                else:
-                    # Bypass only for observations showing massive gap (physics ground truth)
-                    _obs_gap_bypass = 0
-                    if observed_max is not None:
-                        if direction == "above":
-                            _obs_gap_bypass = threshold - observed_max
-                        elif direction == "below":
-                            _obs_gap_bypass = observed_max - threshold
-                        elif direction == "range":
-                            range_low_g = candidate.get("range_low")
-                            range_high_g = candidate.get("range_high")
-                            if range_low_g is not None and range_high_g is not None:
-                                _obs_gap_bypass = max(observed_max - range_high_g, range_low_g - observed_max)
+            # ── METRIC-SPECIFIC ELITE TIMING WINDOWS ──
+            # The core strategy: "Bet NO when the market still thinks something
+            # might happen… but physics says it almost certainly won't."
+            #
+            # For LOCKS (OBSERVED/PHYSICS/SETTLEMENT): the generic hours-to-extreme
+            # gate is sufficient — physics ground truth doesn't need timing finesse.
+            #
+            # For ELITE: timing is EVERYTHING. Fire too early = forecast can shift.
+            # Fire too late = market already priced it in (no edge).
+            #
+            # HIGH TEMPS: Fire 4-6 hours before forecasted peak. By then the
+            #   morning warming trend is established, data is fresh, and the market
+            #   still has YES holders who haven't realized the low buckets are dead.
+            #
+            # LOW TEMPS: Two scenarios:
+            #   A) Low predicted for early morning (5-7 AM typical): Fire after
+            #      10 PM local. Overnight cooling is underway, evening data confirms
+            #      the trend, and the low is only ~7 hours away.
+            #   B) Low predicted for midnight/late night: Don't fire until after
+            #      6 PM local. Must wait for evening data refresh — afternoon
+            #      forecasts may have completely changed the overnight outlook.
+            #
+            # This prevents the #1 ELITE failure mode: betting on lows before
+            # the evening data cycle updates, when afternoon model runs could
+            # shift the overnight forecast by 3-5°F.
 
-                    if _obs_gap_bypass > 10.0:
-                        log.info(
-                            f"  HOURS-TO-EXTREME BYPASS (OBS GAP): {_extreme_label} is {hours_to_extreme:.0f}h away "
-                            f"(>{MAX_HOURS_TO_PEAK_MIN:.0f}h) but observed gap={_obs_gap_bypass:.0f}°F "
-                            f"> 10°F — allowing analysis to proceed"
+            _elite_p_no = 1.0 - model_p_yes
+            _is_elite_candidate = _elite_p_no >= CONFIDENCE_TIER_ELITE_P_NO
+
+            # ── Observation gap bypass (physics ground truth, applies to all locks) ──
+            _obs_gap_bypass = 0
+            if observed_max is not None:
+                if direction == "above":
+                    _obs_gap_bypass = threshold - observed_max
+                elif direction == "below":
+                    _obs_gap_bypass = observed_max - threshold
+                elif direction == "range":
+                    range_low_g = candidate.get("range_low")
+                    range_high_g = candidate.get("range_high")
+                    if range_low_g is not None and range_high_g is not None:
+                        _obs_gap_bypass = max(observed_max - range_high_g, range_low_g - observed_max)
+
+            if _obs_gap_bypass > 10.0:
+                # Massive observed gap = physics proof, timing doesn't matter
+                log.info(
+                    f"  HOURS-TO-EXTREME BYPASS (OBS GAP): {_extreme_label} is {hours_to_extreme:.0f}h away "
+                    f"(>{MAX_HOURS_TO_PEAK_MIN:.0f}h) but observed gap={_obs_gap_bypass:.0f}°F "
+                    f"> 10°F — allowing analysis to proceed"
+                )
+            elif hours_to_extreme > MAX_HOURS_TO_PEAK_MIN and not _is_elite_candidate:
+                # Non-ELITE: strict generic hours-to-extreme gate
+                analysis["rejection_reason"] = (
+                    f"HOURS-TO-EXTREME GATE: Expected {_extreme_label} "
+                    f"is {hours_to_extreme:.0f}h away (max {MAX_HOURS_TO_PEAK_MIN:.0f}h). "
+                    f"City={city_code}, local_hour={current_hour}, "
+                    f"{_extreme_label}_hour={_extreme_hour}. "
+                    f"Too much forecast uncertainty — standing down."
+                )
+                log.info(f"  {analysis['rejection_reason']}")
+                return analysis
+            elif _is_elite_candidate:
+                # ── ELITE-SPECIFIC TIMING: metric-aware firing windows ──
+                _elite_timing_ok = False
+                _elite_timing_reason = ""
+
+                if metric == "high" or direction == "above":
+                    # HIGH TEMPS: Fire only 4-6 hours before forecasted peak.
+                    # Morning warming trend must be established, data must be fresh.
+                    ELITE_HIGH_MAX_HOURS = 6.0
+                    ELITE_HIGH_MIN_HOURS = 0.0  # Can fire after peak too (running max)
+                    if hours_to_extreme <= ELITE_HIGH_MAX_HOURS:
+                        _elite_timing_ok = True
+                        _elite_timing_reason = (
+                            f"HIGH ELITE WINDOW: {hours_to_extreme:.0f}h to peak "
+                            f"(<= {ELITE_HIGH_MAX_HOURS:.0f}h). Morning warming trend "
+                            f"established, data is fresh."
                         )
                     else:
-                        _reject_note = ""
-                        if _elite_p_no >= CONFIDENCE_TIER_ELITE_P_NO:
-                            _reject_note = (
-                                f" ELITE blocked: P(NO)={_elite_p_no:.4%} but "
-                                f"{hours_to_extreme:.0f}h > {ELITE_MAX_HOURS:.0f}h ELITE lead time gate."
-                            )
-                        analysis["rejection_reason"] = (
-                            f"HOURS-TO-EXTREME GATE: Expected {_extreme_label} "
-                            f"is {hours_to_extreme:.0f}h away (max {MAX_HOURS_TO_PEAK_MIN:.0f}h). "
-                            f"City={city_code}, local_hour={current_hour}, "
-                            f"{_extreme_label}_hour={_extreme_hour}. "
-                            f"Too much forecast uncertainty — standing down.{_reject_note}"
+                        _elite_timing_reason = (
+                            f"HIGH ELITE BLOCKED: {hours_to_extreme:.0f}h to peak "
+                            f"> {ELITE_HIGH_MAX_HOURS:.0f}h. Too early — warming trend "
+                            f"not yet established. Wait for data closer to peak."
                         )
-                        log.info(f"  {analysis['rejection_reason']}")
-                        return analysis
+
+                elif metric == "low" or direction == "below":
+                    # LOW TEMPS: Timing depends on WHEN the low is predicted.
+                    # Key: never fire before evening data cycle refreshes.
+                    ELITE_LOW_MIN_LOCAL_HOUR_EARLY = 22  # 10 PM for early-AM lows
+                    ELITE_LOW_MIN_LOCAL_HOUR_LATE = 18   # 6 PM for midnight lows
+                    ELITE_LOW_MAX_HOURS = 8.0            # Max 8h before forecasted min
+
+                    if hours_to_extreme <= ELITE_LOW_MAX_HOURS:
+                        if _extreme_hour <= 7:
+                            # Scenario A: Low predicted for early morning (midnight-7 AM)
+                            # Fire after 10 PM local — overnight cooling underway
+                            if current_hour >= ELITE_LOW_MIN_LOCAL_HOUR_EARLY or current_hour < _extreme_hour:
+                                _elite_timing_ok = True
+                                _elite_timing_reason = (
+                                    f"LOW ELITE WINDOW (early AM): min predicted ~{_extreme_hour}:00, "
+                                    f"current={current_hour}:00 (>= {ELITE_LOW_MIN_LOCAL_HOUR_EARLY}:00). "
+                                    f"Overnight cooling underway, {hours_to_extreme:.0f}h to min."
+                                )
+                            else:
+                                _elite_timing_reason = (
+                                    f"LOW ELITE BLOCKED (early AM): min predicted ~{_extreme_hour}:00 "
+                                    f"but current={current_hour}:00 < {ELITE_LOW_MIN_LOCAL_HOUR_EARLY}:00. "
+                                    f"Must wait for evening data refresh + cooling onset."
+                                )
+                        else:
+                            # Scenario B: Low predicted for evening/late night (after 7 PM)
+                            # Fire after 6 PM local — evening data is available
+                            if current_hour >= ELITE_LOW_MIN_LOCAL_HOUR_LATE:
+                                _elite_timing_ok = True
+                                _elite_timing_reason = (
+                                    f"LOW ELITE WINDOW (evening): min predicted ~{_extreme_hour}:00, "
+                                    f"current={current_hour}:00 (>= {ELITE_LOW_MIN_LOCAL_HOUR_LATE}:00). "
+                                    f"Evening data available, {hours_to_extreme:.0f}h to min."
+                                )
+                            else:
+                                _elite_timing_reason = (
+                                    f"LOW ELITE BLOCKED (evening): min predicted ~{_extreme_hour}:00 "
+                                    f"but current={current_hour}:00 < {ELITE_LOW_MIN_LOCAL_HOUR_LATE}:00. "
+                                    f"Must wait for evening data — afternoon forecasts may shift 3-5°F."
+                                )
+                    else:
+                        _elite_timing_reason = (
+                            f"LOW ELITE BLOCKED: {hours_to_extreme:.0f}h to min "
+                            f"> {ELITE_LOW_MAX_HOURS:.0f}h max. Too far from overnight low."
+                        )
+
+                else:
+                    # RANGE/BUCKET: use the tighter of HIGH or LOW windows
+                    # depending on which extreme matters for this bucket
+                    if _extreme_label == "peak":
+                        ELITE_RANGE_MAX_HOURS = 6.0
+                        if hours_to_extreme <= ELITE_RANGE_MAX_HOURS:
+                            _elite_timing_ok = True
+                            _elite_timing_reason = (
+                                f"BUCKET ELITE WINDOW (peak): {hours_to_extreme:.0f}h to peak "
+                                f"(<= {ELITE_RANGE_MAX_HOURS:.0f}h)."
+                            )
+                        else:
+                            _elite_timing_reason = (
+                                f"BUCKET ELITE BLOCKED (peak): {hours_to_extreme:.0f}h to peak "
+                                f"> {ELITE_RANGE_MAX_HOURS:.0f}h."
+                            )
+                    else:  # min
+                        ELITE_RANGE_LOW_MAX_HOURS = 8.0
+                        ELITE_RANGE_LOW_MIN_HOUR = 18  # 6 PM minimum
+                        if hours_to_extreme <= ELITE_RANGE_LOW_MAX_HOURS and current_hour >= ELITE_RANGE_LOW_MIN_HOUR:
+                            _elite_timing_ok = True
+                            _elite_timing_reason = (
+                                f"BUCKET ELITE WINDOW (min): {hours_to_extreme:.0f}h to min, "
+                                f"current={current_hour}:00 (>= {ELITE_RANGE_LOW_MIN_HOUR}:00)."
+                            )
+                        else:
+                            _elite_timing_reason = (
+                                f"BUCKET ELITE BLOCKED (min): {hours_to_extreme:.0f}h to min, "
+                                f"current={current_hour}:00. Need <= {ELITE_RANGE_LOW_MAX_HOURS:.0f}h "
+                                f"AND >= {ELITE_RANGE_LOW_MIN_HOUR}:00 local."
+                            )
+
+                if _elite_timing_ok:
+                    log.info(f"  ELITE TIMING ALLOW: {_elite_timing_reason}")
+                else:
+                    analysis["rejection_reason"] = (
+                        f"ELITE TIMING GATE: {_elite_timing_reason} "
+                        f"P(NO)={_elite_p_no:.4%} qualifies but timing is wrong."
+                    )
+                    log.info(f"  {analysis['rejection_reason']}")
+                    return analysis
+
+            elif hours_to_extreme > MAX_HOURS_TO_PEAK_MIN:
+                # Fallback: generic rejection for non-ELITE candidates far from extreme
+                analysis["rejection_reason"] = (
+                    f"HOURS-TO-EXTREME GATE: Expected {_extreme_label} "
+                    f"is {hours_to_extreme:.0f}h away (max {MAX_HOURS_TO_PEAK_MIN:.0f}h). "
+                    f"City={city_code}, local_hour={current_hour}, "
+                    f"{_extreme_label}_hour={_extreme_hour}. "
+                    f"Too much forecast uncertainty — standing down."
+                )
+                log.info(f"  {analysis['rejection_reason']}")
+                return analysis
 
             if hours_to_extreme > 0:
                 log.info(f"  Hours to {_extreme_label}: "
@@ -8364,10 +8498,41 @@ class DeepAnalysisEngine:
 
             if (projected_win_pct >= STRIKER_MIN_WIN_PCT
                     and model_p_no >= CONFIDENCE_TIER_ELITE_P_NO):
+
+                # ── EDGE GATE: The market must still misprice the bucket ──
+                # "Bet NO when the market still thinks something might happen
+                #  but physics says it almost certainly won't."
+                # If Kalshi already priced NO at 98-99¢, the edge is dust.
+                # We need the market to still show meaningful YES probability
+                # (i.e., market_p_yes > model_p_yes by at least 3pp).
+                # This is the difference between "likely to win" and
+                # "likely to win WITH enough edge to justify the trade."
+                ELITE_MIN_EDGE_PCT = 0.03  # 3 percentage points minimum edge
+                no_price_current = candidate.get("no_price_cents", 99) / 100.0
+                market_p_yes_current = 1.0 - no_price_current  # Market's implied P(YES)
+                elite_edge = market_p_yes_current - model_p_yes
+
+                if elite_edge < ELITE_MIN_EDGE_PCT:
+                    analysis["rejection_reason"] = (
+                        f"ELITE EDGE GATE: Model P(YES)={model_p_yes:.2%}, "
+                        f"Market P(YES)={market_p_yes_current:.2%}, "
+                        f"edge={elite_edge:.2%} < {ELITE_MIN_EDGE_PCT:.0%} minimum. "
+                        f"Market already priced this in — no mispricing to exploit."
+                    )
+                    log.info(f"  {analysis['rejection_reason']}")
+                    return analysis
+
+                log.info(
+                    f"  ELITE EDGE CHECK: model P(YES)={model_p_yes:.2%} vs "
+                    f"market P(YES)={market_p_yes_current:.2%} → edge={elite_edge:.2%} "
+                    f"(>= {ELITE_MIN_EDGE_PCT:.0%} minimum — market still misprices)"
+                )
+
                 # ELITE tier candidate — high confidence, not a lock
                 lock_type = "ELITE"
                 lock_reason = (
-                    f"ELITE TIER: P(NO)={model_p_no:.4%}, projected win={projected_win_pct:.1f}%. "
+                    f"ELITE TIER: P(NO)={model_p_no:.4%}, projected win={projected_win_pct:.1f}%, "
+                    f"edge={elite_edge:.2%} vs market. "
                     f"No physics lock, but 99%+ confidence from model consensus. "
                     f"Sized at {CONFIDENCE_TIER_ELITE_POSITION_PCT:.0%} of bankroll with confidence-decay stop."
                 )
