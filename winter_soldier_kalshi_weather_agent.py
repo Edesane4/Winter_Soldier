@@ -985,6 +985,17 @@ class WinterSoldierDB:
         except Exception:
             pass
 
+        # Performance indexes on trades table — prevents full table scans
+        # on every scan cycle (get_todays_traded_tickers, count_active_positions,
+        # daily P&L queries). Critical for STRIKER's 60-second cycle target.
+        try:
+            cursor.execute("CREATE INDEX IF NOT EXISTS idx_trades_timestamp "
+                           "ON trades (timestamp)")
+            cursor.execute("CREATE INDEX IF NOT EXISTS idx_trades_status_ticker "
+                           "ON trades (status, ticker)")
+        except Exception:
+            pass
+
         # Source weights — learned accuracy-based weights for probability combination
         cursor.execute("""
             CREATE TABLE IF NOT EXISTS source_weights (
@@ -2275,11 +2286,13 @@ class WeatherDataEngine:
         self.session.headers.update({"User-Agent": NWS_USER_AGENT})
         # Thread-local sessions for concurrent API calls (requests.Session is NOT thread-safe)
         self._thread_local = threading.local()
+        # Rate limiter: use the module-level instance so all NWS/AWC calls are throttled
+        self._rate_limiter = _rate_limiter
         # Cross-cycle ensemble cache: {city_code: {"data": ..., "fetched_at": timestamp}}
         # GFS ensemble updates every 6h, but same-day markets need fresher data.
         # 30 minutes balances freshness vs rate limit (ensemble API is strict: 10/min).
         self._ensemble_cache = {}
-        self._ensemble_cache_ttl = 7200  # 2 hours — GFS updates every 6h, ECMWF every 12h; 30 min was too aggressive and caused constant 429s
+        self._ensemble_cache_ttl = 3600  # 1 hour — balances freshness for same-day ELITE decisions vs rate limits (30 min was too aggressive, 2h was too stale)
 
         # Cross-cycle city forecast cache: avoids redundant NWS/VC/multi-model calls.
         # NWS forecasts update every 1-2 hours. Cache for 10 minutes to reduce
@@ -6383,7 +6396,9 @@ class DeepAnalysisEngine:
             # _striker_gate logic to avoid false pre-screening rejections.
             nws_temp = prefetched.get("nws_temp")
             multi_result = prefetched.get("multi_model")
-            vc = prefetched.get("vc")
+            # VC returns multi-day data keyed by date — unpack to target day
+            _vc_raw = prefetched.get("vc")
+            vc = _vc_raw.get(target_date_str, _vc_raw) if _vc_raw and target_date_str else _vc_raw
             mos = prefetched.get("mos")
 
             _p_yes_fn = StatisticalEngine.p_yes_from_forecast
@@ -8027,11 +8042,15 @@ class DeepAnalysisEngine:
                                     f"could reach bucket top={range_high}°F."
                                 )
 
-                        if min_possible > range_high and forecast_confirms:
+                        # ±0.5 discretization: Kalshi rounds to nearest integer.
+                        # 54.4°F settles as 54 = YES for bucket [53-54].
+                        # Must use range_high + 0.5 as the true upper boundary.
+                        if min_possible > (range_high + 0.5) and forecast_confirms:
                             lock_type = "OBSERVED"
                             lock_reason = (
-                                f"BUCKET LOCK: obs={observed_max}°F, bucket=[{range_low}–{range_high}]°F, "
-                                f"gap_above={gap_above:.0f}°F. Min possible={min_possible:.0f}°F "
+                                f"BUCKET LOCK: obs={observed_max}°F, bucket=[{range_low}–{range_high}]°F "
+                                f"(±0.5 discretized), gap_above={gap_above:.0f}°F. "
+                                f"Min possible={min_possible:.0f}°F > {range_high + 0.5}°F "
                                 f"(rate=-{STRIKER_MAX_COOLING_RATE_F_PER_HR}°/h × {hours_cooling_left}h "
                                 f"- {STRIKER_SAFETY_BUFFER_F}°F buffer)"
                                 + (f", NWS forecast low={nws_forecast_temp}°F confirms"
@@ -8049,11 +8068,12 @@ class DeepAnalysisEngine:
                         max_possible = (observed_max +
                                         STRIKER_MAX_HEATING_RATE_F_PER_HR * hours_heating_left +
                                         STRIKER_SAFETY_BUFFER_F)
-                        if max_possible < range_low:
+                        if max_possible < (range_low - 0.5):
                             lock_type = "OBSERVED"
                             lock_reason = (
-                                f"BUCKET LOCK: obs={observed_max}°F, bucket=[{range_low}–{range_high}]°F, "
-                                f"gap_below={gap_below:.0f}°F. Max possible={max_possible:.0f}°F "
+                                f"BUCKET LOCK: obs={observed_max}°F, bucket=[{range_low}–{range_high}]°F "
+                                f"(±0.5 discretized), gap_below={gap_below:.0f}°F. "
+                                f"Max possible={max_possible:.0f}°F < {range_low - 0.5}°F "
                                 f"(rate=+{STRIKER_MAX_HEATING_RATE_F_PER_HR}°/h × {hours_heating_left}h "
                                 f"+ {STRIKER_SAFETY_BUFFER_F}°F buffer). "
                                 f"PHYSICALLY IMPOSSIBLE to warm into bucket."
@@ -8113,9 +8133,20 @@ class DeepAnalysisEngine:
 
                         if not bucket_blocked:
                             hours_cooling_left = _sun_aware_cooling_hours(current_hour, min_cooling_hour, analysis)
-                            min_possible = (physics_base -
-                                            STRIKER_MAX_COOLING_RATE_F_PER_HR * hours_cooling_left -
-                                            STRIKER_SAFETY_BUFFER_F)
+
+                            # CRITICAL: Don't double-count cooling when using forecast temps.
+                            # nws_hourly_max for LOW metric IS the forecast minimum — the
+                            # endpoint after all overnight cooling. Subtracting cooling rates
+                            # from it would count the cooling twice. Only subtract physics
+                            # rates from OBSERVED temps (current readings, not projections).
+                            if physics_label == "observed" or (observed_max is not None and physics_base == observed_max):
+                                # Observation = current reading → apply physics rates
+                                min_possible = (physics_base -
+                                                STRIKER_MAX_COOLING_RATE_F_PER_HR * hours_cooling_left -
+                                                STRIKER_SAFETY_BUFFER_F)
+                            else:
+                                # Forecast = already-projected endpoint → only subtract buffer
+                                min_possible = physics_base - STRIKER_SAFETY_BUFFER_F
 
                             # During daytime for LOW metric: forecast must also confirm
                             forecast_confirms = True
@@ -8124,11 +8155,13 @@ class DeepAnalysisEngine:
                                 if forecast_min <= range_high:
                                     forecast_confirms = False
 
-                            if min_possible > range_high and forecast_confirms:
+                            if min_possible > (range_high + 0.5) and forecast_confirms:
                                 lock_type = "PHYSICS"
                                 lock_reason = (
                                     f"BUCKET: {physics_label}={physics_base}°F, bucket=[{range_low}–{range_high}]°F. "
-                                    f"Min possible={min_possible:.0f}°F > bucket_high={range_high}°F"
+                                    f"Min possible={min_possible:.0f}°F > {range_high + 0.5}°F (±0.5 discretized)"
+                                    + (" (forecast endpoint, buffer-only)" if physics_label != "observed" else
+                                       f" (obs + cooling rate)")
                                     + (f", NWS forecast={nws_hourly_temp}°F confirms"
                                        if metric == "low" and daytime and nws_hourly_temp else "")
                                     + f". PHYSICS says temp can't cool into bucket."
@@ -8137,14 +8170,18 @@ class DeepAnalysisEngine:
                     elif physics_base < range_low:
                         peak_hour = _sun_aware_peak_hour(city_code, analysis)
                         hours_left = max(0, peak_hour - current_hour)
-                        max_possible = (physics_base +
-                                        STRIKER_MAX_HEATING_RATE_F_PER_HR * hours_left +
-                                        STRIKER_SAFETY_BUFFER_F)
-                        if max_possible < range_low:
+                        # Same double-counting guard: forecast temps are endpoints
+                        if physics_label == "observed" or (observed_max is not None and physics_base == observed_max):
+                            max_possible = (physics_base +
+                                            STRIKER_MAX_HEATING_RATE_F_PER_HR * hours_left +
+                                            STRIKER_SAFETY_BUFFER_F)
+                        else:
+                            max_possible = physics_base + STRIKER_SAFETY_BUFFER_F
+                        if max_possible < (range_low - 0.5):
                             lock_type = "PHYSICS"
                             lock_reason = (
                                 f"BUCKET: {physics_label}={physics_base}°F, bucket=[{range_low}–{range_high}]°F. "
-                                f"Max possible={max_possible:.0f}°F < bucket_low={range_low}°F. "
+                                f"Max possible={max_possible:.0f}°F < {range_low - 0.5}°F (±0.5 discretized). "
                                 f"PHYSICS says temp can't warm into bucket."
                             )
                             log.info(f"  PHYSICS LOCK (BUCKET): {lock_reason}")
@@ -9849,15 +9886,21 @@ class TradeExecutor:
 
             # Compute hours to settlement (Kalshi settles at midnight ET)
             try:
-                now_et = datetime.datetime.now(
-                    datetime.timezone(datetime.timedelta(hours=-4)))
+                # Use dynamic EST/EDT offset — EDT (Mar-Nov) = -4, EST (Nov-Mar) = -5
+                try:
+                    from zoneinfo import ZoneInfo
+                    _et_tz = ZoneInfo("America/New_York")
+                except ImportError:
+                    import pytz
+                    _et_tz = pytz.timezone("America/New_York")
+                now_et = datetime.datetime.now(_et_tz)
                 # Settlement is midnight ET of the target date
                 target_date_str = analysis.get("target_date",
                     datetime.date.today().isoformat())
                 target_date = datetime.date.fromisoformat(target_date_str)
                 settlement = datetime.datetime(
                     target_date.year, target_date.month, target_date.day + 1,
-                    0, 0, tzinfo=datetime.timezone(datetime.timedelta(hours=-4)))
+                    0, 0, tzinfo=now_et.tzinfo)
                 hours_to_settle = max(0, (settlement - now_et).total_seconds() / 3600)
             except Exception:
                 hours_to_settle = 12.0
@@ -9944,14 +9987,19 @@ class TradeExecutor:
 
             # Find current bucket and 2-hours-later bucket
             try:
-                now_et = datetime.datetime.now(
-                    datetime.timezone(datetime.timedelta(hours=-4)))
+                try:
+                    from zoneinfo import ZoneInfo
+                    _et_tz2 = ZoneInfo("America/New_York")
+                except ImportError:
+                    import pytz
+                    _et_tz2 = pytz.timezone("America/New_York")
+                now_et = datetime.datetime.now(_et_tz2)
                 target_str = analysis.get("target_date",
                     datetime.date.today().isoformat())
                 target_date = datetime.date.fromisoformat(target_str)
                 settlement = datetime.datetime(
                     target_date.year, target_date.month, target_date.day + 1,
-                    0, 0, tzinfo=datetime.timezone(datetime.timedelta(hours=-4)))
+                    0, 0, tzinfo=now_et.tzinfo)
                 current_hrs = max(0, (settlement - now_et).total_seconds() / 3600)
             except Exception:
                 return None
@@ -10123,8 +10171,8 @@ class TradeExecutor:
                             analysis=analysis)
                         _shape = StatisticalEngine.get_gev_shape(metric, city_code)
                         _is_min = (metric == "low")
-                        _rng_lo = candidate.get("range_low")
-                        _rng_hi = candidate.get("range_high")
+                        _rng_lo = analysis.get("range_low")
+                        _rng_hi = analysis.get("range_high")
                         _fresh_p_yes = StatisticalEngine.p_yes_from_forecast_gev(
                             _fh_temp, threshold, direction, scale=_sig,
                             shape=_shape, range_low=_rng_lo, range_high=_rng_hi,
@@ -11843,7 +11891,7 @@ class ResolutionEngine:
             was_yes = False
             if direction == "range" and range_low is not None and range_high is not None:
                 # Kalshi rounds to nearest integer; bucket [a,b] captures [a-0.5, b+0.5)
-                was_yes = (range_low - 0.5) <= actual_temp < (range_high + 0.5)
+                was_yes = (range_low - 0.5) <= actual_temp <= (range_high + 0.5)
             elif direction == "above" and threshold is not None:
                 was_yes = actual_temp >= threshold
             elif direction == "below" and threshold is not None:
@@ -13061,8 +13109,17 @@ class WinterSoldier:
         scanning, and Kelly criterion sizing.
         """
         cycle_start = datetime.datetime.now(datetime.timezone.utc)
+        self._scan_count = getattr(self, "_scan_count", 0) + 1
+
+        # Reset observation trigger state daily to prevent memory leak
+        _today_iso = datetime.date.today().isoformat()
+        if getattr(self, "_obs_cleanup_date", "") != _today_iso:
+            self._last_obs_temps = {}
+            self._obs_trigger_cooldown = {}
+            self._obs_cleanup_date = _today_iso
+
         log.info(f"\n{'#'*70}")
-        log.info(f"# WINTER SOLDIER v2.0 — CYCLE START: {cycle_start.isoformat()}")
+        log.info(f"# WINTER SOLDIER v2.0 — CYCLE {self._scan_count}: {cycle_start.isoformat()}")
         log.info(f"# Mode: {TRADE_MODE.upper()} | Kelly: {KELLY_FRACTION_MULTIPLIER:.0%}")
         log.info(f"{'#'*70}")
 
@@ -13122,10 +13179,22 @@ class WinterSoldier:
                     # Require CIRCUIT_BREAKER_MIN_LOSSES (default 2) before tripping.
                     # One early loss shouldn't kill an otherwise profitable day.
                     updated_pnl = self.db.get_daily_pnl()
-                    daily_losses_today = sum(
-                        1 for _r in resolved
-                        if _r.get("resolved_outcome") == "loss"
-                    )
+                    # Count ALL losses today from DB, not just current batch.
+                    # If losses arrive in separate batches (one per cycle), the
+                    # per-batch count would never reach CIRCUIT_BREAKER_MIN_LOSSES.
+                    try:
+                        _cb_cursor = self.db.conn.cursor()
+                        _cb_cursor.execute(
+                            "SELECT COUNT(*) FROM trades WHERE resolved_outcome = 'loss' "
+                            "AND timestamp >= ?",
+                            (datetime.date.today().isoformat(),)
+                        )
+                        daily_losses_today = _cb_cursor.fetchone()[0] or 0
+                    except Exception:
+                        daily_losses_today = sum(
+                            1 for _r in resolved
+                            if _r.get("resolved_outcome") == "loss"
+                        )
                     if (updated_pnl.get("daily_pnl_pct", 0) < -DAILY_LOSS_LIMIT_PCT
                             and daily_losses_today >= CIRCUIT_BREAKER_MIN_LOSSES):
                         log.warning(f"  CIRCUIT BREAKER TRIPPING — Daily loss "
@@ -13785,7 +13854,10 @@ class WinterSoldier:
             except Exception:
                 pass  # Graceful fallback — column may not exist yet
 
-            current_balance = self.kalshi.get_balance() / 100.0
+            # Use TOTAL balance (including locked funds) for exposure limit denominator.
+            # get_balance() only returns available cash, which understates the bankroll
+            # and allows overexposure when funds are locked in pending orders.
+            current_balance = self.kalshi.get_total_balance() / 100.0
             max_series_dollars = current_balance * MAX_SERIES_EXPOSURE_PCT
 
             for r in ranked[:slots]:
@@ -13851,6 +13923,13 @@ class WinterSoldier:
                         break
                 else:
                     log.warning("  Trade execution failed.")
+                    # Roll back series tracking for failed execution so subsequent
+                    # cycles don't under-allocate to this series.
+                    _failed_st = trade_candidate.get("series_ticker", "")
+                    if _failed_st:
+                        _failed_cost = trade_candidate.get("no_price_cents", 0) * trade_candidate.get("contracts", 1) / 100.0
+                        series_bracket_counts[_failed_st] = max(0, series_bracket_counts.get(_failed_st, 1) - 1)
+                        series_cost_basis[_failed_st] = max(0, series_cost_basis.get(_failed_st, _failed_cost) - _failed_cost)
 
             if executed_count > 0:
                 log.info(f"\n  {executed_count} trade(s) successfully placed!")
