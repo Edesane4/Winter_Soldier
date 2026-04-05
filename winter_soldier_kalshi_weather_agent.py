@@ -7035,6 +7035,99 @@ class DeepAnalysisEngine:
             metric=metric,
         )
 
+        # --- Step 5b0: Observation-Anchored Probability ---
+        # The METAR station observation is THE settlement source (ASOS → CLI).
+        # Forecasts predict; observations MEASURE. For same-day markets where
+        # we have fresh station data, the observed running max/min is the single
+        # most important input — it's ground truth from the exact instrument
+        # Kalshi uses to grade the market.
+        #
+        # Strategy: Compute P(YES) using the observed temp as the forecast center
+        # with a TIGHT sigma (observation uncertainty ≈ remaining-day volatility).
+        # Then blend it into the combined probability with HIGH weight (4.0),
+        # outweighing any single forecast model.
+        #
+        # This ensures the model tracks reality, not just forecast consensus.
+        # Example: If all models say 35°F low but the station reads 42°F at 11 PM,
+        # the obs-anchored P(YES for 39-40) will be much higher than the models,
+        # pulling the combined P(YES) up and preventing a bad ELITE fire.
+        observed_max_val = analysis.get("observed_max")  # Already metric-specific (max or min)
+        obs_anchored_p_yes = None
+        _is_today = (target_date_str == datetime.date.today().isoformat())
+        _obs_stale = analysis.get("obs_stale", False)
+
+        if (observed_max_val is not None and _is_today and not _obs_stale
+                and city_code and metric):
+            # Observation sigma: how much can the running max/min still change?
+            # After peak/trough, very small. Before peak/trough, moderate.
+            current_hour = get_city_local_hour(city_code)
+            if metric == "high":
+                peak_h = _sun_aware_peak_hour(city_code, analysis)
+                hours_to_ext = max(0, peak_h - current_hour)
+            else:
+                min_h = _sun_aware_min_cooling_hour(city_code, analysis)
+                hours_to_ext = _sun_aware_cooling_hours(current_hour, min_h, analysis)
+
+            # Sigma based on hours remaining: past extreme → ~0.5°F (instrument precision),
+            # close to extreme → city's RMSE scaled down, far from extreme → full RMSE.
+            city_rmse = StatisticalEngine.CITY_FORECAST_RMSE.get(
+                (city_code, metric), 3.0)
+            if hours_to_ext == 0:
+                obs_sigma = 0.5  # Extreme already passed — obs is near-final
+            elif hours_to_ext <= 2:
+                obs_sigma = max(0.5, city_rmse * 0.3)  # Converging on extreme
+            elif hours_to_ext <= 4:
+                obs_sigma = max(0.8, city_rmse * 0.5)  # Getting close
+            else:
+                obs_sigma = max(1.0, city_rmse * 0.7)  # Still evolving
+
+            # For HIGH metric: observed_max is running max. Final daily high >= observed_max.
+            # For LOW metric: observed_min is running min. Final daily low <= observed_min.
+            # Use observed value as forecast center with tight sigma.
+            obs_anchored_p_yes = StatisticalEngine.p_yes_from_forecast(
+                observed_max_val, threshold, direction, scale=obs_sigma,
+                range_low=range_low, range_high=range_high,
+                metric=metric, city_code=city_code)
+            analysis["obs_anchored_p_yes"] = obs_anchored_p_yes
+            analysis["obs_sigma"] = obs_sigma
+
+            if obs_anchored_p_yes is not None:
+                log.info(
+                    f"  OBS-ANCHORED: station={observed_max_val}°F, σ={obs_sigma:.1f}°F, "
+                    f"hours_to_{('peak' if metric == 'high' else 'min')}={hours_to_ext:.0f}h "
+                    f"→ P(YES)={obs_anchored_p_yes:.4%}"
+                )
+
+                # Blend obs-anchored P(YES) into model P(YES) using log-odds.
+                # Observation gets weight 4.0 — higher than any single model
+                # (NWS hourly=3.0, HRRR=3.0, ensemble=2.5) because it's ground truth.
+                OBS_WEIGHT = 4.0
+                MODEL_WEIGHT = sum([
+                    3.0 if nws_hourly_p_yes is not None else 0,
+                    2.5 if mc_p_yes is not None else 0,
+                    2.0 if nws_p_yes is not None else 0,
+                    1.5 if vc_p_yes is not None else 0,
+                    2.0 if multi_model_p_yes is not None else 0,
+                    2.5 if mos_p_yes is not None else 0,
+                    3.0 if hrrr_p_yes is not None else 0,
+                ]) or 1.0  # Total weight of all active model sources
+
+                # Log-odds blend: gives more weight to the more extreme estimate
+                _eps_obs = 0.001
+                raw_clipped = max(_eps_obs, min(1.0 - _eps_obs, raw_model_p_yes))
+                obs_clipped = max(_eps_obs, min(1.0 - _eps_obs, obs_anchored_p_yes))
+                lo_model = np.log(raw_clipped / (1.0 - raw_clipped))
+                lo_obs = np.log(obs_clipped / (1.0 - obs_clipped))
+                combined_lo = (lo_model * MODEL_WEIGHT + lo_obs * OBS_WEIGHT) / (MODEL_WEIGHT + OBS_WEIGHT)
+                blended_p_yes = float(1.0 / (1.0 + np.exp(-combined_lo)))
+
+                if abs(blended_p_yes - raw_model_p_yes) > 0.001:
+                    log.info(
+                        f"  OBS BLEND: P(YES) {raw_model_p_yes:.4%} → {blended_p_yes:.4%} "
+                        f"(obs weight={OBS_WEIGHT:.0f} vs model weight={MODEL_WEIGHT:.0f})"
+                    )
+                raw_model_p_yes = blended_p_yes
+
         # --- Step 5b1: Isotonic Recalibration ---
         # Apply learned calibration curve if available (50+ resolved trades).
         # This corrects systematic overconfidence/underconfidence in the raw
