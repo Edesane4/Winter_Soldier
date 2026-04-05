@@ -751,23 +751,22 @@ def hours_until_min_cooling(current_hour: int, min_cooling_hour: int,
     """
     Calculate hours of cooling remaining, correctly handling midnight crossover.
 
-    Cooling happens overnight: temps drop from evening through dawn (~5 AM).
+    Cooling happens overnight: temps drop from evening through dawn (~5-7 AM).
     At 11 PM (hour=23) with min_cooling at 5 AM, there are 6 hours of cooling left.
     At 8 AM (hour=8) with min_cooling at 5 AM, cooling is done (0 hours).
 
-    During DAYTIME (between dawn and sunset): this morning's cooling cycle is
+    During DAYTIME (between dawn+2h and sunset): this morning's cooling cycle is
     complete. The observed minimum IS the daily low for now. Tonight's cooling
-    after sunset could potentially set a new low, BUT:
-      - The OBSERVED lock uses the current observed_min (ground truth)
-      - The 5-simulation gauntlet checks NWS hourly forecast independently
-      - The NWS hourly simulation catches cases where tonight's cooling
-        could create a new daily low
-      - The 7°F safety buffer on the observed_min covers typical day-of
-        recording station adjustments
+    after sunset could potentially set a new low.
 
     Returning 0 during daytime means OBSERVED locks rely on the buffer alone.
-    The verification gauntlet's NWS hourly simulation provides the second
-    layer of protection for tonight's cooling risk.
+    Callers (lock sections) must account for tonight's cooling potential
+    separately when using this for LOW metric markets.
+
+    IMPORTANT: We add a 2-hour grace period after min_cooling_hour before
+    returning 0. The min_cooling_hour is an ESTIMATE — actual minimums often
+    occur 1-2 hours later than predicted. Without this grace, locks can fire
+    at 5 AM when the actual low hits at 6:30 AM.
     """
     if current_hour >= sunset_hour:
         # Evening/night: cooling is active, wraps through midnight
@@ -775,6 +774,10 @@ def hours_until_min_cooling(current_hour: int, min_cooling_hour: int,
     elif current_hour < min_cooling_hour:
         # Pre-dawn: still cooling, hours left until minimum
         return min_cooling_hour - current_hour
+    elif current_hour < min_cooling_hour + 2:
+        # Grace period: within 2 hours after predicted min. The actual minimum
+        # could still be ahead — return remaining grace hours.
+        return (min_cooling_hour + 2) - current_hour
     else:
         # Daytime (between min_cooling_hour and sunset): morning cooling done.
         # Tonight's risk is caught by the 5-simulation gauntlet (NWS hourly
@@ -8198,11 +8201,9 @@ class DeepAnalysisEngine:
                 # Nighttime or no forecast: use pure physics
                 hours_cooling_left = _low_hours
 
-                # CRITICAL GUARD: During daytime (hours_cooling_left == 0), the
-                # morning cooling cycle is done but TONIGHT'S cooling hasn't
-                # happened yet. Without a forecast to confirm the low won't drop,
-                # we CANNOT lock — overnight cooling in Dallas/Denver can easily
-                # drop 10-20°F. Block the lock entirely.
+                # CRITICAL GUARD: For LOW metric, enforce minimum cooling hours.
+                # 1. Daytime (hours=0): tonight's cooling hasn't happened → block entirely
+                # 2. Near min_hour (hours=1-2): actual min may occur later → floor at 3h
                 if hours_cooling_left == 0:
                     log.info(
                         f"  LOW OBSERVED BLOCKED: Daytime with no NWS forecast. "
@@ -8211,6 +8212,10 @@ class DeepAnalysisEngine:
                         f"strike — cannot lock without forecast confirmation."
                     )
                 else:
+                    # Floor at 3 hours: min_cooling_hour is an estimate, actual
+                    # minimum often occurs 1-2h later than predicted
+                    if hours_cooling_left < 3:
+                        hours_cooling_left = 3
                     min_possible = (observed_min -
                                     STRIKER_MAX_COOLING_RATE_F_PER_HR * hours_cooling_left -
                                     _low_scaled_buf)
@@ -8290,16 +8295,32 @@ class DeepAnalysisEngine:
                         min_cooling_hour = _bkt_min_hour
                         hours_cooling_left = _sun_aware_cooling_hours(current_hour, min_cooling_hour, analysis)
 
-                        # CRITICAL: If hours_cooling_left == 0 (daytime) for LOW metric,
-                        # include tonight's full cooling cycle. The morning min is done
-                        # but tonight's cooling hasn't happened yet.
-                        if _bkt_metric == "low" and hours_cooling_left == 0:
-                            hours_cooling_left = max(1, (24 - current_hour) + min_cooling_hour)
-                            log.info(
-                                f"  BUCKET LOW: Daytime override — using tonight's "
-                                f"cooling hours={hours_cooling_left}h "
-                                f"(sunset→tomorrow {min_cooling_hour}:00 AM)"
-                            )
+                        # CRITICAL: For LOW metric, enforce MINIMUM cooling hours.
+                        # Two scenarios where hours_cooling_left is dangerously low:
+                        # 1. Daytime (hours=0): morning cooling done but tonight's hasn't started
+                        # 2. Near min_hour boundary (hours=1-2): actual min may occur later than predicted
+                        #
+                        # Floor at 3 hours minimum for LOW metrics. This prevents locks
+                        # when we're within the cooling window and the daily low hasn't
+                        # been definitively set. The 3h floor covers:
+                        # - 2h grace period for min_cooling_hour uncertainty
+                        # - 1h additional margin for recording station timing
+                        if _bkt_metric == "low":
+                            if hours_cooling_left == 0:
+                                # Full daytime: include tonight's entire cooling cycle
+                                hours_cooling_left = max(3, (24 - current_hour) + min_cooling_hour)
+                                log.info(
+                                    f"  BUCKET LOW: Daytime override — using tonight's "
+                                    f"cooling hours={hours_cooling_left}h "
+                                    f"(sunset→tomorrow {min_cooling_hour}:00 AM)"
+                                )
+                            elif hours_cooling_left < 3:
+                                # Near min_hour boundary: enforce 3h floor
+                                log.info(
+                                    f"  BUCKET LOW: hours_cooling_left={hours_cooling_left}h "
+                                    f"< 3h floor — overriding to 3h (min_hour uncertainty)"
+                                )
+                                hours_cooling_left = 3
 
                         min_possible = (observed_max -
                                         STRIKER_MAX_COOLING_RATE_F_PER_HR * hours_cooling_left -
@@ -8449,9 +8470,13 @@ class DeepAnalysisEngine:
                         if not bucket_blocked:
                             hours_cooling_left = _sun_aware_cooling_hours(current_hour, min_cooling_hour, analysis)
 
-                            # For LOW metric during daytime: include tonight's cooling
-                            if metric == "low" and hours_cooling_left == 0:
-                                hours_cooling_left = max(1, (24 - current_hour) + min_cooling_hour)
+                            # For LOW metric: enforce minimum cooling hours
+                            # (same logic as OBSERVED bucket lock)
+                            if metric == "low":
+                                if hours_cooling_left == 0:
+                                    hours_cooling_left = max(3, (24 - current_hour) + min_cooling_hour)
+                                elif hours_cooling_left < 3:
+                                    hours_cooling_left = 3
 
                             # CRITICAL: Don't double-count cooling when using forecast temps.
                             # nws_hourly_max for LOW metric IS the forecast minimum — the
