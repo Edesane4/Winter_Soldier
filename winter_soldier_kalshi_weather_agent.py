@@ -8195,23 +8195,36 @@ class DeepAnalysisEngine:
                             f"Forecast disagrees — not guaranteed."
                         )
             elif gap_above_strike > _low_scaled_buf:
-                # Nighttime or no forecast: use pure physics (original logic)
+                # Nighttime or no forecast: use pure physics
                 hours_cooling_left = _low_hours
-                min_possible = (observed_min -
-                                STRIKER_MAX_COOLING_RATE_F_PER_HR * hours_cooling_left -
-                                _low_scaled_buf)
 
-                if min_possible > threshold:
-                    lock_type = "OBSERVED"
-                    lock_reason = (
-                        f"LOW LOCK: Station min={observed_min}°F, strike={threshold}°F, "
-                        f"gap={gap_above_strike:.0f}°F above. Min possible="
-                        f"{min_possible:.0f}°F (rate=-{STRIKER_MAX_COOLING_RATE_F_PER_HR}°/h × "
-                        f"{hours_cooling_left}h cooling left - {_low_scaled_buf:.1f}°F buffer). "
-                        f"City local hour={current_hour}, min_hour={min_cooling_hour}. "
-                        f"PHYSICALLY IMPOSSIBLE to drop to {threshold}°F."
+                # CRITICAL GUARD: During daytime (hours_cooling_left == 0), the
+                # morning cooling cycle is done but TONIGHT'S cooling hasn't
+                # happened yet. Without a forecast to confirm the low won't drop,
+                # we CANNOT lock — overnight cooling in Dallas/Denver can easily
+                # drop 10-20°F. Block the lock entirely.
+                if hours_cooling_left == 0:
+                    log.info(
+                        f"  LOW OBSERVED BLOCKED: Daytime with no NWS forecast. "
+                        f"obs_min={observed_min}°F, strike={threshold}°F, "
+                        f"gap={gap_above_strike:.0f}°F. Tonight's cooling could reach "
+                        f"strike — cannot lock without forecast confirmation."
                     )
-                    log.info(f"  OBSERVED LOCK (LOW): {lock_reason}")
+                else:
+                    min_possible = (observed_min -
+                                    STRIKER_MAX_COOLING_RATE_F_PER_HR * hours_cooling_left -
+                                    _low_scaled_buf)
+                    if min_possible > threshold:
+                        lock_type = "OBSERVED"
+                        lock_reason = (
+                            f"LOW LOCK: Station min={observed_min}°F, strike={threshold}°F, "
+                            f"gap={gap_above_strike:.0f}°F above. Min possible="
+                            f"{min_possible:.0f}°F (rate=-{STRIKER_MAX_COOLING_RATE_F_PER_HR}°/h × "
+                            f"{hours_cooling_left}h cooling left - {_low_scaled_buf:.1f}°F buffer). "
+                            f"City local hour={current_hour}, min_hour={min_cooling_hour}. "
+                            f"PHYSICALLY IMPOSSIBLE to drop to {threshold}°F."
+                        )
+                        log.info(f"  OBSERVED LOCK (LOW): {lock_reason}")
 
         # --- BUCKET/RANGE MARKET OBSERVED LOCK ---
         # Bucket: "Will temp be between X° and Y°?" YES if temp in [X, Y].
@@ -8221,44 +8234,81 @@ class DeepAnalysisEngine:
         if lock_type is None and target_date_str == today_str and observed_max is not None and direction == "range":
             if range_low is not None and range_high is not None:
                 current_hour = get_city_local_hour(city_code)
+                _bkt_metric = candidate.get("metric", "high")
 
                 if observed_max > range_high:
                     # Temp is ABOVE bucket — can it cool into the bucket?
                     gap_above = observed_max - range_high
-                    metric = candidate.get("metric", "high")
 
-                    # For LOW metric buckets during daytime: the observed min is
-                    # just a partial-day snapshot. NWS forecast must also confirm
-                    # the low won't reach the bucket.
                     nws_forecast_temp = analysis.get("nws_hourly_max")
-                    daytime = current_hour >= 5 and current_hour < 18
+                    # Use the better daytime definition: past THIS MORNING's min
+                    # AND before sunset. This correctly identifies when the morning
+                    # cooling cycle is done (observed min is reliable as of now).
+                    _bkt_min_hour = _sun_aware_min_cooling_hour(city_code, analysis)
+                    _bkt_sunset = 18
+                    try:
+                        if analysis.get("sunset_iso"):
+                            _bkt_sunset = int(analysis["sunset_iso"][11:13])
+                    except (ValueError, IndexError):
+                        pass
+                    daytime = current_hour > _bkt_min_hour and current_hour < _bkt_sunset
 
                     bucket_lock_blocked = False
-                    _bkt_hours = _sun_aware_cooling_hours(current_hour, _sun_aware_min_cooling_hour(city_code, analysis), analysis)
+                    _bkt_hours = _sun_aware_cooling_hours(current_hour, _bkt_min_hour, analysis)
                     _bkt_buf = time_scaled_buffer(STRIKER_SAFETY_BUFFER_F, _bkt_hours)
-                    if metric == "low" and daytime and nws_forecast_temp is not None:
-                        forecast_gap = nws_forecast_temp - range_high
-                        # Trust observation when gap > 15°F even if forecast disagrees
-                        if forecast_gap <= _bkt_buf and gap_above <= 15.0:
+
+                    # --- CRITICAL: LOW metric daytime guard ---
+                    # For LOW metric during daytime: the running min is a partial-day
+                    # snapshot. The REAL daily low likely occurs overnight TONIGHT.
+                    # hours_cooling_left = 0 during daytime, which makes the physics
+                    # envelope useless (min_possible = observed_min - small_buffer).
+                    # REQUIRE forecast confirmation. If forecast is missing, BLOCK.
+                    if _bkt_metric == "low" and daytime:
+                        if nws_forecast_temp is None:
+                            # NO forecast available — cannot assess tonight's cooling risk
                             log.info(
-                                f"  BUCKET OBSERVED BLOCKED: Daytime obs={observed_max}°F but "
-                                f"NWS forecast low={nws_forecast_temp}°F is only {forecast_gap:.0f}°F "
-                                f"above bucket top={range_high}°F (need >{_bkt_buf:.1f}°F). "
-                                f"Tonight's cooling may reach bucket."
+                                f"  BUCKET OBSERVED BLOCKED: LOW metric, daytime, "
+                                f"no NWS forecast available. obs_min={observed_max}°F, "
+                                f"bucket=[{range_low}–{range_high}]°F, gap={gap_above:.0f}°F. "
+                                f"Tonight's cooling could drop temp into bucket — "
+                                f"cannot lock without forecast confirmation."
                             )
                             bucket_lock_blocked = True
+                        else:
+                            forecast_gap = nws_forecast_temp - range_high
+                            # Trust observation when gap > 15°F even if forecast disagrees
+                            if forecast_gap <= _bkt_buf and gap_above <= 15.0:
+                                log.info(
+                                    f"  BUCKET OBSERVED BLOCKED: Daytime obs={observed_max}°F but "
+                                    f"NWS forecast low={nws_forecast_temp}°F is only {forecast_gap:.0f}°F "
+                                    f"above bucket top={range_high}°F (need >{_bkt_buf:.1f}°F). "
+                                    f"Tonight's cooling may reach bucket."
+                                )
+                                bucket_lock_blocked = True
 
                     if not bucket_lock_blocked and gap_above > _bkt_buf:
-                        min_cooling_hour = _sun_aware_min_cooling_hour(city_code, analysis)
+                        min_cooling_hour = _bkt_min_hour
                         hours_cooling_left = _sun_aware_cooling_hours(current_hour, min_cooling_hour, analysis)
+
+                        # CRITICAL: If hours_cooling_left == 0 (daytime) for LOW metric,
+                        # include tonight's full cooling cycle. The morning min is done
+                        # but tonight's cooling hasn't happened yet.
+                        if _bkt_metric == "low" and hours_cooling_left == 0:
+                            hours_cooling_left = max(1, (24 - current_hour) + min_cooling_hour)
+                            log.info(
+                                f"  BUCKET LOW: Daytime override — using tonight's "
+                                f"cooling hours={hours_cooling_left}h "
+                                f"(sunset→tomorrow {min_cooling_hour}:00 AM)"
+                            )
+
                         min_possible = (observed_max -
                                         STRIKER_MAX_COOLING_RATE_F_PER_HR * hours_cooling_left -
                                         _bkt_buf)
 
-                        # For LOW metric during daytime: require forecast confirms
+                        # For LOW metric: ALWAYS require forecast confirms
                         # UNLESS observed gap > 15°F (observations override forecast)
                         forecast_confirms = True
-                        if metric == "low" and daytime and nws_forecast_temp is not None and gap_above <= 15.0:
+                        if _bkt_metric == "low" and nws_forecast_temp is not None and gap_above <= 15.0:
                             forecast_min = nws_forecast_temp - _bkt_buf
                             if forecast_min <= range_high:
                                 forecast_confirms = False
@@ -8268,6 +8318,13 @@ class DeepAnalysisEngine:
                                     f"{nws_forecast_temp}°F minus buffer={forecast_min:.0f}°F "
                                     f"could reach bucket top={range_high}°F."
                                 )
+                        elif _bkt_metric == "low" and nws_forecast_temp is None and gap_above <= 15.0:
+                            # LOW metric, no forecast, gap ≤ 15°F: cannot confirm
+                            forecast_confirms = False
+                            log.info(
+                                f"  BUCKET OBSERVED BLOCKED: LOW metric, no NWS forecast, "
+                                f"gap={gap_above:.0f}°F <= 15°F. Cannot confirm lock."
+                            )
 
                         # ±0.5 discretization: Kalshi rounds to nearest integer.
                         # 54.4°F settles as 54 = YES for bucket [53-54].
@@ -8281,15 +8338,35 @@ class DeepAnalysisEngine:
                                 f"(rate=-{STRIKER_MAX_COOLING_RATE_F_PER_HR}°/h × {hours_cooling_left}h "
                                 f"- {STRIKER_SAFETY_BUFFER_F}°F buffer)"
                                 + (f", NWS forecast low={nws_forecast_temp}°F confirms"
-                                   if metric == "low" and nws_forecast_temp else "")
+                                   if _bkt_metric == "low" and nws_forecast_temp else "")
                                 + f". PHYSICALLY IMPOSSIBLE to cool into bucket."
                             )
                             log.info(f"  OBSERVED LOCK (BUCKET): {lock_reason}")
 
                 elif observed_max < range_low:
-                    # Temp is BELOW bucket — can it warm into the bucket?
+                    # Temp is BELOW bucket floor.
                     gap_below = range_low - observed_max
-                    if gap_below > STRIKER_SAFETY_BUFFER_F:
+
+                    # --- LOW metric: IMMEDIATE lock ---
+                    # For LOW markets, observed_max = running MIN (can only go DOWN).
+                    # If running min < range_low - 0.5, the final daily low is
+                    # guaranteed to be below the bucket. The temp can't "warm back"
+                    # to the bucket because lows only decrease throughout the day.
+                    if _bkt_metric == "low" and gap_below > 0.5:
+                        lock_type = "OBSERVED"
+                        lock_reason = (
+                            f"BUCKET LOCK (LOW IMMEDIATE): obs_min={observed_max}°F < "
+                            f"bucket_floor={range_low}°F (±0.5 discretized). "
+                            f"Running min can only decrease — final daily low is "
+                            f"guaranteed below bucket [{range_low}–{range_high}]°F. "
+                            f"YES is physically impossible."
+                        )
+                        log.info(f"  OBSERVED LOCK (BUCKET): {lock_reason}")
+
+                    # --- HIGH metric: physics check ---
+                    # For HIGH markets, observed_max = running MAX (can only go UP).
+                    # If below bucket, check if it can warm into the bucket.
+                    elif _bkt_metric != "low" and gap_below > STRIKER_SAFETY_BUFFER_F:
                         peak_hour = _sun_aware_peak_hour(city_code, analysis)
                         hours_heating_left = max(0, peak_hour - current_hour)
                         max_possible = (observed_max +
@@ -8345,21 +8422,36 @@ class DeepAnalysisEngine:
                             pass
                         daytime = past_forecast_min and current_hour < sunset_hour
 
-                        # For LOW metric during daytime: NWS forecast must confirm
+                        # For LOW metric during daytime: NWS forecast must confirm.
+                        # CRITICAL: If forecast is missing, BLOCK entirely — without
+                        # forecast we can't assess tonight's cooling potential.
                         bucket_blocked = False
-                        if metric == "low" and daytime and nws_hourly_temp is not None:
-                            forecast_gap = nws_hourly_temp - range_high
-                            if forecast_gap <= STRIKER_SAFETY_BUFFER_F:
+                        if metric == "low" and daytime:
+                            if nws_hourly_temp is None:
                                 log.info(
-                                    f"  PHYSICS BUCKET BLOCKED: Daytime base={physics_base}°F but "
-                                    f"NWS forecast low={nws_hourly_temp}°F is only {forecast_gap:.0f}°F "
-                                    f"above bucket top={range_high}°F (need >{STRIKER_SAFETY_BUFFER_F}°F). "
-                                    f"Tonight's cooling may reach bucket."
+                                    f"  PHYSICS BUCKET BLOCKED: LOW metric, daytime, "
+                                    f"no NWS forecast. base={physics_base}°F, "
+                                    f"bucket=[{range_low}–{range_high}]°F. "
+                                    f"Tonight's cooling unknown — cannot lock."
                                 )
                                 bucket_blocked = True
+                            else:
+                                forecast_gap = nws_hourly_temp - range_high
+                                if forecast_gap <= STRIKER_SAFETY_BUFFER_F:
+                                    log.info(
+                                        f"  PHYSICS BUCKET BLOCKED: Daytime base={physics_base}°F but "
+                                        f"NWS forecast low={nws_hourly_temp}°F is only {forecast_gap:.0f}°F "
+                                        f"above bucket top={range_high}°F (need >{STRIKER_SAFETY_BUFFER_F}°F). "
+                                        f"Tonight's cooling may reach bucket."
+                                    )
+                                    bucket_blocked = True
 
                         if not bucket_blocked:
                             hours_cooling_left = _sun_aware_cooling_hours(current_hour, min_cooling_hour, analysis)
+
+                            # For LOW metric during daytime: include tonight's cooling
+                            if metric == "low" and hours_cooling_left == 0:
+                                hours_cooling_left = max(1, (24 - current_hour) + min_cooling_hour)
 
                             # CRITICAL: Don't double-count cooling when using forecast temps.
                             # nws_hourly_max for LOW metric IS the forecast minimum — the
@@ -8375,12 +8467,16 @@ class DeepAnalysisEngine:
                                 # Forecast = already-projected endpoint → only subtract buffer
                                 min_possible = physics_base - STRIKER_SAFETY_BUFFER_F
 
-                            # During daytime for LOW metric: forecast must also confirm
+                            # For LOW metric: ALWAYS require forecast confirms
+                            # (not just during daytime) when gap is ≤ 15°F
                             forecast_confirms = True
-                            if metric == "low" and daytime and nws_hourly_temp is not None:
+                            if metric == "low" and nws_hourly_temp is not None:
                                 forecast_min = nws_hourly_temp - STRIKER_SAFETY_BUFFER_F
                                 if forecast_min <= range_high:
                                     forecast_confirms = False
+                            elif metric == "low" and nws_hourly_temp is None:
+                                # No forecast: can't confirm for LOW metric
+                                forecast_confirms = False
 
                             if min_possible > (range_high + 0.5) and forecast_confirms:
                                 lock_type = "PHYSICS"
