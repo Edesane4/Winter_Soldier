@@ -2825,7 +2825,7 @@ class WeatherDataEngine:
             age_sec = (datetime.datetime.now(datetime.timezone.utc) -
                        cached.get("last_updated", datetime.datetime.min.replace(
                            tzinfo=datetime.timezone.utc))).total_seconds()
-            if age_sec < 900:  # 15-min cache
+            if age_sec < 300:  # 5-min cache (was 15-min; STRIKER scans every 1min)
                 return cached
 
         cfg = CITY_CONFIG.get(city_code)
@@ -6839,6 +6839,46 @@ class DeepAnalysisEngine:
         analysis["observed_max"] = observed_max
         analysis["obs_stale"] = prefetched.get("obs_stale", False) if prefetched else False
 
+        # --- Step 3c2: Obs-Clamp Model Forecasts for Same-Day Markets ---
+        # Physical constraint: the final daily high >= running max (can only go up),
+        # and the final daily low <= running min (can only go down).
+        # If a model says high of 82°F but the station already reads 85°F, the model
+        # is provably wrong. Clamp each model's effective forecast to the observed
+        # running extreme so P(YES) calculations reflect reality.
+        _obs_clamp_active = False
+        if (observed_max is not None
+                and not (prefetched.get("obs_stale", False) if prefetched else False)
+                and target_date_str == datetime.date.today().isoformat()):
+            _obs_clamp_active = True
+
+            # Retroactively fix NWS P(YES) if obs exceeds its forecast
+            if nws_p_yes is not None and nws_temp is not None:
+                _nws_exceeded = ((metric == "high" and observed_max > nws_temp)
+                                 or (metric == "low" and observed_max < nws_temp))
+                if _nws_exceeded:
+                    _nws_sigma = self.stats.dynamic_sigma(
+                        3.0, city_code, metric, target_date_str, analysis=analysis)
+                    nws_p_yes = self.stats.p_yes_from_forecast(
+                        observed_max, threshold, direction, scale=_nws_sigma,
+                        range_low=range_low, range_high=range_high,
+                        metric=metric, city_code=city_code)
+                    analysis["nws_p_yes"] = nws_p_yes
+                    log.info(f"  NWS obs-clamped: {nws_temp}°F → {observed_max}°F → P(YES)={nws_p_yes:.4%}")
+
+            # Retroactively fix NWS hourly P(YES)
+            if nws_hourly_p_yes is not None and nws_hourly_max is not None:
+                _hourly_exceeded = ((metric == "high" and observed_max > nws_hourly_max)
+                                    or (metric == "low" and observed_max < nws_hourly_max))
+                if _hourly_exceeded:
+                    _hourly_sigma = self.stats.dynamic_sigma(
+                        2.0, city_code, metric, target_date_str, analysis=analysis)
+                    nws_hourly_p_yes = self.stats.p_yes_from_forecast(
+                        observed_max, threshold, direction, scale=_hourly_sigma,
+                        range_low=range_low, range_high=range_high,
+                        metric=metric, city_code=city_code)
+                    analysis["nws_hourly_p_yes"] = nws_hourly_p_yes
+                    log.info(f"  NWS hourly obs-clamped: {nws_hourly_max}°F → {observed_max}°F → P(YES)={nws_hourly_p_yes:.4%}")
+
         # --- Step 3e: Intraday Momentum Signal (Metric 2: Advanced) ---
         # Compute temperature velocity from hourly observations.
         # Used by physics envelope to tighten lock detection when atmosphere
@@ -6870,13 +6910,23 @@ class DeepAnalysisEngine:
             vc_day = vc.get(target_date_str, vc) if target_date_str else vc
             vc_temp = vc_day.get("high") if metric == "high" else vc_day.get("low")
             if vc_temp is not None:
+                # Obs-clamp: if station already exceeds forecast, use observed value
+                _vc_eff = vc_temp
+                if _obs_clamp_active:
+                    if metric == "high" and observed_max > vc_temp:
+                        _vc_eff = observed_max
+                    elif metric == "low" and observed_max < vc_temp:
+                        _vc_eff = observed_max
                 vc_sigma = self.stats.dynamic_sigma(
                     3.0, city_code, metric, target_date_str, analysis=analysis)
                 vc_p_yes = self.stats.p_yes_from_forecast(
-                    vc_temp, threshold, direction, scale=vc_sigma,
+                    _vc_eff, threshold, direction, scale=vc_sigma,
                     range_low=range_low, range_high=range_high,
                     metric=metric, city_code=city_code)
-                log.info(f"  Visual Crossing: {vc_temp}°F (σ={vc_sigma:.1f}°F) → P(YES) = {vc_p_yes:.4%}")
+                if _vc_eff != vc_temp:
+                    log.info(f"  Visual Crossing: {vc_temp}°F obs-clamped→{_vc_eff}°F (σ={vc_sigma:.1f}°F) → P(YES) = {vc_p_yes:.4%}")
+                else:
+                    log.info(f"  Visual Crossing: {vc_temp}°F (σ={vc_sigma:.1f}°F) → P(YES) = {vc_p_yes:.4%}")
 
         analysis["vc_p_yes"] = vc_p_yes
 
@@ -6891,15 +6941,25 @@ class DeepAnalysisEngine:
         if mos:
             mos_temp = mos.get("high") if metric == "high" else mos.get("low")
             if mos_temp is not None:
+                # Obs-clamp: if station already exceeds forecast, use observed value
+                _mos_eff = mos_temp
+                if _obs_clamp_active:
+                    if metric == "high" and observed_max > mos_temp:
+                        _mos_eff = observed_max
+                    elif metric == "low" and observed_max < mos_temp:
+                        _mos_eff = observed_max
                 # MOS is already bias-corrected, so use tighter sigma (2.5°F vs 3.0°F)
                 mos_sigma = self.stats.dynamic_sigma(
                     2.5, city_code, metric, target_date_str, analysis=analysis)
                 mos_p_yes = self.stats.p_yes_from_forecast(
-                    mos_temp, threshold, direction, scale=mos_sigma,
+                    _mos_eff, threshold, direction, scale=mos_sigma,
                     range_low=range_low, range_high=range_high,
                     metric=metric, city_code=city_code)
                 analysis["mos_temp"] = mos_temp
-                log.info(f"  MOS (bias-corrected): {mos_temp}°F (σ={mos_sigma:.1f}°F) → P(YES) = {mos_p_yes:.4%}")
+                if _mos_eff != mos_temp:
+                    log.info(f"  MOS: {mos_temp}°F obs-clamped→{_mos_eff}°F (σ={mos_sigma:.1f}°F) → P(YES) = {mos_p_yes:.4%}")
+                else:
+                    log.info(f"  MOS (bias-corrected): {mos_temp}°F (σ={mos_sigma:.1f}°F) → P(YES) = {mos_p_yes:.4%}")
         analysis["mos_p_yes"] = mos_p_yes
 
         # --- Step 4c: HRRR Cross-Check (3km hourly-updating, best same-day model) ---
@@ -6913,17 +6973,27 @@ class DeepAnalysisEngine:
         if hrrr:
             hrrr_temp = hrrr.get("high") if metric == "high" else hrrr.get("low")
             if hrrr_temp is not None:
+                # Obs-clamp: if station already exceeds forecast, use observed value
+                _hrrr_eff = hrrr_temp
+                if _obs_clamp_active:
+                    if metric == "high" and observed_max > hrrr_temp:
+                        _hrrr_eff = observed_max
+                    elif metric == "low" and observed_max < hrrr_temp:
+                        _hrrr_eff = observed_max
                 # HRRR is 3km resolution with hourly updates — tightest sigma (2.0°F)
                 # for same-day, slightly wider for next-day since HRRR skill drops at 18h+
                 hrrr_base_sigma = 2.0 if target_date_str == datetime.date.today().isoformat() else 3.5
                 hrrr_sigma = self.stats.dynamic_sigma(
                     hrrr_base_sigma, city_code, metric, target_date_str, analysis=analysis)
                 hrrr_p_yes = self.stats.p_yes_from_forecast(
-                    hrrr_temp, threshold, direction, scale=hrrr_sigma,
+                    _hrrr_eff, threshold, direction, scale=hrrr_sigma,
                     range_low=range_low, range_high=range_high,
                     metric=metric, city_code=city_code)
                 analysis["hrrr_temp"] = hrrr_temp
-                log.info(f"  HRRR (3km): {hrrr_temp}°F (σ={hrrr_sigma:.1f}°F) → P(YES) = {hrrr_p_yes:.4%}")
+                if _hrrr_eff != hrrr_temp:
+                    log.info(f"  HRRR: {hrrr_temp}°F obs-clamped→{_hrrr_eff}°F (σ={hrrr_sigma:.1f}°F) → P(YES) = {hrrr_p_yes:.4%}")
+                else:
+                    log.info(f"  HRRR (3km): {hrrr_temp}°F (σ={hrrr_sigma:.1f}°F) → P(YES) = {hrrr_p_yes:.4%}")
         analysis["hrrr_p_yes"] = hrrr_p_yes
 
         # --- Step 5a: Multi-Model Forecast (compute BEFORE combined probability) ---
@@ -6998,16 +7068,27 @@ class DeepAnalysisEngine:
                     log.info(f"  Multi-model ({len(model_temps)} models): mean={model_mean:.1f}°F, "
                              f"spread={model_spread:.1f}°F")
 
+                # Obs-clamp: if station already exceeds model consensus, clamp mean
+                _mm_eff = model_mean
+                if _obs_clamp_active:
+                    if metric == "high" and observed_max > model_mean:
+                        _mm_eff = observed_max
+                    elif metric == "low" and observed_max < model_mean:
+                        _mm_eff = observed_max
+
                 # Dynamic sigma adapts to time, lead, AND model spread
                 mm_sigma = self.stats.dynamic_sigma(
                     3.0, city_code, metric, target_date_str,
                     model_spread=model_spread, analysis=analysis)
                 multi_model_p_yes = self.stats.p_yes_from_forecast(
-                    model_mean, threshold, direction, scale=mm_sigma,
+                    _mm_eff, threshold, direction, scale=mm_sigma,
                     range_low=range_low, range_high=range_high,
                     metric=metric, city_code=city_code)
                 analysis["multi_model_p_yes"] = multi_model_p_yes
-                log.info(f"  Multi-model P(YES) = {multi_model_p_yes:.4%} (σ={mm_sigma:.1f}°F)")
+                if _mm_eff != model_mean:
+                    log.info(f"  Multi-model: mean={model_mean:.1f}°F obs-clamped→{_mm_eff:.1f}°F → P(YES) = {multi_model_p_yes:.4%} (σ={mm_sigma:.1f}°F)")
+                else:
+                    log.info(f"  Multi-model P(YES) = {multi_model_p_yes:.4%} (σ={mm_sigma:.1f}°F)")
 
                 if model_spread > 8.0:
                     log.warning(f"  High model disagreement (spread={model_spread:.1f}°F)")
@@ -7068,40 +7149,93 @@ class DeepAnalysisEngine:
                 min_h = _sun_aware_min_cooling_hour(city_code, analysis)
                 hours_to_ext = _sun_aware_cooling_hours(current_hour, min_h, analysis)
 
-            # Sigma based on hours remaining: past extreme → ~0.5°F (instrument precision),
-            # close to extreme → city's RMSE scaled down, far from extreme → full RMSE.
+            # --- Momentum-Projected Obs Center ---
+            # The running max/min is the FLOOR/CEILING, not the expected final value.
+            # Use intraday momentum (temperature velocity from hourly METAR readings)
+            # to project where the extreme is headed. This makes the obs-anchored
+            # probability forward-looking instead of just reflecting current state.
+            #
+            # HIGH: final high >= running max. If still warming, project additional gain.
+            # LOW: final low <= running min. If still cooling, project additional drop.
+            projected_extreme = observed_max_val
+            momentum = analysis.get("momentum")
+            if momentum and hours_to_ext > 0:
+                velocity = momentum.get("velocity_f_per_hr", 0)
+                # Cap projection to 4h of momentum — beyond that, velocity is unreliable
+                proj_hours = min(hours_to_ext, 4.0)
+                if metric == "high" and velocity > 0.3:
+                    # Warming — project additional gain, damped by 70% (velocity decays near peak)
+                    projected_extreme = observed_max_val + velocity * proj_hours * 0.7
+                    log.info(f"  OBS MOMENTUM: projecting +{velocity * proj_hours * 0.7:.1f}°F "
+                             f"({velocity:+.1f}°F/hr × {proj_hours:.0f}h × 0.7)")
+                elif metric == "low" and velocity < -0.3:
+                    # Cooling — project additional drop, damped by 70%
+                    projected_extreme = observed_max_val + velocity * proj_hours * 0.7
+                    log.info(f"  OBS MOMENTUM: projecting {velocity * proj_hours * 0.7:+.1f}°F "
+                             f"({velocity:+.1f}°F/hr × {proj_hours:.0f}h × 0.7)")
+
+                # Enforce monotonicity: HIGH can only go up, LOW can only go down
+                if metric == "high":
+                    projected_extreme = max(projected_extreme, observed_max_val)
+                else:
+                    projected_extreme = min(projected_extreme, observed_max_val)
+
+            analysis["projected_extreme"] = projected_extreme
+
+            # Sigma based on hours remaining AND momentum confirmation.
+            # When momentum shows the trend is stalling (consecutive_slow_hours >= 2),
+            # tighten sigma — the atmosphere is converging on the final value.
             city_rmse = StatisticalEngine.CITY_FORECAST_RMSE.get(
                 (city_code, metric), 3.0)
+            momentum_stalling = (momentum and momentum.get("consecutive_slow_hours", 0) >= 2)
+
             if hours_to_ext == 0:
                 obs_sigma = 0.5  # Extreme already passed — obs is near-final
             elif hours_to_ext <= 2:
                 obs_sigma = max(0.5, city_rmse * 0.3)  # Converging on extreme
+                if momentum_stalling:
+                    obs_sigma = max(0.5, obs_sigma * 0.7)  # Tighten: trend stalling
             elif hours_to_ext <= 4:
                 obs_sigma = max(0.8, city_rmse * 0.5)  # Getting close
+                if momentum_stalling:
+                    obs_sigma = max(0.6, obs_sigma * 0.8)
             else:
                 obs_sigma = max(1.0, city_rmse * 0.7)  # Still evolving
 
-            # For HIGH metric: observed_max is running max. Final daily high >= observed_max.
-            # For LOW metric: observed_min is running min. Final daily low <= observed_min.
-            # Use observed value as forecast center with tight sigma.
+            # Use the momentum-projected extreme as center, not raw running value.
             obs_anchored_p_yes = StatisticalEngine.p_yes_from_forecast(
-                observed_max_val, threshold, direction, scale=obs_sigma,
+                projected_extreme, threshold, direction, scale=obs_sigma,
                 range_low=range_low, range_high=range_high,
                 metric=metric, city_code=city_code)
             analysis["obs_anchored_p_yes"] = obs_anchored_p_yes
             analysis["obs_sigma"] = obs_sigma
 
             if obs_anchored_p_yes is not None:
+                proj_note = ""
+                if abs(projected_extreme - observed_max_val) > 0.1:
+                    proj_note = f" (projected from {observed_max_val}°F)"
                 log.info(
-                    f"  OBS-ANCHORED: station={observed_max_val}°F, σ={obs_sigma:.1f}°F, "
+                    f"  OBS-ANCHORED: center={projected_extreme:.1f}°F{proj_note}, "
+                    f"σ={obs_sigma:.1f}°F, "
                     f"hours_to_{('peak' if metric == 'high' else 'min')}={hours_to_ext:.0f}h "
                     f"→ P(YES)={obs_anchored_p_yes:.4%}"
                 )
 
-                # Blend obs-anchored P(YES) into model P(YES) using log-odds.
-                # Observation gets weight 4.0 — higher than any single model
-                # (NWS hourly=3.0, HRRR=3.0, ensemble=2.5) because it's ground truth.
-                OBS_WEIGHT = 4.0
+                # --- Dynamic Obs Weight ---
+                # Observation weight scales with proximity to the extreme:
+                # - Past the extreme (hours=0): weight 8.0 — obs IS the answer
+                # - Within 2h: weight 6.0 — obs strongly dominates
+                # - Within 4h: weight 5.0 — obs is primary signal
+                # - Far from extreme: weight 4.0 — obs is important but models still matter
+                if hours_to_ext == 0:
+                    OBS_WEIGHT = 8.0
+                elif hours_to_ext <= 2:
+                    OBS_WEIGHT = 6.0
+                elif hours_to_ext <= 4:
+                    OBS_WEIGHT = 5.0
+                else:
+                    OBS_WEIGHT = 4.0
+
                 MODEL_WEIGHT = sum([
                     3.0 if nws_hourly_p_yes is not None else 0,
                     2.5 if mc_p_yes is not None else 0,
